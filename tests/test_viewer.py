@@ -153,6 +153,93 @@ class TestImageLoader:
         assert mock_load.call_args_list[0].kwargs["split"] == "train[:1]"
         assert mock_load.call_args_list[1].kwargs["split"] == "train[0:1]"
 
+    @patch("ocr_bench.viewer.load_dataset")
+    def test_skips_image_metadata_columns_and_picks_datasets_image_feature(self, mock_load):
+        from datasets import Features, Image, Value
+
+        probe = MagicMock()
+        probe.column_names = ["image_id", "image_url", "image_path", "page_scan"]
+        probe.features = Features(
+            {
+                "image_id": Value("string"),
+                "image_url": Value("string"),
+                "image_path": Value("string"),
+                "page_scan": Image(),
+            }
+        )
+        mock_load.side_effect = [probe, [{"page_scan": "real-pil-image"}]]
+
+        loader = ImageLoader("user/source")
+        assert loader.get(0) == "real-pil-image"
+
+    @patch("ocr_bench.viewer.load_dataset")
+    def test_returns_none_when_features_have_no_image_column(self, mock_load):
+        from datasets import Features, Value
+
+        probe = MagicMock()
+        probe.column_names = ["image", "image_url"]
+        probe.features = Features({"image": Value("string"), "image_url": Value("string")})
+        mock_load.return_value = probe
+
+        loader = ImageLoader("user/source")
+        assert loader.get(0) is None
+        # Only probed once; never fetched row 0 because no Image feature exists
+        assert mock_load.call_count == 1
+
+    @patch("ocr_bench.viewer.load_dataset")
+    def test_rejects_negative_and_disallowed_indices(self, mock_load):
+        loader = ImageLoader("user/source", allowed_indices={1, 3})
+
+        assert loader.get(-1) is None
+        assert loader.get(0) is None
+        assert loader.get(2) is None
+        # Disallowed indices must not trigger any Hub calls
+        mock_load.assert_not_called()
+
+    @patch("ocr_bench.viewer.load_dataset")
+    def test_bounded_lru_cache_eviction(self, mock_load):
+        probe = MagicMock()
+        probe.column_names = ["image"]
+        mock_load.side_effect = [
+            probe,
+            [{"image": "img-0"}],
+            [{"image": "img-1"}],
+            [{"image": "img-2"}],
+            [{"image": "img-1-reloaded"}],
+        ]
+
+        loader = ImageLoader("user/source", max_cache_size=2)
+        assert loader.get(0) == "img-0"
+        assert loader.get(1) == "img-1"
+        # Touch 0 so 1 becomes least-recently-used
+        assert loader.get(0) == "img-0"
+        # Loading 2 evicts 1, keeping 0 and 2 cached
+        assert loader.get(2) == "img-2"
+        assert loader.get(0) == "img-0"  # still cached
+        assert mock_load.call_count == 4  # 1 probe + 3 row loads
+        # Reloading 1 must hit load_dataset again
+        assert loader.get(1) == "img-1-reloaded"
+        assert mock_load.call_count == 5
+
+
+class TestSharedRevisionLoading:
+    @patch("ocr_bench.viewer._latest_revision")
+    @patch("ocr_bench.viewer.load_dataset")
+    def test_explicit_revision_skips_latest_revision_lookup(self, mock_load, mock_rev):
+        mock_ds = MagicMock()
+        mock_ds.__iter__ = MagicMock(return_value=iter(SAMPLE_LEADERBOARD))
+        mock_ds.__len__ = MagicMock(return_value=1)
+        mock_ds.__getitem__ = MagicMock(return_value={"source_dataset": "user/source"})
+        mock_load.return_value = mock_ds
+
+        load_results("user/results", revision="pinned-sha")
+        _load_source_metadata("user/results", revision="pinned-sha")
+        _load_source_metadata("user/results", revision=None)
+
+        mock_rev.assert_not_called()
+        assert mock_load.call_args_list[0].kwargs["revision"] == "pinned-sha"
+        assert mock_load.call_args_list[-1].kwargs["revision"] is None
+
 
 class TestFilterComparisons:
     def test_no_filters(self):

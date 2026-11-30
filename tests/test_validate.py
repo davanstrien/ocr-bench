@@ -14,7 +14,9 @@ from ocr_bench.validate import (
     _has_overlapping_cis,
     _is_split_jury,
     build_validation_comparisons,
+    comparison_key,
     compute_agreement,
+    compute_human_elo,
     load_annotations,
     save_annotations,
 )
@@ -67,6 +69,9 @@ class TestIsSplitJury:
     def test_empty(self):
         assert not _is_split_jury("")
 
+    def test_none(self):
+        assert not _is_split_jury(None)
+
 
 class TestAgreementStats:
     def test_agreement_rate(self):
@@ -112,12 +117,11 @@ class TestBuildValidationComparisons:
         assert ids == list(range(len(comps)))
 
     def test_display_text_swapped(self):
-        # With a fixed seed, some should be swapped
+        # With a fixed seed across 5 rows, we must get both swapped and unswapped comparisons
         comps = build_validation_comparisons(SAMPLE_ROWS, seed=42)
         swapped_count = sum(1 for c in comps if c.swapped)
         not_swapped_count = sum(1 for c in comps if not c.swapped)
-        # Should have a mix
-        assert swapped_count > 0 or not_swapped_count > 0
+        assert swapped_count > 0 and not_swapped_count > 0
 
     def test_swapped_text_matches(self):
         comps = build_validation_comparisons(SAMPLE_ROWS, seed=42)
@@ -128,6 +132,35 @@ class TestBuildValidationComparisons:
             else:
                 assert c.display_text_a == c.text_a
                 assert c.display_text_b == c.text_b
+
+    def test_skips_auto_ties(self):
+        rows = [
+            _make_comparison_row(0, winner="A", agreement="2/2"),
+            _make_comparison_row(1, winner="tie", agreement="auto"),
+            _make_comparison_row(2, winner="B", agreement="1/2"),
+        ]
+        comps = build_validation_comparisons(rows)
+        assert len(comps) == 2
+        assert all(c.agreement != "auto" for c in comps)
+        assert {c.sample_idx for c in comps} == {0, 2}
+
+    def test_handles_none_agreement(self):
+        row = _make_comparison_row(0, winner="A")
+        row["agreement"] = None
+        comps = build_validation_comparisons([row])
+        assert len(comps) == 1
+        assert comps[0].agreement == "1/1"
+
+    def test_swaps_reason_references_for_display(self):
+        row = _make_comparison_row(0, winner="A", agreement="2/2")
+        row["reason"] = "Output A is sharper than Output B."
+        comps = build_validation_comparisons([row] * 5, seed=42)
+        swapped = [c for c in comps if c.swapped]
+        unswapped = [c for c in comps if not c.swapped]
+        assert swapped and unswapped
+        assert swapped[0].display_reason == "Output B is sharper than Output A."
+        assert swapped[0].reason == "Output A is sharper than Output B."
+        assert unswapped[0].display_reason == "Output A is sharper than Output B."
 
 
 class TestFocusPairsPrioritization:
@@ -226,9 +259,30 @@ class TestHasOverlappingCIs:
         ci_map = {"a": (1550, 1650)}
         assert _has_overlapping_cis("a", "unknown", ci_map)
 
-    def test_touching_boundary_not_overlapping(self):
+    def test_touching_boundary_is_overlapping(self):
+        # Consistent with elo.rankings_resolved (hi_of_lower >= lo_of_higher)
         ci_map = {"a": (1500, 1600), "b": (1600, 1700)}
-        assert not _has_overlapping_cis("a", "b", ci_map)
+        assert _has_overlapping_cis("a", "b", ci_map)
+
+
+class TestComparisonKey:
+    def test_canonical_pair_order(self):
+        assert comparison_key(5, "model-b", "model-a") == (5, "model-a", "model-b")
+        assert comparison_key(5, "model-a", "model-b") == (5, "model-a", "model-b")
+
+
+def _make_annotation(comp, human_vote: str, *, winner_model: str | None = None) -> dict:
+    ann = {
+        "comparison_id": comp.comparison_id,
+        "sample_idx": comp.sample_idx,
+        "model_a": comp.model_a,
+        "model_b": comp.model_b,
+        "swapped": comp.swapped,
+        "winner": human_vote,
+    }
+    if winner_model is not None:
+        ann["winner_model"] = winner_model
+    return ann
 
 
 class TestComputeAgreement:
@@ -245,9 +299,7 @@ class TestComputeAgreement:
         comps = self._make_comps_and_anns()
         anns = []
         for c in comps:
-            # Simulate human agreeing with judge
             if c.swapped:
-                # Judge said A, swapped means A displayed as B
                 if c.winner == "A":
                     human_vote = "B"
                 elif c.winner == "B":
@@ -256,7 +308,7 @@ class TestComputeAgreement:
                     human_vote = "tie"
             else:
                 human_vote = c.winner
-            anns.append({"comparison_id": c.comparison_id, "winner": human_vote})
+            anns.append(_make_annotation(c, human_vote))
 
         stats = compute_agreement(anns, comps)
         assert stats.agree == 3
@@ -267,8 +319,7 @@ class TestComputeAgreement:
         rows = [_make_comparison_row(0, winner="A")]
         comps = build_validation_comparisons(rows, prioritize_splits=False, seed=0)
         c = comps[0]
-        # Human says tie, judge says A
-        anns = [{"comparison_id": c.comparison_id, "winner": "tie"}]
+        anns = [_make_annotation(c, "tie", winner_model="tie")]
         stats = compute_agreement(anns, comps)
         assert stats.soft_disagree == 1
         assert stats.hard_disagree == 0
@@ -277,12 +328,8 @@ class TestComputeAgreement:
         rows = [_make_comparison_row(0, winner="A")]
         comps = build_validation_comparisons(rows, prioritize_splits=False, seed=0)
         c = comps[0]
-        # Human says B (or swapped equivalent), judge says A
-        if c.swapped:
-            human_vote = "A"  # swapped: human saying A means actual B
-        else:
-            human_vote = "B"
-        anns = [{"comparison_id": c.comparison_id, "winner": human_vote}]
+        human_vote = "A" if c.swapped else "B"
+        anns = [_make_annotation(c, human_vote, winner_model=c.model_b)]
         stats = compute_agreement(anns, comps)
         assert stats.hard_disagree == 1
 
@@ -291,6 +338,107 @@ class TestComputeAgreement:
         comps = build_validation_comparisons(rows)
         stats = compute_agreement([], comps)
         assert stats.total == 0
+
+    def test_matches_by_content_key_across_reordering_and_swap_changes(self):
+        rows = [
+            _make_comparison_row(0, winner="A", agreement="2/2"),
+            _make_comparison_row(1, winner="B", agreement="1/2"),
+        ]
+        comps_v1 = build_validation_comparisons(rows, prioritize_splits=False, seed=1)
+        # Reordered with splits prioritized and a different seed (changes comparison_id & swapped)
+        comps_v2 = build_validation_comparisons(rows, prioritize_splits=True, seed=99)
+
+        # Human agrees with judge in v1's display order and saves winner_model
+        anns = []
+        for c in comps_v1:
+            if c.winner == "A":
+                winner_model = c.model_a
+                vote = "B" if c.swapped else "A"
+            else:
+                winner_model = c.model_b
+                vote = "A" if c.swapped else "B"
+            anns.append(_make_annotation(c, vote, winner_model=winner_model))
+
+        stats = compute_agreement(anns, comps_v2)
+        assert stats.total == 2
+        assert stats.agree == 2
+
+    def test_ignores_invalid_winners_and_deduplicates_by_latest(self):
+        rows = [_make_comparison_row(0, winner="A")]
+        comps = build_validation_comparisons(rows, prioritize_splits=False, seed=0)
+        c = comps[0]
+        anns = [
+            _make_annotation(c, "tie", winner_model="tie"),  # earlier soft disagree
+            _make_annotation(c, "INVALID"),  # ignored
+            _make_annotation(c, "B" if c.swapped else "A", winner_model=c.model_a),  # latest agrees
+        ]
+        stats = compute_agreement(anns, comps)
+        assert stats.total == 1
+        assert stats.agree == 1
+        assert stats.soft_disagree == 0
+
+
+class TestComputeHumanElo:
+    def test_computes_elo_and_respects_n_bootstrap_zero(self):
+        rows = [
+            _make_comparison_row(0, model_a="alpha", model_b="beta", winner="A"),
+            _make_comparison_row(1, model_a="alpha", model_b="beta", winner="A"),
+            _make_comparison_row(2, model_a="alpha", model_b="beta", winner="B"),
+        ]
+        comps = build_validation_comparisons(rows, prioritize_splits=False, seed=42)
+        # Human picks alpha on all 3 samples
+        anns = [_make_annotation(c, "B" if c.swapped else "A", winner_model="alpha") for c in comps]
+
+        board = compute_human_elo(anns, comps, n_bootstrap=0)
+        assert board is not None
+        assert board.elo["alpha"] > board.elo["beta"]
+        assert board.wins["alpha"] == 3
+        assert board.losses["beta"] == 3
+        assert board.elo_ci == {}
+
+    def test_stable_content_key_after_reordering(self):
+        rows = [
+            _make_comparison_row(10, model_a="alpha", model_b="beta", winner="A", agreement="2/2"),
+            _make_comparison_row(11, model_a="alpha", model_b="beta", winner="B", agreement="1/2"),
+        ]
+        comps_initial = build_validation_comparisons(rows, prioritize_splits=False, seed=3)
+        comps_reordered = build_validation_comparisons(rows, prioritize_splits=True, seed=77)
+        assert comps_initial[0].sample_idx != comps_reordered[0].sample_idx
+
+        anns = [
+            _make_annotation(c, "B" if c.swapped else "A", winner_model="alpha")
+            for c in comps_initial
+        ]
+        # Give stale/wrong comparison_id to prove matching ignores comparison_id
+        for ann in anns:
+            ann["comparison_id"] = 999
+
+        board = compute_human_elo(anns, comps_reordered, n_bootstrap=0)
+        assert board is not None
+        assert board.wins["alpha"] == 2
+        assert board.wins["beta"] == 0
+
+    def test_ignores_invalid_winners_and_deduplicates_latest(self):
+        rows = [_make_comparison_row(0, model_a="alpha", model_b="beta", winner="A")]
+        comps = build_validation_comparisons(rows, prioritize_splits=False, seed=0)
+        c = comps[0]
+        anns = [
+            _make_annotation(c, "B" if c.swapped else "A", winner_model="alpha"),
+            _make_annotation(c, "BOGUS", winner_model="alpha"),
+            _make_annotation(c, "A" if c.swapped else "B", winner_model="beta"),
+        ]
+        board = compute_human_elo(anns, comps, n_bootstrap=0)
+        assert board is not None
+        assert board.wins["beta"] == 1
+        assert board.wins["alpha"] == 0
+
+    def test_returns_none_when_no_valid_annotations(self):
+        rows = [_make_comparison_row(0, model_a="alpha", model_b="beta", winner="A")]
+        comps = build_validation_comparisons(rows, prioritize_splits=False, seed=0)
+        assert compute_human_elo([], comps, n_bootstrap=0) is None
+        assert (
+            compute_human_elo([_make_annotation(comps[0], "invalid")], comps, n_bootstrap=0) is None
+        )
 
 
 class TestAnnotationPersistence:
@@ -317,20 +465,15 @@ class TestAnnotationPersistence:
         assert meta == {}
         assert anns == []
 
-    def test_atomic_write(self):
-        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
-            path = f.name
+    def test_atomic_write(self, tmp_path):
+        path = tmp_path / "annotations.json"
+        save_annotations(str(path), {"repo": "user/res"}, [{"id": 1}])
 
-        try:
-            save_annotations(path, {}, [{"id": 1}])
-            # tmp file should not exist after atomic rename
-            assert not os.path.exists(path + ".tmp")
-            # main file should exist and be valid JSON
-            with open(path) as f:
-                data = json.load(f)
-            assert data["annotations"] == [{"id": 1}]
-        finally:
-            os.unlink(path)
+        # No temporary files left behind in directory
+        assert [p.name for p in tmp_path.iterdir()] == ["annotations.json"]
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        assert data["annotations"] == [{"id": 1}]
 
 
 class TestAgreementBanner:

@@ -5,17 +5,30 @@ from __future__ import annotations
 import json
 import os
 import random
+import tempfile
 from collections import defaultdict
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import structlog
+
+from ocr_bench.elo import VALID_WINNERS, Winner, _swap_reason_ab
+
+if TYPE_CHECKING:
+    from ocr_bench.elo import Leaderboard
 
 logger = structlog.get_logger()
 
 # Confidence thresholds
 MIN_ANNOTATIONS_FOR_WARNING = 15
-HIGH_AGREEMENT_THRESHOLD = 0.75
+
+ComparisonKey = tuple[int, str, str]
+
+
+def comparison_key(sample_idx: int, model_a: str, model_b: str) -> ComparisonKey:
+    """Return a stable, order-independent content key for a pairwise comparison."""
+    return (sample_idx, min(model_a, model_b), max(model_a, model_b))
 
 
 @dataclass
@@ -63,21 +76,13 @@ class ValidationComparison:
     swapped: bool  # position-bias randomization for human display
     display_text_a: str = ""  # text shown to human (may be swapped)
     display_text_b: str = ""
+    display_reason: str = ""  # judge reason aligned with displayed A/B order
 
 
-@dataclass
-class ValidationSession:
-    """Holds state for a validation session."""
-
-    comparisons: list[ValidationComparison]
-    model_names: list[str]
-    metadata: dict[str, Any] = field(default_factory=dict)
-    annotations: list[dict[str, Any]] = field(default_factory=list)
-    completed_ids: set[int] = field(default_factory=set)
-
-
-def _is_split_jury(agreement: str) -> bool:
+def _is_split_jury(agreement: str | None) -> bool:
     """Check if a jury vote was split (e.g. '1/2' not '2/2')."""
+    if not agreement or not isinstance(agreement, str):
+        return False
     parts = agreement.split("/")
     return len(parts) == 2 and parts[0] != parts[1]
 
@@ -107,12 +112,16 @@ def _has_overlapping_cis(
     model_b: str,
     ci_map: dict[str, tuple[float, float]],
 ) -> bool:
-    """Check if two models have overlapping confidence intervals."""
+    """Check if two models have overlapping (including touching) confidence intervals.
+
+    Uses ``<=`` so boundary behavior matches ``elo.rankings_resolved``
+    (``hi_of_lower >= lo_of_higher``).
+    """
     if model_a not in ci_map or model_b not in ci_map:
         return True  # assume overlapping if CI data missing for a model
     a_low, a_high = ci_map[model_a]
     b_low, b_high = ci_map[model_b]
-    return max(a_low, b_low) < min(a_high, b_high)
+    return max(a_low, b_low) <= min(a_high, b_high)
 
 
 def build_validation_comparisons(
@@ -124,6 +133,9 @@ def build_validation_comparisons(
     seed: int = 42,
 ) -> list[ValidationComparison]:
     """Build validation comparisons from published judge results.
+
+    Auto-ties (``agreement == "auto"``) are skipped because their outputs are
+    identical and do not need human validation.
 
     Args:
         comparison_rows: Rows from the comparisons config of a results dataset.
@@ -138,14 +150,21 @@ def build_validation_comparisons(
 
     comps: list[ValidationComparison] = []
     for i, row in enumerate(comparison_rows):
+        if row.get("agreement") == "auto":
+            continue
+
         swapped = rng.random() < 0.5
         text_a = row.get("text_a", "")
         text_b = row.get("text_b", "")
+        reason = row.get("reason") or ""
+        agreement = row.get("agreement") or "1/1"
 
         if swapped:
             display_a, display_b = text_b, text_a
+            display_reason = _swap_reason_ab(reason) if reason else ""
         else:
             display_a, display_b = text_a, text_b
+            display_reason = reason
 
         comps.append(
             ValidationComparison(
@@ -154,8 +173,8 @@ def build_validation_comparisons(
                 model_a=row.get("model_a", ""),
                 model_b=row.get("model_b", ""),
                 winner=row.get("winner", "tie"),
-                reason=row.get("reason", ""),
-                agreement=row.get("agreement", "1/1"),
+                reason=reason,
+                agreement=agreement,
                 text_a=text_a,
                 text_b=text_b,
                 col_a=row.get("col_a", ""),
@@ -163,6 +182,7 @@ def build_validation_comparisons(
                 swapped=swapped,
                 display_text_a=display_a,
                 display_text_b=display_b,
+                display_reason=display_reason,
             )
         )
 
@@ -227,9 +247,94 @@ def build_validation_comparisons(
             swapped=c.swapped,
             display_text_a=c.display_text_a,
             display_text_b=c.display_text_b,
+            display_reason=c.display_reason,
         )
         for i, c in enumerate(ordered)
     ]
+
+
+def _annotation_key(ann: dict[str, Any]) -> ComparisonKey | None:
+    """Extract a stable comparison key from an annotation dict, or None if invalid."""
+    sample_idx = ann.get("sample_idx")
+    model_a = ann.get("model_a")
+    model_b = ann.get("model_b")
+    if (
+        not isinstance(sample_idx, int)
+        or isinstance(sample_idx, bool)
+        or not isinstance(model_a, str)
+        or not isinstance(model_b, str)
+        or not model_a
+        or not model_b
+    ):
+        return None
+    return comparison_key(sample_idx, model_a, model_b)
+
+
+def _resolve_human_winner(
+    ann: dict[str, Any],
+    comp: ValidationComparison,
+) -> Winner | None:
+    """Resolve an annotation's canonical winner relative to ``(comp.model_a, comp.model_b)``.
+
+    Returns ``None`` if ``winner`` is not in ``{"A", "B", "tie"}`` or cannot be
+    mapped to ``comp``'s models.
+    """
+    raw_winner = ann.get("winner")
+    if not isinstance(raw_winner, str) or raw_winner not in VALID_WINNERS:
+        return None
+
+    winner_model = ann.get("winner_model")
+    if isinstance(winner_model, str) and winner_model:
+        if raw_winner == "tie":
+            return "tie" if winner_model == "tie" else None
+        if winner_model == comp.model_a:
+            return "A"
+        if winner_model == comp.model_b:
+            return "B"
+        return None
+
+    swapped = bool(ann["swapped"]) if "swapped" in ann else comp.swapped
+    unswapped: str = raw_winner
+    if swapped:
+        if raw_winner == "A":
+            unswapped = "B"
+        elif raw_winner == "B":
+            unswapped = "A"
+
+    if unswapped == "tie":
+        return "tie"
+
+    ann_model_a = ann.get("model_a")
+    ann_model_b = ann.get("model_b")
+    chosen_model = ann_model_a if unswapped == "A" else ann_model_b
+    if chosen_model == comp.model_a:
+        return "A"
+    if chosen_model == comp.model_b:
+        return "B"
+    return None
+
+
+def _match_annotations(
+    annotations: list[dict[str, Any]],
+    comparisons: list[ValidationComparison],
+) -> list[tuple[ValidationComparison, Winner]]:
+    """Match annotations to comparisons by stable content key, deduplicating by latest entry."""
+    comp_by_key = {comparison_key(c.sample_idx, c.model_a, c.model_b): c for c in comparisons}
+    latest: dict[ComparisonKey, tuple[ValidationComparison, Winner]] = {}
+
+    for ann in annotations:
+        key = _annotation_key(ann)
+        if key is None:
+            continue
+        comp = comp_by_key.get(key)
+        if comp is None:
+            continue
+        human_winner = _resolve_human_winner(ann, comp)
+        if human_winner is None:
+            continue
+        latest[key] = (comp, human_winner)
+
+    return list(latest.values())
 
 
 def compute_agreement(
@@ -237,22 +342,9 @@ def compute_agreement(
     comparisons: list[ValidationComparison],
 ) -> AgreementStats:
     """Compute agreement between human annotations and judge verdicts."""
-    comp_by_id = {c.comparison_id: c for c in comparisons}
     stats = AgreementStats()
 
-    for ann in annotations:
-        comp = comp_by_id.get(ann.get("comparison_id"))
-        if not comp:
-            continue
-
-        # Unswap human vote
-        human_winner = ann["winner"]
-        if comp.swapped:
-            if human_winner == "A":
-                human_winner = "B"
-            elif human_winner == "B":
-                human_winner = "A"
-
+    for comp, human_winner in _match_annotations(annotations, comparisons):
         judge_winner = comp.winner
         stats.total += 1
 
@@ -269,30 +361,18 @@ def compute_agreement(
 def compute_human_elo(
     annotations: list[dict[str, Any]],
     comparisons: list[ValidationComparison],
-) -> Any:
+    n_bootstrap: int = 1000,
+) -> Leaderboard | None:
     """Compute ELO leaderboard from human annotations.
 
-    Returns a ``Leaderboard`` from ``elo.py``, or None if no annotations.
+    Returns a ``Leaderboard`` from ``elo.py``, or None if no valid matched annotations.
     """
     from ocr_bench.elo import ComparisonResult, compute_elo
 
-    comp_by_id = {c.comparison_id: c for c in comparisons}
     model_set: set[str] = set()
     results: list[ComparisonResult] = []
 
-    for ann in annotations:
-        comp = comp_by_id.get(ann.get("comparison_id"))
-        if not comp:
-            continue
-
-        # Unswap human vote to get canonical winner
-        human_winner = ann["winner"]
-        if comp.swapped:
-            if human_winner == "A":
-                human_winner = "B"
-            elif human_winner == "B":
-                human_winner = "A"
-
+    for comp, human_winner in _match_annotations(annotations, comparisons):
         model_set.add(comp.model_a)
         model_set.add(comp.model_b)
         results.append(
@@ -307,7 +387,7 @@ def compute_human_elo(
     if not results:
         return None
 
-    return compute_elo(results, sorted(model_set))
+    return compute_elo(results, sorted(model_set), n_bootstrap=n_bootstrap)
 
 
 def save_annotations(
@@ -315,19 +395,38 @@ def save_annotations(
     metadata: dict[str, Any],
     annotations: list[dict[str, Any]],
 ) -> None:
-    """Atomically save annotations to JSON file."""
+    """Atomically save annotations to JSON file via a unique temporary file."""
     data = {"metadata": metadata, "annotations": annotations}
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(data, f, indent=2)
-    os.replace(tmp, path)
+    target = Path(path)
+    parent = target.parent if str(target.parent) else Path(".")
+    parent.mkdir(parents=True, exist_ok=True)
+
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and os.path.exists(tmp_path):
+            os.unlink(tmp_path)
 
 
 def load_annotations(path: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Load annotations from JSON file. Returns (metadata, annotations)."""
     if not os.path.exists(path):
         return {}, []
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         data = json.load(f)
     return data.get("metadata", {}), data.get("annotations", [])
 
