@@ -52,18 +52,19 @@ except Exception:  # pragma: no cover
 
 
 # HTTP status codes that guarantee every comparison on this backend will fail
-# (bad/expired credentials or nonexistent model/endpoint). Per-page errors
-# such as 400 (context length), 413 (image too large), or 422 (content filter)
-# fail only that comparison so the run does not lose un-checkpointed progress.
-_FATAL_HTTP_STATUSES = frozenset({401, 403, 404})
+# (bad/expired credentials, exhausted provider credits, or nonexistent
+# model/endpoint). Per-page errors such as 400 (context length), 413 (image too
+# large), or 422 (content filter) fail only that comparison so the run does not
+# lose un-checkpointed progress.
+_FATAL_HTTP_STATUSES = frozenset({401, 402, 403, 404})
 
 
 class FatalJudgeError(RuntimeError):
-    """Raised on non-retryable judge configuration/auth errors (401/403/404).
+    """Raised on non-retryable judge configuration/billing/auth errors (401/402/403/404).
 
-    Bad/expired tokens (401/403) or unknown models/endpoints (404) will fail
-    on every comparison, so the run aborts immediately instead of burning
-    retries or publishing an empty board.
+    Bad/expired tokens (401/403), exhausted credits (402), or unknown
+    models/endpoints (404) will fail on every comparison, so the run aborts
+    immediately instead of burning retries or publishing an empty board.
     """
 
 
@@ -78,8 +79,8 @@ def _is_retryable(exc: Exception) -> bool:
     """Retry only *transient* judge failures.
 
     Retries connection/timeout errors and HTTP 408 (request timeout), 429
-    (rate limit), or 5xx (server) responses. Auth/missing-model errors
-    (401/403/404) and per-request client errors (400/413/422) are NOT retried.
+    (rate limit), or 5xx (server) responses. Auth/billing/missing-model errors
+    (401/402/403/404) and per-request client errors (400/413/422) are NOT retried.
     """
     status = _http_status(exc)
     if status is not None:
@@ -88,7 +89,7 @@ def _is_retryable(exc: Exception) -> bool:
 
 
 def _is_fatal(exc: BaseException) -> bool:
-    """True for run-wide non-retryable API errors (401/403 auth, 404 not found)."""
+    """True for run-wide non-retryable API errors (401/403 auth, 402 billing, 404 not found)."""
     if isinstance(exc, FatalJudgeError):
         return True
     return _http_status(exc) in _FATAL_HTTP_STATUSES
@@ -120,8 +121,8 @@ class JudgeBackend(abc.ABC):
         Returns a list of parsed results (one per comparison). Each result is a
         dict with ``winner`` and ``reason`` keys, or an empty dict on transient,
         per-comparison request (e.g. 400/413/422), or parse failure. Raises
-        :class:`FatalJudgeError` immediately on run-wide auth/endpoint errors
-        (401/403/404).
+        :class:`FatalJudgeError` immediately on run-wide auth/billing/endpoint
+        errors (401/402/403/404).
         """
         if self.concurrency <= 1 or len(comparisons) <= 1:
             results = []

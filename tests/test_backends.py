@@ -243,7 +243,7 @@ class TestJudgeErrorHandling:
         assert results[1] == {}
         assert results[2] == {"winner": "A", "reason": "ok"}
 
-    @pytest.mark.parametrize("status_code", [401, 403, 404])
+    @pytest.mark.parametrize("status_code", [401, 402, 403, 404])
     def test_fatal_auth_or_not_found_raises_immediately_sequential(self, status_code):
         judge = _FatalStatusJudge(status_code=status_code, concurrency=1)
         comps = [_make_comparison(i) for i in range(5)]

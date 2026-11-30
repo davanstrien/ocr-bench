@@ -1538,3 +1538,22 @@ class TestJudgeHardening:
             '<think>maybe {"winner": "A", "reason": "initial guess"} but actually B is'
         )
         assert parse_judge_output(truncated_think_with_draft_json) == {}
+
+        bare_close_think = (
+            'draft {"winner": "A", "reason": "draft"}</think>{"winner": "B", "reason": "final"}'
+        )
+        assert parse_judge_output(bare_close_think) == {"winner": "B", "reason": "final"}
+
+        literal_think_in_reason = '{"winner": "B", "reason": "mentions <think> in text"}'
+        assert parse_judge_output(literal_think_in_reason) == {
+            "winner": "B",
+            "reason": "mentions <think> in text",
+        }
+
+        literal_close_think_in_reason = (
+            '<think>reasoning</think>{"winner": "B", "reason": "mentions </think> in text"}'
+        )
+        assert parse_judge_output(literal_close_think_in_reason) == {
+            "winner": "B",
+            "reason": "mentions </think> in text",
+        }

@@ -1092,7 +1092,8 @@ def build_comparisons(
 # --- Output parsing ---
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
-_UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.IGNORECASE | re.DOTALL)
+_BARE_END_THINK_RE = re.compile(r"^.*</think>", re.IGNORECASE | re.DOTALL)
+_UNCLOSED_THINK_RE = re.compile(r"^\s*<think>.*$", re.IGNORECASE | re.DOTALL)
 _FENCED_BLOCK_RE = re.compile(r"```(?:[a-zA-Z0-9_-]+)?\s*(.*?)\s*```", re.DOTALL)
 
 
@@ -1136,8 +1137,19 @@ def parse_judge_output(text: str) -> dict[str, str]:
 
     Returns dict with "winner" and "reason" keys, or empty dict on failure.
     """
-    cleaned = _THINK_BLOCK_RE.sub("", text)
-    cleaned = _UNCLOSED_THINK_RE.sub("", cleaned).strip()
+    cleaned = _THINK_BLOCK_RE.sub("", text).strip()
+    # If cleaned is not already a standalone JSON object, handle two reasoning-
+    # model edge cases without clobbering literal "<think>"/"</think>" inside a
+    # JSON reason: (1) prompt-prefilled thinking that emits only a closing
+    # "</think>", and (2) truncated thinking that starts with "<think>" and
+    # never closes.
+    try:
+        direct = json.loads(cleaned) if cleaned else None
+    except json.JSONDecodeError:
+        direct = None
+    if not isinstance(direct, dict):
+        cleaned = _BARE_END_THINK_RE.sub("", cleaned)
+        cleaned = _UNCLOSED_THINK_RE.sub("", cleaned).strip()
     if not cleaned:
         logger.warning("Failed to parse judge output: %s", text[:200])
         return {}
