@@ -18,7 +18,7 @@ from ocr_bench.backends import (
     default_judge_spec,
     parse_judge_spec,
 )
-from ocr_bench.judge import Comparison
+from ocr_bench.judge import JUDGE_SCHEMA, Comparison
 
 
 class _StatusError(Exception):
@@ -65,6 +65,9 @@ def test_provider_spec_preserves_requested_concurrency(spec):
 class TestIsRetryable:
     def test_rate_limit_is_retried(self):
         assert _is_retryable(_StatusError(429)) is True
+
+    def test_request_timeout_is_retried(self):
+        assert _is_retryable(_StatusError(408)) is True
 
     def test_server_error_is_retried(self):
         assert _is_retryable(_StatusError(500)) is True
@@ -141,11 +144,13 @@ class TestParseJudgeSpec:
         assert isinstance(backend, OpenAICompatibleJudge)
         assert backend.name.startswith("openai-endpoint-")
         assert backend.temperature == 0.0
+        assert backend.extra_body == {"chat_template_kwargs": {"enable_thinking": False}}
 
     def test_non_hf_url_still_openai(self):
         """Non-HF URLs still route to OpenAICompatibleJudge."""
         backend = parse_judge_spec("https://my-vllm-server.example.com/v1")
         assert isinstance(backend, OpenAICompatibleJudge)
+        assert backend.extra_body is None
 
     @patch("ocr_bench.backends.OpenAI")
     @patch("huggingface_hub.get_token", return_value="hf_test_token")
@@ -159,7 +164,7 @@ class TestParseJudgeSpec:
             timeout=DEFAULT_TIMEOUT,
         )
         assert backend.model == ("judge" if suffix.endswith(":judge") else "default")
-        assert backend.extra_body is None
+        assert backend.extra_body == {"guided_json": JUDGE_SCHEMA}
 
     @patch("ocr_bench.backends.OpenAI")
     @patch("huggingface_hub.get_token", return_value="hf_test_token")
@@ -238,13 +243,35 @@ class TestJudgeErrorHandling:
         assert results[1] == {}
         assert results[2] == {"winner": "A", "reason": "ok"}
 
-    @pytest.mark.parametrize("status_code", [400, 401, 403, 404, 422])
-    def test_fatal_4xx_raises_immediately_sequential(self, status_code):
+    @pytest.mark.parametrize("status_code", [401, 403, 404])
+    def test_fatal_auth_or_not_found_raises_immediately_sequential(self, status_code):
         judge = _FatalStatusJudge(status_code=status_code, concurrency=1)
         comps = [_make_comparison(i) for i in range(5)]
         with pytest.raises(FatalJudgeError, match=f"HTTP {status_code}"):
             judge.judge(comps)
         assert judge.calls == 1  # aborted on first call, did not hammer all 5
+
+    @pytest.mark.parametrize("status_code", [400, 413, 422])
+    @pytest.mark.parametrize("concurrency", [1, 2])
+    def test_per_page_4xx_fails_only_that_comparison(self, status_code, concurrency):
+        """Page-specific 400/413/422 (e.g. oversized page) must not abort the run."""
+
+        class _SinglePageBadRequestJudge(JudgeBackend):
+            name = "page-4xx"
+
+            def __init__(self) -> None:
+                self.concurrency = concurrency
+
+            def _call_single(self, comp: Comparison) -> dict[str, str]:
+                if comp.sample_idx == 1:
+                    raise _StatusError(status_code)
+                return {"winner": "A", "reason": "ok"}
+
+        comps = [_make_comparison(i) for i in range(3)]
+        results = _SinglePageBadRequestJudge().judge(comps)
+        assert results[0] == {"winner": "A", "reason": "ok"}
+        assert results[1] == {}
+        assert results[2] == {"winner": "A", "reason": "ok"}
 
     def test_fatal_4xx_raises_concurrent(self):
         judge = _FatalStatusJudge(status_code=401, concurrency=4)
@@ -517,4 +544,16 @@ class TestOpenAICompatibleJudge:
         )
         judge.client = mock_client
         judge.judge([_make_comparison()])
-        assert "guided_json" in mock_client.chat.completions.create.call_args.kwargs["extra_body"]
+        call_kwargs = mock_client.chat.completions.create.call_args.kwargs
+        assert "guided_json" in call_kwargs["extra_body"]
+        assert "response_format" not in call_kwargs
+
+        ie_judge = OpenAICompatibleJudge(
+            base_url="https://abc.endpoints.huggingface.cloud/v1",
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+        )
+        ie_judge.client = mock_client
+        ie_judge.judge([_make_comparison()])
+        ie_kwargs = mock_client.chat.completions.create.call_args.kwargs
+        assert ie_kwargs["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+        assert ie_kwargs["response_format"] == {"type": "json_object"}

@@ -436,12 +436,26 @@ _CELL_TAGS = frozenset({"td", "th"})
 _ROW_RESET_TAGS = frozenset({"tr", "table", "thead", "tbody", "tfoot"})
 
 # Tags whose *content* is not visible document text — stripped in matched pairs
-# before parsing so an unclosed hallucinated <style>/<script> never swallows
-# the rest of the page.
+# before parsing, then any stray unclosed/unmatched tag is stripped too so
+# HTMLParser never enters CDATA mode on a hallucinated <style>/<script>.
 _SKIP_CONTENT_TAGS = frozenset({"script", "style", "template"})
 _SKIP_BLOCK_RE = re.compile(
     r"<(script|style|template)\b[^>]*>.*?</\1\s*>",
     re.IGNORECASE | re.DOTALL,
+)
+_STRAY_SKIP_TAG_RE = re.compile(
+    r"</?(?:script|style|template)\b[^>]*>",
+    re.IGNORECASE,
+)
+
+# Escape single-letter math inequalities (e.g. "0<p < 1", "x<b + c",
+# "x<b and y>z") before feeding mixed math+HTML text into HTMLParser. A genuine
+# single-letter HTML start tag (<p>, <b>, <a href="...">) is immediately closed
+# by ">" / "/>" or followed by an "attr=" attribute; anything else is math and
+# would otherwise make HTMLParser swallow subsequent markup up to the next ">".
+_SINGLE_LETTER_MATH_LT_RE = re.compile(
+    r"<([a-z])(?![a-zA-Z0-9_:-])(?!\s*(?:/?>|[a-zA-Z_:][\w:.-]*\s*=))",
+    re.IGNORECASE,
 )
 
 # Multi-letter known HTML tags (excludes single-letter tags a/b/i/p/q/s/u whose
@@ -580,6 +594,8 @@ def normalize_for_judge(text: str) -> str:
         if not text or not _KNOWN_TAG_RE.search(text):
             return text
         cleaned = _SKIP_BLOCK_RE.sub("", text)
+        cleaned = _STRAY_SKIP_TAG_RE.sub("", cleaned)
+        cleaned = _SINGLE_LETTER_MATH_LT_RE.sub(r"&lt;\1", cleaned)
         parser = _JudgeTextExtractor()
         parser.feed(cleaned)
         parser.close()
@@ -1076,6 +1092,7 @@ def build_comparisons(
 # --- Output parsing ---
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.IGNORECASE | re.DOTALL)
 _FENCED_BLOCK_RE = re.compile(r"```(?:[a-zA-Z0-9_-]+)?\s*(.*?)\s*```", re.DOTALL)
 
 
@@ -1119,7 +1136,8 @@ def parse_judge_output(text: str) -> dict[str, str]:
 
     Returns dict with "winner" and "reason" keys, or empty dict on failure.
     """
-    cleaned = _THINK_BLOCK_RE.sub("", text).strip()
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    cleaned = _UNCLOSED_THINK_RE.sub("", cleaned).strip()
     if not cleaned:
         logger.warning("Failed to parse judge output: %s", text[:200])
         return {}

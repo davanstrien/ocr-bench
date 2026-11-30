@@ -1462,6 +1462,26 @@ class TestJudgeHardening:
         assert "Section 1:" in out
         assert "Actual content that must survive." in out
 
+    @pytest.mark.parametrize("tag", ["<style>", "<script>", "<template>"])
+    def test_normalize_unclosed_skip_tag_still_flattens_following_html(self, tag):
+        text = (
+            f"Section 1: {tag} broken tag\n"
+            "<p>Hello world</p>"
+            "<table><tr><td>A</td><td>B</td></tr></table>"
+        )
+        out = normalize_for_judge(text)
+        assert out == "Section 1: broken tag\nHello world\nA | B"
+
+    def test_normalize_preserves_math_inequalities_alongside_html(self):
+        mixed = "if 0<p < 1 then\n<table><tr><td>a &amp; c</td><td>b</td></tr></table>\nx>y"
+        assert normalize_for_judge(mixed) == "if 0<p < 1 then\na & c | b\nx>y"
+
+        with_and = (
+            'if x<b and y>z then <p class="lead">Hello</p> '
+            '<a href="https://example.com">link</a> <b>bold</b>'
+        )
+        assert normalize_for_judge(with_and) == "if x<b and y>z then\nHello\nlink bold"
+
     def test_normalize_preserves_markdown_pipe_table_with_br(self):
         md = "| Col1 | Col2 |\n| --- | --- |\n| foo<br>bar | baz |"
         out = normalize_for_judge(md)
@@ -1513,3 +1533,8 @@ class TestJudgeHardening:
 
         unclosed_think = "<think>still thinking without json"
         assert parse_judge_output(unclosed_think) == {}
+
+        truncated_think_with_draft_json = (
+            '<think>maybe {"winner": "A", "reason": "initial guess"} but actually B is'
+        )
+        assert parse_judge_output(truncated_think_with_draft_json) == {}

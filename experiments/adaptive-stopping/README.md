@@ -1,5 +1,7 @@
 # Adaptive stopping counterfactual replay
 
+> **Historical note:** `replay.py` was written against `ocr_bench.adaptive`, which has since been removed after this experiment confirmed targeted allocation should not ship. Keep this directory as the recorded evidence; `replay.py` no longer runs against current `main`.
+
 **Recommendation: keep targeted allocation experimental and do not run a live trial.** Follow-up
 replays tested stronger adaptive allocation, fixed outcome-independent designs, and seven
 published boards spanning five collections and three Rubenstein judges. A newly collected

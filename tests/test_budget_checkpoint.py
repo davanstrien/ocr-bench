@@ -722,6 +722,69 @@ class TestBudget:
         assert judge.judged == 15
         assert _published_metadata(m_publish).budget_exhausted is True
 
+    def test_budget_exhausted_across_intermediate_all_auto_tie_batch(self):
+        # Batch 1 (5 pages) spends budget=5; batch 2 (5 pages) has only
+        # auto-ties; batch 3 (5 pages) still has judgeable pairs. Must scan
+        # past batch 2, mark budget_exhausted=True, and NOT harvest batch 2's
+        # auto-ties.
+        ds, ocr = make_ds(n=15, models=("a", "b"))
+        order = cli.judging_order(cli.sample_indices(15, None, 42), 42)
+        for page in order[5:10]:
+            ds._columns["col_b"][page] = ds._columns["col_a"][page]
+
+        judge, m_publish, _ = _run_judge(
+            ["--max-comparisons", "5", "--checkpoint-every", "0"],
+            ds,
+            ocr,
+            judge=FakeJudge(winner="tie"),
+        )
+        assert judge.judged == 5
+        meta = _published_metadata(m_publish)
+        assert meta.budget_exhausted is True
+        assert meta.auto_tied == 0
+        assert len(m_publish.call_args.args[1].comparison_log) == 5
+
+    def test_budget_exact_with_only_trailing_auto_ties_is_not_exhausted(self):
+        # Batch 1 (5 pages) spends budget=5; batch 2 (5 pages) has only
+        # auto-ties and no judgeable pairs remain anywhere. Budget was not
+        # exhausted, and the trailing auto-ties are recorded.
+        ds, ocr = make_ds(n=10, models=("a", "b"))
+        order = cli.judging_order(cli.sample_indices(10, None, 42), 42)
+        for page in order[5:10]:
+            ds._columns["col_b"][page] = ds._columns["col_a"][page]
+
+        judge, m_publish, _ = _run_judge(
+            ["--max-comparisons", "5", "--checkpoint-every", "0"],
+            ds,
+            ocr,
+            judge=FakeJudge(winner="tie"),
+        )
+        assert judge.judged == 5
+        meta = _published_metadata(m_publish)
+        assert meta.budget_exhausted is False
+        assert meta.auto_tied == 5
+        assert len(m_publish.call_args.args[1].comparison_log) == 10
+
+    def test_no_adaptive_uses_concurrency_for_batch_size(self):
+        # With --no-adaptive and --concurrency 8 on 2 models (1 pair/page),
+        # batch_samples scales up to 8 instead of staying stuck at 5.
+        ds, ocr = make_ds(n=10, models=("a", "b"))
+        batch_sizes: list[int] = []
+
+        class _RecordingJudge(FakeJudge):
+            def judge(self, comparisons):
+                batch_sizes.append(len(comparisons))
+                return super().judge(comparisons)
+
+        judge, _, _ = _run_judge(
+            ["--no-adaptive", "--concurrency", "8", "--checkpoint-every", "0"],
+            ds,
+            ocr,
+            judge=_RecordingJudge(),
+        )
+        assert judge.judged == 10
+        assert batch_sizes == [8, 2]
+
     def test_all_judge_failures_abort_without_publishing_even_with_auto_ties(self):
         # Page 0 is an auto-tie; page 1 is judgeable but the judge fails (returns {}).
         # Must abort with exit 1 instead of publishing an all-1500 auto-tie board.
@@ -1038,15 +1101,44 @@ class TestCheckpointFullRejudge:
 
 class TestCheckpointing:
     def test_checkpoints_fire_every_k(self):
-        # 30 comparisons across two 15-comparison batches, checkpoint every 10
-        # -> pushes at 10 and 25, then final publish handles the remainder.
+        # 30 comparisons with --checkpoint-every 10 -> pushes at 10, 20, and 30.
         ds, ocr = make_ds(n=10)
         judge, m_publish, m_checkpoint = _run_judge(
             ["--no-adaptive", "--checkpoint-every", "10"], ds, ocr
         )
         assert judge.judged == 30
-        assert m_checkpoint.call_count == 2
+        assert m_checkpoint.call_count == 3
         m_publish.assert_called_once()
+
+    def test_fatal_judge_error_mid_run_checkpoints_completed_results(self):
+        # If a fatal auth/404 error fires mid-run before the next periodic
+        # checkpoint, completed results are flushed via a best-effort checkpoint.
+        from ocr_bench.backends import FatalJudgeError
+
+        ds, ocr = make_ds(n=10, models=("a", "b"))
+        saved: list[list[ComparisonResult]] = []
+
+        class _ExpireAfterBatch1Judge(FakeJudge):
+            def __init__(self) -> None:
+                super().__init__()
+                self.calls = 0
+
+            def judge(self, comparisons):
+                self.calls += 1
+                if self.calls == 2:
+                    raise FatalJudgeError("fatal: HTTP 401")
+                return super().judge(comparisons)
+
+        with pytest.raises(FatalJudgeError, match="HTTP 401"):
+            _run_judge(
+                ["--checkpoint-every", "500"],
+                ds,
+                ocr,
+                judge=_ExpireAfterBatch1Judge(),
+                checkpoint_side_effect=lambda _repo, results, _models: saved.append(list(results)),
+            )
+        assert len(saved) == 1
+        assert len(saved[0]) == 5
 
     def test_checkpoint_off_never_pushes(self):
         ds, ocr = make_ds(n=10)

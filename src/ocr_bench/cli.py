@@ -66,6 +66,7 @@ from ocr_bench.judge import (
     validate_prompt_template,
 )
 from ocr_bench.publish import (
+    PREPROCESSING_VERSION,
     EvalMetadata,
     ensure_dataset_repo,
     evaluation_provenance_hash,
@@ -898,7 +899,6 @@ def _string_list(value: object) -> list[str] | None:
 _ALREADY_MEETS_STOPPING_RULE = (
     "[green]Existing comparisons already meet the adaptive stopping criteria.[/green]"
 )
-# Added in balanced mode. Targeted mode cannot be combined with --no-adaptive.
 _HOW_TO_JUDGE_MORE = (
     " To judge more pages anyway, run with [bold]--no-adaptive[/bold] (add "
     "[bold]--max-comparisons N[/bold] to judge N more comparisons)."
@@ -1518,6 +1518,7 @@ def cmd_judge(args: argparse.Namespace) -> None:
                         and latest_meta.get("max_ocr_text_len") == args.max_ocr_text_len
                         and latest_meta.get("judge_image_dim") == args.judge_image_dim
                         and latest_meta.get("min_chars") == args.min_chars
+                        and latest_meta.get("preprocessing_version") == PREPROCESSING_VERSION
                         and latest_meta.get("seed") == args.seed
                         and latest_meta.get("max_samples") == requested_max_samples
                     )
@@ -1606,7 +1607,7 @@ def cmd_judge(args: argparse.Namespace) -> None:
     # leaves a random subset of pages rather than the end of a sorted dataset.
     all_indices = judging_order(judged_sample, args.seed)
     n_pairs = len(model_names) * (len(model_names) - 1) // 2
-    batch_samples = 5
+    batch_samples = 5 if adaptive else max(5, args.concurrency)
     min_before_check = max(3 * n_pairs, 20)
     already_converged = False
 
@@ -1631,128 +1632,152 @@ def cmd_judge(args: argparse.Namespace) -> None:
 
     stored_pages = {result.sample_idx for result in existing_results}
     looked_at_stored_results = not adaptive
+    # Auto-tie-only batches encountered after total_comparisons hits
+    # max_comparisons. Held back until the rest of the sample is checked:
+    # discarded if any later batch has a judgeable pair (budget exhausted),
+    # recorded after the loop if no judgeable pairs remain.
+    trailing_auto_batches: list[list[Comparison]] = []
 
-    for batch_num, batch_start in enumerate(range(0, len(all_indices), batch_samples)):
-        batch_indices = all_indices[batch_start : batch_start + batch_samples]
-        batch_comps = build_comparisons(
-            ds,
-            ocr_columns,
-            skip_samples=skip_samples,
-            indices=batch_indices,
-            seed=args.seed,
-            min_chars=args.min_chars,
-            prompt_template=prompt_template,
-            max_ocr_text_len=args.max_ocr_text_len,
-            judge_image_dim=args.judge_image_dim,
-            normalize=normalize,
-        )
-        if not batch_comps:
-            continue
+    try:
+        for batch_num, batch_start in enumerate(range(0, len(all_indices), batch_samples)):
+            batch_indices = all_indices[batch_start : batch_start + batch_samples]
+            batch_comps = build_comparisons(
+                ds,
+                ocr_columns,
+                skip_samples=skip_samples,
+                indices=batch_indices,
+                seed=args.seed,
+                min_chars=args.min_chars,
+                prompt_template=prompt_template,
+                max_ocr_text_len=args.max_ocr_text_len,
+                judge_image_dim=args.judge_image_dim,
+                normalize=normalize,
+            )
+            if not batch_comps:
+                continue
 
-        # This is the first batch with work left: every batch before it is
-        # complete. When every stored comparison is on a page of those earlier
-        # batches, the stored comparisons are exactly the first batches of the
-        # visiting order, and they end at the end of a batch: the point where a
-        # run looks at the stopping rule. Look at it now, so a rerun of a board
-        # that already meets the rule makes no judge call.
-        #
-        # In every other case the batch is judged first and the rule is checked
-        # at its end, as in a run that was never stopped (partly judged batch
-        # after a budget stop or checkpoint kill, added model, earlier failed
-        # batch, or results stored in another visiting order).
-        if not looked_at_stored_results:
-            looked_at_stored_results = True
-            pages_of_earlier_batches = set(all_indices[:batch_start])
-            if len(existing_results) >= min_before_check and stored_pages.issubset(
-                pages_of_earlier_batches
-            ):
-                resumed_board = compute_elo(existing_results, model_names)
-                if rankings_resolved(resumed_board):
-                    console.print(_ALREADY_MEETS_STOPPING_RULE + _HOW_TO_JUDGE_MORE)
-                    already_converged = True
+            # This is the first batch with work left: every batch before it is
+            # complete. When every stored comparison is on a page of those earlier
+            # batches, the stored comparisons are exactly the first batches of the
+            # visiting order, and they end at the end of a batch: the point where a
+            # run looks at the stopping rule. Look at it now, so a rerun of a board
+            # that already meets the rule makes no judge call.
+            #
+            # In every other case the batch is judged first and the rule is checked
+            # at its end, as in a run that was never stopped (partly judged batch
+            # after a budget stop or checkpoint kill, added model, earlier failed
+            # batch, or results stored in another visiting order).
+            if not looked_at_stored_results:
+                looked_at_stored_results = True
+                pages_of_earlier_batches = set(all_indices[:batch_start])
+                if len(existing_results) >= min_before_check and stored_pages.issubset(
+                    pages_of_earlier_batches
+                ):
+                    resumed_board = compute_elo(existing_results, model_names)
+                    if rankings_resolved(resumed_board):
+                        console.print(_ALREADY_MEETS_STOPPING_RULE + _HOW_TO_JUDGE_MORE)
+                        already_converged = True
+                        break
+
+            # Global budget: judge at most N pairs. The run stops at the last
+            # judged pair that fits; the comparisons built after it are dropped,
+            # auto-ties included. With the random visiting order above, they come
+            # from random pages.
+            if max_comparisons is not None:
+                remaining_budget = max_comparisons - total_comparisons
+                if remaining_budget <= 0:
+                    if any(c.auto_result is None for c in batch_comps):
+                        budget_exhausted = True
+                        trailing_auto_batches.clear()
+                        break
+                    trailing_auto_batches.append(batch_comps)
+                    continue
+                batch_comps, hit_budget = _trim_to_budget(batch_comps, remaining_budget)
+                if hit_budget:
+                    budget_exhausted = True
+                if not batch_comps:
                     break
 
-        # Global budget: judge at most N pairs. The run stops at the last
-        # judged pair that fits; the comparisons built after it are dropped,
-        # auto-ties included. With the random visiting order above, they come
-        # from random pages.
-        if max_comparisons is not None:
-            remaining_budget = max_comparisons - total_comparisons
-            if remaining_budget <= 0:
-                if any(c.auto_result is None for c in batch_comps):
-                    budget_exhausted = True
-                break
-            batch_comps, hit_budget = _trim_to_budget(batch_comps, remaining_budget)
-            if hit_budget:
-                budget_exhausted = True
-            if not batch_comps:
-                break
-
-        # Judge in chunks when checkpoint_every is smaller than one 5-page batch
-        # (common in tests or tiny checkpoint intervals), otherwise one call.
-        judgeable_in_batch = sum(c.auto_result is None for c in batch_comps)
-        chunk_size = (
-            checkpoint_every
-            if (checkpoint_every and checkpoint_every < judgeable_in_batch)
-            else len(batch_comps)
-        )
-        batch_results_count = 0
-        for sub_start in range(0, len(batch_comps), chunk_size):
-            sub = batch_comps[sub_start : sub_start + chunk_size]
-            sub_auto = sum(c.auto_result is not None for c in sub)
-            sub_results = _judge_batch(sub)
-            new_results.extend(sub_results)
-            batch_results_count += len(sub_results)
-            n_auto_total += sub_auto
-            total_comparisons += len(sub) - sub_auto
-
-            if (
+            # Judge in chunks when checkpoint_every is smaller than one batch
+            # (common in tests or tiny checkpoint intervals), otherwise one call.
+            judgeable_in_batch = sum(c.auto_result is None for c in batch_comps)
+            chunk_size = (
                 checkpoint_every
-                and results_repo
-                and total_comparisons - last_checkpoint >= checkpoint_every
-            ):
-                if _checkpoint(
-                    results_repo,
-                    existing_results + new_results + preserved_out_of_grid_results,
-                    publication_model_names,
+                if (checkpoint_every and checkpoint_every < judgeable_in_batch)
+                else len(batch_comps)
+            )
+            batch_results_count = 0
+            for sub_start in range(0, len(batch_comps), chunk_size):
+                sub = batch_comps[sub_start : sub_start + chunk_size]
+                sub_auto = sum(c.auto_result is not None for c in sub)
+                sub_results = _judge_batch(sub)
+                new_results.extend(sub_results)
+                batch_results_count += len(sub_results)
+                n_auto_total += sub_auto
+                total_comparisons += len(sub) - sub_auto
+
+                if (
+                    checkpoint_every
+                    and results_repo
+                    and total_comparisons - last_checkpoint >= checkpoint_every
                 ):
-                    last_checkpoint = total_comparisons
+                    if _checkpoint(
+                        results_repo,
+                        existing_results + new_results + preserved_out_of_grid_results,
+                        publication_model_names,
+                    ):
+                        last_checkpoint = total_comparisons
 
-        total = len(existing_results) + len(new_results)
-        console.print(f"  Batch {batch_num + 1}: {batch_results_count} new, {total} total")
+            total = len(existing_results) + len(new_results)
+            console.print(f"  Batch {batch_num + 1}: {batch_results_count} new, {total} total")
 
-        if budget_exhausted:
-            break
-
-        if adaptive and total >= min_before_check:
-            accumulated = existing_results + new_results
-            board = compute_elo(accumulated, model_names)
-
-            if board.elo_ci:
-                console.print("  CI gaps:")
-                for (hi_model, _), (lo_model, _) in pairwise(board.ranked):
-                    hi_ci = board.elo_ci.get(hi_model)
-                    lo_ci = board.elo_ci.get(lo_model)
-                    if hi_ci is None or lo_ci is None:
-                        continue
-                    gap = hi_ci[0] - lo_ci[1]
-                    resolved = (
-                        board.has_enough_pages_to_resolve(hi_model)
-                        and board.has_enough_pages_to_resolve(lo_model)
-                        and gap > 0
-                    )
-                    status = (
-                        "[green]ok[/green]" if resolved else f"[yellow]overlap {-gap:.0f}[/yellow]"
-                    )
-                    console.print(f"    {hi_model} vs {lo_model}: gap={gap:+.0f} {status}")
-
-            if rankings_resolved(board):
-                remaining = len(all_indices) - batch_start - len(batch_indices)
-                console.print(
-                    f"[green]Adaptive stopping criteria met after {total} comparisons! "
-                    f"Skipped up to ~{remaining * n_pairs} remaining.[/green]"
-                )
+            if budget_exhausted:
                 break
+
+            if adaptive and total >= min_before_check:
+                accumulated = existing_results + new_results
+                board = compute_elo(accumulated, model_names)
+
+                if board.elo_ci:
+                    console.print("  CI gaps:")
+                    for (hi_model, _), (lo_model, _) in pairwise(board.ranked):
+                        hi_ci = board.elo_ci.get(hi_model)
+                        lo_ci = board.elo_ci.get(lo_model)
+                        if hi_ci is None or lo_ci is None:
+                            continue
+                        gap = hi_ci[0] - lo_ci[1]
+                        resolved = (
+                            board.has_enough_pages_to_resolve(hi_model)
+                            and board.has_enough_pages_to_resolve(lo_model)
+                            and gap > 0
+                        )
+                        status = (
+                            "[green]ok[/green]"
+                            if resolved
+                            else f"[yellow]overlap {-gap:.0f}[/yellow]"
+                        )
+                        console.print(f"    {hi_model} vs {lo_model}: gap={gap:+.0f} {status}")
+
+                if rankings_resolved(board):
+                    remaining = len(all_indices) - batch_start - len(batch_indices)
+                    console.print(
+                        f"[green]Adaptive stopping criteria met after {total} comparisons! "
+                        f"Skipped up to ~{remaining * n_pairs} remaining.[/green]"
+                    )
+                    break
+    except FatalJudgeError:
+        if results_repo and new_results:
+            _checkpoint(
+                results_repo,
+                existing_results + new_results + preserved_out_of_grid_results,
+                publication_model_names,
+            )
+        raise
+
+    if not budget_exhausted and trailing_auto_batches:
+        for auto_batch in trailing_auto_batches:
+            n_auto_total += len(auto_batch)
+            new_results.extend(_judge_batch(auto_batch))
 
     if budget_exhausted:
         console.print(

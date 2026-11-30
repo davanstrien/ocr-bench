@@ -19,6 +19,12 @@ from ocr_bench.run import MODEL_REGISTRY
 
 logger = structlog.get_logger()
 
+# Bumped whenever text normalization, min-char filtering, or auto-tie rules
+# change in a way that alters what the judge sees or which pairs are auto-tied.
+# Recorded in metadata and included in evaluation_provenance_hash so boards
+# judged under different preprocessing rules fail closed on resume.
+PREPROCESSING_VERSION = 2
+
 
 @dataclass
 class EvalMetadata:
@@ -95,6 +101,7 @@ class EvalMetadata:
     # Changes verdicts, so it's provenance alongside the caps.
     judge_text_mode: str = "normalized"
     min_chars: int = DEFAULT_MIN_CHARS
+    preprocessing_version: int = PREPROCESSING_VERSION
     # Whether adaptive early stopping was enabled (default True) or disabled (--no-adaptive).
     adaptive: bool | None = None
     # The ocr-bench version that judged this run.
@@ -320,6 +327,7 @@ def evaluation_provenance_hash(
     judge_image_dim: int,
     max_tokens: int,
     min_chars: int,
+    preprocessing_version: int = PREPROCESSING_VERSION,
 ) -> str:
     """Hash every input that determines which verdicts are safe to reuse.
 
@@ -343,6 +351,7 @@ def evaluation_provenance_hash(
         "judge_image_dim": judge_image_dim,
         "max_tokens": max_tokens,
         "min_chars": min_chars,
+        "preprocessing_version": preprocessing_version,
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()
@@ -441,6 +450,7 @@ def build_metadata_row(metadata: EvalMetadata) -> dict:
         "judge_image_dim": metadata.judge_image_dim,
         "judge_text_mode": metadata.judge_text_mode,
         "min_chars": metadata.min_chars,
+        "preprocessing_version": metadata.preprocessing_version,
         "adaptive": metadata.adaptive,
         "ocr_bench_version": metadata.ocr_bench_version,
     }

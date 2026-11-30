@@ -17,7 +17,7 @@ from huggingface_hub import InferenceClient
 from openai import APIConnectionError, OpenAI
 
 from ocr_bench.elo import VALID_WINNERS
-from ocr_bench.judge import Comparison, parse_judge_output
+from ocr_bench.judge import JUDGE_SCHEMA, Comparison, parse_judge_output
 
 logger = structlog.get_logger()
 
@@ -51,12 +51,19 @@ except Exception:  # pragma: no cover
     pass
 
 
-class FatalJudgeError(RuntimeError):
-    """Raised on non-retryable judge configuration/request errors (4xx except 429).
+# HTTP status codes that guarantee every comparison on this backend will fail
+# (bad/expired credentials or nonexistent model/endpoint). Per-page errors
+# such as 400 (context length), 413 (image too large), or 422 (content filter)
+# fail only that comparison so the run does not lose un-checkpointed progress.
+_FATAL_HTTP_STATUSES = frozenset({401, 403, 404})
 
-    Bad/expired tokens (401/403), unknown models (404), or rejected payloads
-    (400/422) will fail on every comparison, so the run aborts immediately
-    instead of burning budget or publishing an empty board.
+
+class FatalJudgeError(RuntimeError):
+    """Raised on non-retryable judge configuration/auth errors (401/403/404).
+
+    Bad/expired tokens (401/403) or unknown models/endpoints (404) will fail
+    on every comparison, so the run aborts immediately instead of burning
+    retries or publishing an empty board.
     """
 
 
@@ -70,23 +77,21 @@ def _http_status(exc: BaseException) -> int | None:
 def _is_retryable(exc: Exception) -> bool:
     """Retry only *transient* judge failures.
 
-    Retries connection/timeout errors and HTTP 429 (rate limit) or 5xx
-    (server) responses. Fatal errors — a bad/expired token, a typo'd model
-    id, or any other 4xx — are NOT retried, so they surface immediately
-    instead of after several pointless backoffs.
+    Retries connection/timeout errors and HTTP 408 (request timeout), 429
+    (rate limit), or 5xx (server) responses. Auth/missing-model errors
+    (401/403/404) and per-request client errors (400/413/422) are NOT retried.
     """
     status = _http_status(exc)
     if status is not None:
-        return status == 429 or status >= 500
+        return status in (408, 429) or status >= 500
     return isinstance(exc, _TRANSPORT_ERRORS)
 
 
 def _is_fatal(exc: BaseException) -> bool:
-    """True for non-retryable 4xx API errors (auth, model not found, bad request)."""
+    """True for run-wide non-retryable API errors (401/403 auth, 404 not found)."""
     if isinstance(exc, FatalJudgeError):
         return True
-    status = _http_status(exc)
-    return status is not None and 400 <= status < 500 and status != 429
+    return _http_status(exc) in _FATAL_HTTP_STATUSES
 
 
 def _extract_content(response: Any) -> str:
@@ -113,9 +118,10 @@ class JudgeBackend(abc.ABC):
         """Run the judge on a list of comparisons (concurrently if supported).
 
         Returns a list of parsed results (one per comparison). Each result is a
-        dict with ``winner`` and ``reason`` keys, or an empty dict on transient
-        or parse failure. Raises :class:`FatalJudgeError` immediately on
-        non-retryable 4xx API errors (400/401/403/404/422).
+        dict with ``winner`` and ``reason`` keys, or an empty dict on transient,
+        per-comparison request (e.g. 400/413/422), or parse failure. Raises
+        :class:`FatalJudgeError` immediately on run-wide auth/endpoint errors
+        (401/403/404).
         """
         if self.concurrency <= 1 or len(comparisons) <= 1:
             results = []
@@ -127,11 +133,16 @@ class JudgeBackend(abc.ABC):
                         if isinstance(exc, FatalJudgeError):
                             raise
                         raise FatalJudgeError(f"{self.name}: {exc}") from exc
-                    logger.warning("judge_call_failed", idx=i, error=str(exc))
+                    logger.warning(
+                        "judge_call_failed",
+                        idx=i,
+                        status=_http_status(exc),
+                        error=str(exc),
+                    )
                     results.append({})
             return results
 
-        # Concurrent execution preserving order; cancel remaining futures on fatal 4xx.
+        # Concurrent execution preserving order; cancel remaining futures on fatal errors.
         results: list[dict[str, str]] = [{}] * len(comparisons)
         pool = ThreadPoolExecutor(max_workers=self.concurrency)
         try:
@@ -149,7 +160,12 @@ class JudgeBackend(abc.ABC):
                         if isinstance(exc, FatalJudgeError):
                             raise
                         raise FatalJudgeError(f"{self.name}: {exc}") from exc
-                    logger.warning("judge_call_failed", idx=idx, error=str(exc))
+                    logger.warning(
+                        "judge_call_failed",
+                        idx=idx,
+                        status=_http_status(exc),
+                        error=str(exc),
+                    )
                     results[idx] = {}
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
@@ -247,8 +263,9 @@ class OpenAICompatibleJudge(JudgeBackend):
             "messages": comp.messages,
             "max_tokens": self.max_tokens,
             "temperature": self.temperature,
-            "response_format": {"type": "json_object"},
         }
+        if not (self.extra_body and "guided_json" in self.extra_body):
+            kwargs["response_format"] = {"type": "json_object"}
         if self.extra_body is not None:
             kwargs["extra_body"] = self.extra_body
         response = self.client.chat.completions.create(**kwargs)
@@ -307,9 +324,7 @@ def parse_judge_spec(
         parsed_url = urlsplit(url_part)
         hostname = (parsed_url.hostname or "").lower()
         is_https = parsed_url.scheme == "https"
-        if is_https and (
-            hostname.endswith(".endpoints.huggingface.cloud") or hostname.endswith(".hf.jobs")
-        ):
+        if is_https and hostname.endswith(".endpoints.huggingface.cloud"):
             from huggingface_hub import get_token
 
             base_url = url_part.rstrip("/")
@@ -320,6 +335,23 @@ def parse_judge_spec(
                 model=model_name,
                 api_key=get_token() or "not-needed",
                 max_tokens=max_tokens,
+                temperature=0.0,
+                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+                concurrency=concurrency,
+            )
+        if is_https and hostname.endswith(".hf.jobs"):
+            # Jobs serving runs vLLM, so enforce the structured JSON schema.
+            from huggingface_hub import get_token
+
+            base_url = url_part.rstrip("/")
+            if not base_url.endswith("/v1"):
+                base_url += "/v1"
+            return OpenAICompatibleJudge(
+                base_url=base_url,
+                model=model_name,
+                api_key=get_token() or "not-needed",
+                max_tokens=max_tokens,
+                extra_body={"guided_json": JUDGE_SCHEMA},
                 concurrency=concurrency,
             )
         return OpenAICompatibleJudge(
@@ -357,15 +389,21 @@ def aggregate_jury_votes(
 ) -> list[dict[str, Any]]:
     """Aggregate votes from multiple judges using strict-majority voting.
 
+    Requires a strict majority of *valid* votes (``> len(votes) / 2``); splits
+    (e.g. A/B with one failed judge) and mere pluralities (e.g. 2-1-1) resolve
+    to ``"tie"``. ``agreement`` is always reported as
+    ``"<verdict_votes>/<total_judges>"`` so failed judges stay visible in the
+    denominator (for example ``"0/3"`` on an A/B split with one failed judge,
+    or ``"1/3"`` when only one of three judges returned a valid verdict).
+
     Args:
         all_results: List of result lists, one per judge. Each inner list
             has one dict per comparison.
         judge_names: Names of the judges (same order as *all_results*).
 
     Returns:
-        One dict per comparison with ``winner``, ``reason``, and ``agreement``
-        (``"<verdict_votes>/<total_judges>"``), or ``{}`` if no judge produced
-        a valid verdict.
+        One dict per comparison with ``winner``, ``reason``, and ``agreement``,
+        or ``{}`` if no judge produced a valid verdict.
     """
     if not all_results:
         return []

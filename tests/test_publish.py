@@ -9,6 +9,7 @@ import pytest
 
 from ocr_bench.elo import ComparisonResult, Leaderboard, compute_elo
 from ocr_bench.publish import (
+    PREPROCESSING_VERSION,
     EvalMetadata,
     _align_metadata_rows,
     build_leaderboard_rows,
@@ -207,13 +208,14 @@ class TestEvaluationProvenanceHash:
             "min_chars": 20,
         }
 
-    def test_hash_is_unchanged_from_0_0_6(self):
-        # Pinned with ocr-bench 0.0.6. A different value means results repos
-        # written by 0.0.6 can no longer resume. Reporting fields such as
-        # EvalMetadata.model_coverage must never enter this hash.
-        assert evaluation_provenance_hash(**self._kwargs()) == (
-            "c33ed457a7e36655aa0a1fef07311ffe27146e5df90be22ebc3d9525e1e7cdb8"
-        )
+    def test_hash_pins_preprocessing_v2_and_differs_from_0_0_6(self):
+        # Bumped to preprocessing_version=2 when HTML normalization, min_chars,
+        # and auto-tie rules changed so older boards fail closed on resume
+        # instead of silently mixing incompatible verdicts. Reporting fields
+        # such as EvalMetadata.model_coverage must never enter this hash.
+        h = evaluation_provenance_hash(**self._kwargs())
+        assert h != "c33ed457a7e36655aa0a1fef07311ffe27146e5df90be22ebc3d9525e1e7cdb8"
+        assert h == "a3d359890d31a6cf1522d553ce3bf819705ec3931d5d51668ae71a5f0cb244f6"
 
     def test_is_stable_across_mapping_order(self):
         kwargs = self._kwargs()
@@ -238,6 +240,7 @@ class TestEvaluationProvenanceHash:
             ("max_ocr_text_len", 1000),
             ("judge_image_dim", 512),
             ("max_tokens", 2048),
+            ("preprocessing_version", 1),
         ],
     )
     def test_changes_when_guarded_input_changes(self, field, changed):
@@ -245,6 +248,17 @@ class TestEvaluationProvenanceHash:
         original = evaluation_provenance_hash(**kwargs)
         kwargs[field] = changed
         assert evaluation_provenance_hash(**kwargs) != original
+
+    def test_metadata_row_records_preprocessing_version(self):
+        meta = EvalMetadata(
+            source_dataset="repo/data",
+            judge_models=["judge-a"],
+            seed=42,
+            max_samples=10,
+            total_comparisons=30,
+            valid_comparisons=28,
+        )
+        assert build_metadata_row(meta)["preprocessing_version"] == PREPROCESSING_VERSION
 
     def test_openai_compatible_endpoint_is_part_of_identity(self):
         kwargs = self._kwargs()
