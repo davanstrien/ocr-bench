@@ -51,8 +51,8 @@ from ocr_bench.elo import (
     MIN_PAGES_TO_RESOLVE,
     ComparisonResult,
     Leaderboard,
-    _unswap_winner,
     compute_elo,
+    rankable_together,
 )
 from ocr_bench.judge import sample_indices
 from ocr_bench.publish import (
@@ -630,40 +630,6 @@ def rankable_models(
     if len(kept) < 2 or not rankable_together(kept, between):
         return [], []
     return kept, between
-
-
-def rankable_together(models: list[str], comparisons: list[ComparisonResult]) -> bool:
-    """Whether Bradley-Terry gives every model a finite rating from these comparisons.
-
-    Draw an arrow from each model to every model it beat or tied. The fit has a
-    finite rating for every model only when each model can reach every other
-    along the arrows. It fails when two groups were never compared (targeted
-    runs judge only some pairs), and when one group beat or lost to the other in
-    every comparison: a model that won all its comparisons gets an unbounded
-    rating and a zero-width interval.
-    """
-    beat: dict[str, set[str]] = {model: set() for model in models}
-    beaten_by: dict[str, set[str]] = {model: set() for model in models}
-    for c in comparisons:
-        if c.model_a not in beat or c.model_b not in beat:
-            continue
-        winner = _unswap_winner(c.winner, c.swapped)
-        if winner in ("A", "tie"):
-            beat[c.model_a].add(c.model_b)
-            beaten_by[c.model_b].add(c.model_a)
-        if winner in ("B", "tie"):
-            beat[c.model_b].add(c.model_a)
-            beaten_by[c.model_a].add(c.model_b)
-    return _reaches_all(models, beat) and _reaches_all(models, beaten_by)
-
-
-def _reaches_all(models: list[str], arrows: dict[str, set[str]]) -> bool:
-    reached, todo = {models[0]}, [models[0]]
-    while todo:
-        for other in arrows[todo.pop()] - reached:
-            reached.add(other)
-            todo.append(other)
-    return reached == set(models)
 
 
 def _has_line_break(text: str) -> bool:

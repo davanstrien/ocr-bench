@@ -1,17 +1,33 @@
-"""Bradley-Terry MLE rating computation for pairwise comparisons."""
+"""Bradley-Terry rating computation for pairwise comparisons."""
 
 from __future__ import annotations
 
 import math
 import random
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Literal
 
 import numpy as np
 from scipy.optimize import minimize
+from scipy.special import expit
 
 INITIAL_ELO: float = 1500.0
+VALID_WINNERS: frozenset[str] = frozenset({"A", "B", "tie"})
+
+# Weak L2 Gaussian prior on log-strengths (lambda = 0.05, sigma ~= 4.47 in
+# natural log-odds, ~777 Elo SD). Makes the objective strictly convex with a
+# unique zero-centered minimum so 100%-win/loss models and bootstrap replicates
+# stay finite without poisoning unrelated models' CIs, while barely shifting
+# well-identified ratings (<1 Elo on typical boards).
+BT_PRIOR_STRENGTH: float = 0.05
+_ELO_SCALE: float = 400.0 / math.log(10.0)
+
+# Swap judge references like "Output A"/"Output B" or "Model A"/"Model B" when
+# canonicalising swapped reasons. Deliberately requires uppercase A/B and a
+# preceding label noun so English articles ("output a clean line") are untouched.
+_REASON_AB_RE = re.compile(r"\b((?i:output|model|option|ocr|transcription)\s+)([AB])\b")
 
 Winner = Literal["A", "B", "tie"]
 ShownFirst = Literal["A", "B", ""]
@@ -106,13 +122,58 @@ class Leaderboard:
 
 
 def _unswap_winner(winner: Winner, swapped: bool) -> Winner:
-    """Unswap winner if positions were randomized."""
+    """Validate and unswap winner if positions were randomized."""
+    if winner not in VALID_WINNERS:
+        raise ValueError(f"Invalid winner: {winner!r} (expected 'A', 'B', or 'tie')")
     if swapped:
         if winner == "A":
             return "B"
-        elif winner == "B":
+        if winner == "B":
             return "A"
     return winner
+
+
+def _swap_reason_ab(reason: str) -> str:
+    """Flip A/B label references in a judge reason when display order was swapped."""
+    return _REASON_AB_RE.sub(
+        lambda m: f"{m.group(1)}{'B' if m.group(2) == 'A' else 'A'}",
+        reason,
+    )
+
+
+def rankable_together(models: list[str], comparisons: list[ComparisonResult]) -> bool:
+    """Whether the comparison graph identifies every model's rating without a prior.
+
+    Draw an arrow from each model to every model it beat or tied. Under
+    unregularized Bradley-Terry (Ford's condition), ratings are uniquely
+    identified by the data alone iff every model can reach every other along the
+    arrows. This is False when two groups were never compared, or when one group
+    beat or lost to the other in every comparison.
+    """
+    if len(models) < 2:
+        return False
+    beat: dict[str, set[str]] = {model: set() for model in models}
+    beaten_by: dict[str, set[str]] = {model: set() for model in models}
+    for c in comparisons:
+        if c.model_a not in beat or c.model_b not in beat or c.model_a == c.model_b:
+            continue
+        winner = _unswap_winner(c.winner, c.swapped)
+        if winner in ("A", "tie"):
+            beat[c.model_a].add(c.model_b)
+            beaten_by[c.model_b].add(c.model_a)
+        if winner in ("B", "tie"):
+            beat[c.model_b].add(c.model_a)
+            beaten_by[c.model_a].add(c.model_b)
+    return _reaches_all(models, beat) and _reaches_all(models, beaten_by)
+
+
+def _reaches_all(models: list[str], arrows: dict[str, set[str]]) -> bool:
+    reached, todo = {models[0]}, [models[0]]
+    while todo:
+        for other in arrows[todo.pop()] - reached:
+            reached.add(other)
+            todo.append(other)
+    return reached == set(models)
 
 
 def _build_win_matrix(
@@ -127,6 +188,8 @@ def _build_win_matrix(
     models_seen: set[str] = set()
 
     for r in results:
+        if r.model_a == r.model_b:
+            raise ValueError(f"Self-comparison for model {r.model_a!r}")
         winner = _unswap_winner(r.winner, r.swapped)
         models_seen.add(r.model_a)
         models_seen.add(r.model_b)
@@ -145,22 +208,28 @@ def _build_win_matrix(
 def _bt_mle(
     win_counts: dict[tuple[str, str], float],
     model_names: list[str],
+    prior: float = BT_PRIOR_STRENGTH,
 ) -> dict[str, float]:
-    """Fit Bradley-Terry model via maximum likelihood estimation.
+    """Fit regularized Bradley-Terry log-strengths via L-BFGS-B.
 
-    Returns theta (strength) per model. Uses scipy L-BFGS-B on the
-    negative log-likelihood with log-parameterization for positivity.
+    Returns zero-centered ``log_theta`` per model (``theta = exp(log_theta)``).
+    A weak L2 prior makes the objective strictly convex and invariant to model
+    ordering, preventing divergence on 100%-win/loss models or disconnected
+    components while leaving well-identified ratings virtually unchanged.
     """
     n = len(model_names)
     if n == 0:
         return {}
     if n == 1:
-        return {model_names[0]: 1.0}
+        return {model_names[0]: 0.0}
 
     idx = {name: i for i, name in enumerate(model_names)}
 
-    # Collect all pairs with nonzero games
-    pairs: list[tuple[int, int, float, float]] = []
+    # Collect all unordered pairs with nonzero games
+    i_list: list[int] = []
+    j_list: list[int] = []
+    w_ij_list: list[float] = []
+    w_ji_list: list[float] = []
     for i_name in model_names:
         for j_name in model_names:
             if i_name >= j_name:
@@ -168,65 +237,55 @@ def _bt_mle(
             w_ij = win_counts.get((i_name, j_name), 0.0)
             w_ji = win_counts.get((j_name, i_name), 0.0)
             if w_ij + w_ji > 0:
-                pairs.append((idx[i_name], idx[j_name], w_ij, w_ji))
+                i_list.append(idx[i_name])
+                j_list.append(idx[j_name])
+                w_ij_list.append(w_ij)
+                w_ji_list.append(w_ji)
 
-    if not pairs:
-        return {name: 1.0 for name in model_names}
+    if not i_list:
+        return dict.fromkeys(model_names, 0.0)
 
-    def neg_log_likelihood(log_theta: np.ndarray) -> float:
-        nll = 0.0
-        for i, j, w_ij, w_ji in pairs:
-            diff = log_theta[i] - log_theta[j]
-            # log(theta_i / (theta_i + theta_j)) = diff - log(1 + exp(diff))
-            # log(theta_j / (theta_i + theta_j)) = -diff - log(1 + exp(-diff))
-            # Use log-sum-exp for numerical stability
-            log_p_ij = diff - np.logaddexp(0.0, diff)
-            log_p_ji = -diff - np.logaddexp(0.0, -diff)
-            nll -= w_ij * log_p_ij + w_ji * log_p_ji
-        return nll
+    i_idx = np.asarray(i_list, dtype=np.intp)
+    j_idx = np.asarray(j_list, dtype=np.intp)
+    w_ij_arr = np.asarray(w_ij_list, dtype=np.float64)
+    w_ji_arr = np.asarray(w_ji_list, dtype=np.float64)
+    totals = w_ij_arr + w_ji_arr
 
-    def gradient(log_theta: np.ndarray) -> np.ndarray:
-        grad = np.zeros(n)
-        for i, j, w_ij, w_ji in pairs:
-            diff = log_theta[i] - log_theta[j]
-            p_ij = 1.0 / (1.0 + np.exp(-diff))  # sigmoid(diff)
-            total = w_ij + w_ji
-            # d(NLL)/d(log_theta_i)
-            grad[i] -= w_ij - total * p_ij
-            grad[j] -= w_ji - total * (1.0 - p_ij)
-        return grad
+    def nll_and_gradient(log_theta: np.ndarray) -> tuple[float, np.ndarray]:
+        diff = log_theta[i_idx] - log_theta[j_idx]
+        # log(sigmoid(diff)) = -logaddexp(0, -diff); log(1 - sigmoid(diff)) = -logaddexp(0, diff)
+        nll = -(
+            w_ij_arr * (-np.logaddexp(0.0, -diff)) + w_ji_arr * (-np.logaddexp(0.0, diff))
+        ).sum() + 0.5 * prior * float(np.dot(log_theta, log_theta))
+        p_ij = expit(diff)
+        residual = w_ij_arr - totals * p_ij
+        grad = prior * log_theta
+        np.add.at(grad, i_idx, -residual)
+        np.add.at(grad, j_idx, residual)
+        return float(nll), grad
 
-    # Pin first model at 0 to fix the scale
-    x0 = np.zeros(n)
     result = minimize(
-        neg_log_likelihood,
-        x0,
-        jac=gradient,
+        nll_and_gradient,
+        np.zeros(n, dtype=np.float64),
+        jac=True,
         method="L-BFGS-B",
     )
+    if not result.success:
+        raise RuntimeError(f"Bradley-Terry optimization failed: {result.message}")
 
-    log_theta = result.x
-    # Center: subtract geometric mean (= mean of log_theta)
-    log_theta -= log_theta.mean()
-    theta = np.exp(log_theta)
-
-    return {name: float(theta[idx[name]]) for name in model_names}
+    log_theta = result.x - result.x.mean()
+    return {name: float(log_theta[idx[name]]) for name in model_names}
 
 
-def _theta_to_elo(theta: dict[str, float], center: float = 1500.0) -> dict[str, float]:
-    """Convert BT theta values to ELO scale.
+def _log_theta_to_elo(log_theta: dict[str, float], center: float = INITIAL_ELO) -> dict[str, float]:
+    """Convert BT log-strengths directly to the ELO scale without exp/log round-trips.
 
-    ELO_i = 400 * log10(theta_i / theta_ref) + center
-    where theta_ref is the geometric mean of all theta values.
+    ELO_i = 400 / ln(10) * (log_theta_i - mean(log_theta)) + center
     """
-    if not theta:
+    if not log_theta:
         return {}
-
-    values = list(theta.values())
-    log_geo_mean = sum(math.log(v) for v in values) / len(values)
-    geo_mean = math.exp(log_geo_mean)
-
-    return {name: 400.0 * math.log10(t / geo_mean) + center for name, t in theta.items()}
+    mean_lt = sum(log_theta.values()) / len(log_theta)
+    return {name: _ELO_SCALE * (lt - mean_lt) + center for name, lt in log_theta.items()}
 
 
 def _bootstrap_replicates(
@@ -251,7 +310,7 @@ def _bootstrap_replicates(
         results_by_page.setdefault(result.sample_idx, []).append(result)
     pages = [results_by_page[page_idx] for page_idx in sorted(results_by_page)]
     full_win_counts, _ = _build_win_matrix(results)
-    full_elos = _theta_to_elo(_bt_mle(full_win_counts, model_names))
+    full_elos = _log_theta_to_elo(_bt_mle(full_win_counts, model_names))
 
     replicates: list[dict[str, float]] = []
     for _ in range(n_bootstrap):
@@ -261,8 +320,8 @@ def _bootstrap_replicates(
         models_seen = {name for result in boot for name in (result.model_a, result.model_b)}
         replicate_models = [name for name in model_names if name in models_seen]
         win_counts, _ = _build_win_matrix(boot)
-        theta = _bt_mle(win_counts, replicate_models)
-        elos = _theta_to_elo(theta)
+        log_theta = _bt_mle(win_counts, replicate_models)
+        elos = _log_theta_to_elo(log_theta)
         # Each fit is centred on its own models. Without this shift, a replicate
         # that omits a model sits on a different scale from the others.
         scale_shift = sum(full_elos[name] - elos[name] for name in replicate_models) / len(
@@ -430,8 +489,9 @@ def compute_elo(
     results: list[ComparisonResult],
     model_names: list[str],
     n_bootstrap: int = 1000,
+    seed: int = 42,
 ) -> Leaderboard:
-    """Compute ELO ratings from pairwise comparison results using Bradley-Terry MLE.
+    """Compute ELO ratings from pairwise comparison results using regularized Bradley-Terry.
 
     Handles position-bias unswapping: if a result has swapped=True,
     the winner is flipped before updating ratings.
@@ -445,9 +505,15 @@ def compute_elo(
         ties={m: 0 for m in model_names},
     )
 
+    pages_seen: dict[str, set[int]] = {name: set() for name in model_names}
+
     # Tally wins/losses/ties and build comparison log
     for r in results:
+        if r.model_a == r.model_b:
+            raise ValueError(f"Self-comparison for model {r.model_a!r}")
         winner = _unswap_winner(r.winner, r.swapped)
+        pages_seen.setdefault(r.model_a, set()).add(r.sample_idx)
+        pages_seen.setdefault(r.model_b, set()).add(r.sample_idx)
 
         if winner == "A":
             board.wins[r.model_a] += 1
@@ -459,16 +525,8 @@ def compute_elo(
             board.ties[r.model_a] += 1
             board.ties[r.model_b] += 1
 
-        # Canonicalise the reason text so A/B references match model_a/model_b
-        reason = r.reason
-        if r.swapped and reason:
-            # Swap "Output A"↔"Output B" (and bare A/B) so the stored reason
-            # uses A/B consistently with model_a/model_b ordering.
-            reason = (
-                reason.replace("Output A", "Output __X__")
-                .replace("Output B", "Output A")
-                .replace("Output __X__", "Output B")
-            )
+        # Canonicalise the reason text so label references match model_a/model_b
+        reason = _swap_reason_ab(r.reason) if (r.swapped and r.reason) else r.reason
 
         board.comparison_log.append(
             {
@@ -491,20 +549,18 @@ def compute_elo(
             }
         )
 
-    # Fit BT-MLE
+    if results:
+        board.pages_by_model = {name: len(pages) for name, pages in pages_seen.items()}
+
+    # Fit regularized BT log-strengths
     win_counts, _ = _build_win_matrix(results)
-    theta = _bt_mle(win_counts, model_names)
-    board.elo = _theta_to_elo(theta)
+    log_theta = _bt_mle(win_counts, model_names)
+    board.elo = _log_theta_to_elo(log_theta)
 
     # Bootstrap CIs
     if n_bootstrap > 0 and results:
-        replicates = _bootstrap_replicates(results, model_names, n_bootstrap=n_bootstrap)
+        replicates = _bootstrap_replicates(results, model_names, n_bootstrap=n_bootstrap, seed=seed)
         board.elo_ci = _intervals(replicates, model_names)
-        pages_seen: dict[str, set[int]] = {name: set() for name in model_names}
-        for result in results:
-            pages_seen.setdefault(result.model_a, set()).add(result.sample_idx)
-            pages_seen.setdefault(result.model_b, set()).add(result.sample_idx)
-        board.pages_by_model = {name: len(pages) for name, pages in pages_seen.items()}
         board.rank_range = _rank_ranges(board.elo, replicates, board.pages_by_model)
 
     return board
