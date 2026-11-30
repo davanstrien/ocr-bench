@@ -186,7 +186,7 @@ class TestComputeElo:
 
 class TestBradleyTerryProperties:
     def test_order_independent(self):
-        """BT-MLE produces the same ratings regardless of comparison order."""
+        """Regularized Bradley-Terry produces the same ratings regardless of comparison order."""
         results = (
             [ComparisonResult(sample_idx=i, model_a="a", model_b="b", winner="A") for i in range(5)]
             + [
@@ -819,9 +819,13 @@ class TestStabilityAndValidation:
             _swap_reason_ab("Output A and B both miss the header; Outputs A vs B tie.")
             == "Output B and A both miss the header; Outputs B vs A tie."
         )
+        assert (
+            _swap_reason_ab("Output A is better than B; Output A/B and Output A, B differ.")
+            == "Output B is better than A; Output B/A and Output B, A differ."
+        )
         # Prose articles, verbs, and font names like OCR A must stay untouched.
-        assert _swap_reason_ab("Both output a clean transcription.") == (
-            "Both output a clean transcription."
+        assert _swap_reason_ab("Both output a clean transcription, better than a blur.") == (
+            "Both output a clean transcription, better than a blur."
         )
         assert _swap_reason_ab("The model outputs A instead of 4.") == (
             "The model outputs A instead of 4."

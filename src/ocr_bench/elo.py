@@ -24,14 +24,14 @@ VALID_WINNERS: frozenset[str] = frozenset({"A", "B", "tie"})
 BT_PRIOR_STRENGTH: float = 0.05
 _ELO_SCALE: float = 400.0 / math.log(10.0)
 
-# Swap "Output A"/"Output B" references (and paired phrasing like
-# "Output A and B" / "Outputs A vs B") when canonicalising swapped reasons.
-# Scoped to "output(s)" + uppercase A/B so prose ("output a clean line",
-# "outputs A instead of 4") and font names ("OCR A typeface") stay untouched.
+# Swap "Output A"/"Output B" references (plus paired forms like "Output A and B",
+# "Output A/B", "Output A, B", and comparative "than A"/"than B") when
+# canonicalising swapped reasons. Scoped so prose ("output a clean line",
+# "outputs A instead of 4", "better than a") and font names ("OCR A") stay untouched.
 _REASON_OUTPUT_RE = re.compile(
     r"\b(?:"
-    r"((?i:outputs?)\s+)([AB])(\s+(?:and|or|vs\.?|versus|&)\s+)([AB])"
-    r"|((?i:output)\s+)([AB])"
+    r"((?i:outputs?)\s+)([AB])(\s*/\s*|,\s*|\s+(?:and|or|vs\.?|versus|&)\s+)([AB])"
+    r"|((?i:output|than)\s+)([AB])"
     r")\b"
 )
 
@@ -314,7 +314,7 @@ def _bootstrap_replicates(
 ) -> list[dict[str, float]]:
     """Fit the ratings on ``n_bootstrap`` resamples of the pages.
 
-    Resamples whole pages with replacement and fits BT-MLE each time.
+    Resamples whole pages with replacement and fits regularized Bradley-Terry each time.
     Comparisons from one page share that page's image and difficulty, so a page
     is the independent unit. Each replicate maps the models it holds to their
     ratings, shifted onto the scale of the fit on all pages.

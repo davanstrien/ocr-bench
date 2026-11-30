@@ -252,8 +252,7 @@ class TestBoards:
         assert [row["model"] for row in plan.overall_rows] == ["org/a", "org/b"]
 
     def test_a_model_that_won_every_comparison_is_refused(self):
-        # The unregularised fit puts such a model at an unbounded rating with a
-        # zero-width interval.
+        # A sweep leaves the gap dependent on the prior with a zero-width interval.
         results = [
             ComparisonResult(
                 sample_idx=page, model_a="org/a", model_b="org/b", winner="A", provenance_hash="h"
@@ -485,7 +484,7 @@ class TestSlices:
         assert plan.settings["slices"] == ["letters"]
 
     def test_a_slice_where_one_model_won_every_comparison_is_left_out(self):
-        # On the forms pages good beats both others every time: no finite rating.
+        # On the forms pages good beats both others every time: not identified by the data.
         sweep = [
             ComparisonResult(
                 sample_idx=page,
