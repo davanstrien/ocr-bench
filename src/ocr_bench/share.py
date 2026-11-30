@@ -1412,29 +1412,26 @@ def _is_share_card(readme: str) -> bool:
     return isinstance(tags, list) and SHARE_TAG in tags
 
 
-def _revision(api: HfApi, dest: str) -> str:
-    revision = api.repo_info(dest, repo_type="dataset").sha
-    if not revision:
-        raise ShareError(f"Could not read the current revision of {dest}.")
-    return revision
-
-
 def _destination_files(
     api: HfApi, dest: str, alias: str, replace: bool
-) -> tuple[str, list[str]] | None:
-    """(revision, files) of an existing destination, or None when it is missing.
+) -> tuple[str, list[str], bool] | None:
+    """(revision, files, is_private) of an existing destination, or None when missing.
 
     Refuses a repo with files that share does not write, or whose card lacks the
     ``ocr-bench-share`` tag. Refuses a board of another alias unless ``replace``.
     """
     try:
-        revision = _revision(api, dest)
+        info = api.repo_info(dest, repo_type="dataset")
     except RepositoryNotFoundError:
         return None
+    revision = info.sha
+    if not revision:
+        raise ShareError(f"Could not read the current revision of {dest}.")
+    is_private = bool(info.private)
     files = api.list_repo_files(dest, repo_type="dataset", revision=revision)
     content = [path for path in files if path != ".gitattributes"]
     if not content:
-        return revision, files
+        return revision, files, is_private
     foreign = sorted(set(content) - set(SHARE_FILES))
     readme = ""
     if "README.md" in content:
@@ -1453,7 +1450,7 @@ def _destination_files(
                 f"{dest} holds the board of '{current}'. Pass --replace to replace it "
                 f"with '{alias}', or choose another repo."
             )
-    return revision, files
+    return revision, files, is_private
 
 
 def push_share(
@@ -1468,8 +1465,9 @@ def push_share(
     """Check the files again, then write them to ``dest`` in one commit.
 
     A missing ``dest`` is created private, or public with ``public``. An existing
-    one keeps its visibility. The commit names the revision that was checked as its
-    parent, so it fails if another writer changed the repo in between.
+    one keeps its visibility, and an existing public destination is refused
+    unless ``public`` is set. The commit names the revision that was checked as
+    its parent, so it fails if another writer changed the repo in between.
     """
     check_plan(plan)
     _check_dest(dest)
@@ -1491,7 +1489,13 @@ def push_share(
         existing = _destination_files(api, dest, plan.alias, replace)
         if existing is None:
             raise ShareError(f"{dest} was not found after it was created.")
-    revision, present = existing
+    revision, present, checked_private = existing
+    if not public and not checked_private:
+        state = "was created public by another process" if created else "exists and is public"
+        raise ShareError(
+            f"{dest} {state}, and --public was not passed. Nothing was written. "
+            "Pass --public to write to a public board repo, or choose a private repo."
+        )
     operations: list[CommitOperationAdd | CommitOperationDelete] = [
         CommitOperationAdd(path_in_repo=path, path_or_fileobj=data)
         for path, data in plan.files.items()

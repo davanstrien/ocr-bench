@@ -1048,7 +1048,7 @@ class RecordingApi:
         self.calls.append(("create_commit", repo_id, list(operations), parent_commit))
 
 
-def _existing(tmp_path, files, readme=SHARE_CARD, private=False, alias="gov-scans-v1"):
+def _existing(tmp_path, files, readme=SHARE_CARD, private=True, alias="gov-scans-v1"):
     return {
         "me/board": {
             "private": private,
@@ -1181,11 +1181,28 @@ class TestPush:
         assert api.calls[1] == ("create_repo", "me/board", False)
         assert not result.private
 
-    def test_an_existing_public_board_stays_public(self, tmp_path):
+    def test_an_existing_public_board_requires_public_flag(self, tmp_path):
         api = RecordingApi(_existing(tmp_path, BOARD_FILES, private=False))
-        result = self._push(api)
+        with pytest.raises(ShareError, match="exists and is public"):
+            self._push(api)
+        assert "create_repo" not in [call[0] for call in api.calls]
+        assert "create_commit" not in [call[0] for call in api.calls]
+
+    def test_an_existing_public_board_stays_public_with_public_flag(self, tmp_path):
+        api = RecordingApi(_existing(tmp_path, BOARD_FILES, private=False))
+        result = self._push(api, public=True)
         assert "create_repo" not in [call[0] for call in api.calls]
         assert not result.private and not result.created
+
+    def test_a_repo_created_public_concurrently_is_refused(self):
+        class PublicRaceApi(RecordingApi):
+            def create_repo(self, repo_id, repo_type=None, private=None, exist_ok=False):
+                super().create_repo(repo_id, repo_type, private=False, exist_ok=exist_ok)
+
+        api = PublicRaceApi()
+        with pytest.raises(ShareError, match="created public by another process"):
+            self._push(api)
+        assert "create_commit" not in [call[0] for call in api.calls]
 
     def test_an_existing_private_board_stays_private(self, tmp_path):
         api = RecordingApi(_existing(tmp_path, BOARD_FILES, private=True))

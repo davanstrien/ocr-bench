@@ -180,7 +180,7 @@ ocr-bench share <you>/my-pages-results <you>/my-ocr-board \
   hf repos settings <you>/my-ocr-board --repo-type dataset --public
   ```
 
-  Pass `--public` to `share` to create it public in one step. An existing board repo keeps its visibility.
+  Pass `--public` to `share` to create it public in one step, or to update an existing public board repo. An existing board repo keeps its visibility, and an existing public repo is refused unless `--public` is passed.
 - Never publish the results repo or the OCR output repo instead. They contain page text.
 
 ## Troubleshooting

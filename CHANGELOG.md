@@ -11,6 +11,8 @@ current behaviour.
 
 ### Fixes
 
+- `publish_results` and `publish_checkpoint` now write Parquet shards and `README.md` in a single atomic `HfApi.create_commit` (cleaning up any stale multi-shard `.parquet` files in the same commit) instead of four sequential pushes, so a mid-publish failure cannot leave `comparisons`, `leaderboard`, `metadata`, and `README.md` out of sync.
+- `ocr-bench share` now refuses to write to an existing public destination repo unless `--public` is passed, matching `run` and `judge` visibility enforcement.
 - Adaptive judging did not balance which output the judge sees first. `judge` builds the comparisons five pages at a time in adaptive mode (the default), and each batch replayed the same sequence of A/B choices. A pair of models could be shown the same way round on most of its pages. A judge can favour one position, and when it does, this shifts ratings in a way the 95% interval does not show.
   - A `--no-adaptive` run that finished in one go was not affected. A run that was resumed (after a `--max-comparisons` stop, or a stopped Job continued from a checkpoint) started the same sequence again for the comparisons still to judge.
   - The display order of a comparison now depends only on `--seed`, the page and the two model names. It is the same in adaptive batches, in one pass and after a resume. Each comparison is an independent even choice, so over many pages each model of a pair is shown first about half of the time; the split is not forced to be exactly even.
