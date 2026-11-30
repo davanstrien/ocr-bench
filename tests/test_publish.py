@@ -7,9 +7,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ocr_bench.adaptive import AdjacentPairDecision
 from ocr_bench.elo import ComparisonResult, Leaderboard, compute_elo
 from ocr_bench.publish import (
+    PREPROCESSING_VERSION,
     EvalMetadata,
     _align_metadata_rows,
     build_leaderboard_rows,
@@ -89,25 +89,6 @@ class TestBuildLeaderboardRows:
         assert model_a["status"] == "degraded"
         assert model_a["elo"] == 1550
         assert model_a["failed_outputs"] == 1
-
-    def test_parameter_preference_is_annotation_only(self):
-        board = _make_board()
-        decision = AdjacentPairDecision(
-            higher_model="model-a",
-            lower_model="model-c",
-            status="prefer-smaller",
-            direct_comparisons=10,
-            smaller_model="model-c",
-            larger_model="model-a",
-            size_ratio=4.0,
-        )
-        rows = build_leaderboard_rows(
-            board,
-            parameter_preferences={"model-c": [decision]},
-        )
-        assert [row["model"] for row in rows] == ["model-a", "model-c", "model-b"]
-        model_c = next(row for row in rows if row["model"] == "model-c")
-        assert model_c["preferred_over"] == "model-a (4.0x, n=10)"
 
 
 class TestBuildMetadataRow:
@@ -227,13 +208,14 @@ class TestEvaluationProvenanceHash:
             "min_chars": 20,
         }
 
-    def test_hash_is_unchanged_from_0_0_6(self):
-        # Pinned with ocr-bench 0.0.6. A different value means results repos
-        # written by 0.0.6 can no longer resume. Reporting fields such as
-        # EvalMetadata.model_coverage must never enter this hash.
-        assert evaluation_provenance_hash(**self._kwargs()) == (
-            "c33ed457a7e36655aa0a1fef07311ffe27146e5df90be22ebc3d9525e1e7cdb8"
-        )
+    def test_hash_pins_preprocessing_v2_and_differs_from_0_0_6(self):
+        # Bumped to preprocessing_version=2 when HTML normalization, min_chars,
+        # and auto-tie rules changed so older boards fail closed on resume
+        # instead of silently mixing incompatible verdicts. Reporting fields
+        # such as EvalMetadata.model_coverage must never enter this hash.
+        h = evaluation_provenance_hash(**self._kwargs())
+        assert h != "c33ed457a7e36655aa0a1fef07311ffe27146e5df90be22ebc3d9525e1e7cdb8"
+        assert h == "a3d359890d31a6cf1522d553ce3bf819705ec3931d5d51668ae71a5f0cb244f6"
 
     def test_is_stable_across_mapping_order(self):
         kwargs = self._kwargs()
@@ -258,6 +240,7 @@ class TestEvaluationProvenanceHash:
             ("max_ocr_text_len", 1000),
             ("judge_image_dim", 512),
             ("max_tokens", 2048),
+            ("preprocessing_version", 1),
         ],
     )
     def test_changes_when_guarded_input_changes(self, field, changed):
@@ -265,6 +248,17 @@ class TestEvaluationProvenanceHash:
         original = evaluation_provenance_hash(**kwargs)
         kwargs[field] = changed
         assert evaluation_provenance_hash(**kwargs) != original
+
+    def test_metadata_row_records_preprocessing_version(self):
+        meta = EvalMetadata(
+            source_dataset="repo/data",
+            judge_models=["judge-a"],
+            seed=42,
+            max_samples=10,
+            total_comparisons=30,
+            valid_comparisons=28,
+        )
+        assert build_metadata_row(meta)["preprocessing_version"] == PREPROCESSING_VERSION
 
     def test_openai_compatible_endpoint_is_part_of_identity(self):
         kwargs = self._kwargs()
@@ -320,9 +314,6 @@ class TestEvaluationProvenanceHash:
             valid_comparisons=0,
         )
         row = build_metadata_row(meta)
-        assert row["adaptive_strategy"] == "balanced"
-        assert row["size_tie_ratio"] is None
-        assert row["size_tie_min_samples"] == 10
         # Not known unless the judge run states them.
         assert row["adaptive"] is None
         assert row["ocr_bench_version"] == ""
@@ -352,23 +343,6 @@ class TestEvaluationProvenanceHash:
         row = build_metadata_row(meta)
         assert row["adaptive"] is False
         assert row["ocr_bench_version"] == "1.2.3"
-
-    def test_adaptive_fields_recorded(self):
-        meta = EvalMetadata(
-            source_dataset="repo/data",
-            judge_models=["j"],
-            seed=42,
-            max_samples=10,
-            total_comparisons=12,
-            valid_comparisons=12,
-            adaptive_strategy="targeted",
-            size_tie_ratio=3,
-            size_tie_min_samples=5,
-        )
-        row = build_metadata_row(meta)
-        assert row["adaptive_strategy"] == "targeted"
-        assert row["size_tie_ratio"] == 3
-        assert row["size_tie_min_samples"] == 5
 
     def test_budget_fields_recorded(self):
         meta = EvalMetadata(
@@ -1120,43 +1094,6 @@ class TestBuildReadme:
         assert "**Judge text mode**: normalized" in readme
         assert "**OCR text cap**: 2500 characters per output" in readme
         assert "**Judge image cap**: 1024px" in readme
-
-    def test_surfaces_targeted_strategy_and_parameter_preference(self):
-        from ocr_bench.publish import _build_readme
-
-        board = Leaderboard(
-            elo={"tiiuae/Falcon-OCR": 1510.0, "deepseek-ai/DeepSeek-OCR": 1500.0},
-            elo_ci={
-                "tiiuae/Falcon-OCR": (1480.0, 1540.0),
-                "deepseek-ai/DeepSeek-OCR": (1490.0, 1530.0),
-            },
-            wins={"tiiuae/Falcon-OCR": 5, "deepseek-ai/DeepSeek-OCR": 5},
-            losses={"tiiuae/Falcon-OCR": 5, "deepseek-ai/DeepSeek-OCR": 5},
-            ties={"tiiuae/Falcon-OCR": 0, "deepseek-ai/DeepSeek-OCR": 0},
-        )
-        decision = AdjacentPairDecision(
-            higher_model="tiiuae/Falcon-OCR",
-            lower_model="deepseek-ai/DeepSeek-OCR",
-            status="prefer-smaller",
-            direct_comparisons=10,
-            smaller_model="tiiuae/Falcon-OCR",
-            larger_model="deepseek-ai/DeepSeek-OCR",
-            size_ratio=13.3,
-        )
-        rows = build_leaderboard_rows(
-            board,
-            parameter_preferences={"tiiuae/Falcon-OCR": [decision]},
-        )
-        meta = self._make_metadata()
-        meta.adaptive_strategy = "targeted"
-        meta.size_tie_ratio = 3
-        readme = _build_readme("user/results", rows, board, meta)
-        assert "tiiuae/Falcon-OCR ★" in readme
-        assert "## ★ Parameter-efficient practical preferences" in readme
-        assert "deepseek-ai/DeepSeek-OCR (13.3x, n=10)" in readme
-        assert "**Adaptive strategy**: targeted" in readme
-        assert "**Size-aware stopping**: 3x parameter ratio" in readme
-        assert "not** a statistical-equivalence claim" in readme
 
     def _board_two_models(self) -> Leaderboard:
         return Leaderboard(

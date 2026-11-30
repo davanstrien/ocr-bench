@@ -38,6 +38,7 @@ class TestParseJudgeOutputProperties:
     @example("```")  # truncated fence: opening backticks, no body
     @example("```json")
     @example("```\n")
+    @example('<think>{"winner": "A"}</think> {"winner": "B", "reason": "ok"}')
     def test_never_raises_on_arbitrary_text(self, text):
         result = parse_judge_output(text)
         assert result == {} or result["winner"] in WINNERS
@@ -97,9 +98,11 @@ class TestAggregateJuryProperties:
         agg = aggregate_jury_votes(results, names)
         assert len(agg) == len(results[0])
         for out in agg:
+            if not out:
+                continue
             assert out["winner"] in WINNERS
             num, den = (int(p) for p in out["agreement"].split("/"))
-            assert 0 <= num <= den <= len(names)
+            assert 0 <= num <= den == len(names)
 
     @given(jury_results())
     def test_judge_order_does_not_matter(self, args):
@@ -107,8 +110,8 @@ class TestAggregateJuryProperties:
         results, names = args
         forward = aggregate_jury_votes(results, names)
         backward = aggregate_jury_votes(list(reversed(results)), list(reversed(names)))
-        assert [o["winner"] for o in forward] == [o["winner"] for o in backward]
-        assert [o["agreement"] for o in forward] == [o["agreement"] for o in backward]
+        assert [o.get("winner") for o in forward] == [o.get("winner") for o in backward]
+        assert [o.get("agreement") for o in forward] == [o.get("agreement") for o in backward]
 
     @given(jury_results())
     def test_unanimous_votes_win(self, args):

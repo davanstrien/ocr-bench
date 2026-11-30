@@ -8,14 +8,17 @@ import pytest
 import requests
 
 from ocr_bench.backends import (
+    DEFAULT_TIMEOUT,
+    FatalJudgeError,
     InferenceProviderJudge,
     JudgeBackend,
     OpenAICompatibleJudge,
     _is_retryable,
     aggregate_jury_votes,
+    default_judge_spec,
     parse_judge_spec,
 )
-from ocr_bench.judge import Comparison
+from ocr_bench.judge import JUDGE_SCHEMA, Comparison
 
 
 class _StatusError(Exception):
@@ -62,6 +65,9 @@ def test_provider_spec_preserves_requested_concurrency(spec):
 class TestIsRetryable:
     def test_rate_limit_is_retried(self):
         assert _is_retryable(_StatusError(429)) is True
+
+    def test_request_timeout_is_retried(self):
+        assert _is_retryable(_StatusError(408)) is True
 
     def test_server_error_is_retried(self):
         assert _is_retryable(_StatusError(500)) is True
@@ -138,11 +144,13 @@ class TestParseJudgeSpec:
         assert isinstance(backend, OpenAICompatibleJudge)
         assert backend.name.startswith("openai-endpoint-")
         assert backend.temperature == 0.0
+        assert backend.extra_body == {"chat_template_kwargs": {"enable_thinking": False}}
 
     def test_non_hf_url_still_openai(self):
         """Non-HF URLs still route to OpenAICompatibleJudge."""
         backend = parse_judge_spec("https://my-vllm-server.example.com/v1")
         assert isinstance(backend, OpenAICompatibleJudge)
+        assert backend.extra_body is None
 
     @patch("ocr_bench.backends.OpenAI")
     @patch("huggingface_hub.get_token", return_value="hf_test_token")
@@ -152,9 +160,11 @@ class TestParseJudgeSpec:
         mock_openai.assert_called_once_with(
             base_url="https://abc--8000.hf.jobs/v1",
             api_key="hf_test_token",
+            max_retries=0,
+            timeout=DEFAULT_TIMEOUT,
         )
         assert backend.model == ("judge" if suffix.endswith(":judge") else "default")
-        assert "guided_json" in backend.extra_body
+        assert backend.extra_body == {"guided_json": JUDGE_SCHEMA}
 
     @patch("ocr_bench.backends.OpenAI")
     @patch("huggingface_hub.get_token", return_value="hf_test_token")
@@ -168,10 +178,21 @@ class TestParseJudgeSpec:
             "http://abc--8000.hf.jobs/v1",
         ],
     )
-    def test_other_urls_never_receive_hf_token(self, mock_get_token, mock_openai, url):
+    def test_other_urls_never_receive_hf_token(self, mock_get_token, mock_openai, url, monkeypatch):
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
         parse_judge_spec(url)
         mock_get_token.assert_not_called()
         assert mock_openai.call_args.kwargs["api_key"] == "not-needed"
+
+    @patch("ocr_bench.backends.OpenAI")
+    def test_generic_url_uses_openai_api_key_when_set(self, mock_openai, monkeypatch):
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test-123")
+        parse_judge_spec("https://api.openai.com/v1")
+        assert mock_openai.call_args.kwargs["api_key"] == "sk-test-123"
+
+    def test_default_judge_spec_env_override(self, monkeypatch):
+        monkeypatch.setenv("OCR_BENCH_JUDGE", "together:org/custom-vlm")
+        assert default_judge_spec() == "together:org/custom-vlm"
 
 
 # ---------------------------------------------------------------------------
@@ -193,9 +214,22 @@ class _FlakyJudge(JudgeBackend):
         return {"winner": "A", "reason": "ok"}
 
 
+class _FatalStatusJudge(JudgeBackend):
+    name = "fatal"
+
+    def __init__(self, status_code: int = 401, concurrency: int = 1):
+        self.status_code = status_code
+        self.concurrency = concurrency
+        self.calls = 0
+
+    def _call_single(self, comp: Comparison) -> dict[str, str]:
+        self.calls += 1
+        raise _StatusError(self.status_code)
+
+
 class TestJudgeErrorHandling:
     def test_sequential_failure_yields_empty_dict(self):
-        """A failed call on the default sequential path must not abort the run."""
+        """A transient/non-4xx call failure must not abort the run."""
         comps = [_make_comparison(i) for i in range(3)]
         results = _FlakyJudge(concurrency=1).judge(comps)
         assert results[0] == {"winner": "A", "reason": "ok"}
@@ -208,6 +242,42 @@ class TestJudgeErrorHandling:
         assert results[0] == {"winner": "A", "reason": "ok"}
         assert results[1] == {}
         assert results[2] == {"winner": "A", "reason": "ok"}
+
+    @pytest.mark.parametrize("status_code", [401, 402, 403, 404])
+    def test_fatal_auth_or_not_found_raises_immediately_sequential(self, status_code):
+        judge = _FatalStatusJudge(status_code=status_code, concurrency=1)
+        comps = [_make_comparison(i) for i in range(5)]
+        with pytest.raises(FatalJudgeError, match=f"HTTP {status_code}"):
+            judge.judge(comps)
+        assert judge.calls == 1  # aborted on first call, did not hammer all 5
+
+    @pytest.mark.parametrize("status_code", [400, 413, 422])
+    @pytest.mark.parametrize("concurrency", [1, 2])
+    def test_per_page_4xx_fails_only_that_comparison(self, status_code, concurrency):
+        """Page-specific 400/413/422 (e.g. oversized page) must not abort the run."""
+
+        class _SinglePageBadRequestJudge(JudgeBackend):
+            name = "page-4xx"
+
+            def __init__(self) -> None:
+                self.concurrency = concurrency
+
+            def _call_single(self, comp: Comparison) -> dict[str, str]:
+                if comp.sample_idx == 1:
+                    raise _StatusError(status_code)
+                return {"winner": "A", "reason": "ok"}
+
+        comps = [_make_comparison(i) for i in range(3)]
+        results = _SinglePageBadRequestJudge().judge(comps)
+        assert results[0] == {"winner": "A", "reason": "ok"}
+        assert results[1] == {}
+        assert results[2] == {"winner": "A", "reason": "ok"}
+
+    def test_fatal_4xx_raises_concurrent(self):
+        judge = _FatalStatusJudge(status_code=401, concurrency=4)
+        comps = [_make_comparison(i) for i in range(8)]
+        with pytest.raises(FatalJudgeError, match="HTTP 401"):
+            judge.judge(comps)
 
 
 # ---------------------------------------------------------------------------
@@ -245,8 +315,7 @@ class TestAggregateJuryVotes:
     def test_no_valid_votes(self):
         results = [[{}], [{}]]
         agg = aggregate_jury_votes(results, ["j1", "j2"])
-        assert agg[0]["winner"] == "tie"
-        assert agg[0]["agreement"] == "0/0"
+        assert agg == [{}]
 
     def test_empty_results(self):
         agg = aggregate_jury_votes([], [])
@@ -260,9 +329,10 @@ class TestAggregateJuryVotes:
         agg = aggregate_jury_votes(results, ["j1", "j2"])
         assert len(agg) == 2
         assert agg[0]["winner"] == "A"
-        # Second comparison is a 1-1 split: no majority, so it's a tie
+        assert agg[0]["agreement"] == "2/2"
+        # Second comparison is a 1-1 split: resolves to tie, 0 judges voted tie.
         assert agg[1]["winner"] == "tie"
-        assert agg[1]["agreement"] == "1/2"
+        assert agg[1]["agreement"] == "0/2"
 
     def test_two_judge_split_is_tie(self):
         """An even A/B split must not side with the first-listed judge."""
@@ -272,10 +342,11 @@ class TestAggregateJuryVotes:
         ]
         agg = aggregate_jury_votes(results, ["j1", "j2"])
         assert agg[0]["winner"] == "tie"
-        assert agg[0]["agreement"] == "1/2"
+        assert agg[0]["agreement"] == "0/2"
         # Judge order must not matter
         agg_rev = aggregate_jury_votes(list(reversed(results)), ["j2", "j1"])
         assert agg_rev[0]["winner"] == "tie"
+        assert agg_rev[0]["agreement"] == "0/2"
 
     def test_four_judge_even_split_is_tie(self):
         results = [
@@ -286,7 +357,18 @@ class TestAggregateJuryVotes:
         ]
         agg = aggregate_jury_votes(results, ["j1", "j2", "j3", "j4"])
         assert agg[0]["winner"] == "tie"
-        assert agg[0]["agreement"] == "2/4"
+        assert agg[0]["agreement"] == "0/4"
+
+    def test_four_judge_plurality_without_majority_is_tie(self):
+        results = [
+            [{"winner": "A", "reason": "r"}],
+            [{"winner": "A", "reason": "r"}],
+            [{"winner": "B", "reason": "r"}],
+            [{"winner": "tie", "reason": "r"}],
+        ]
+        agg = aggregate_jury_votes(results, ["j1", "j2", "j3", "j4"])
+        assert agg[0]["winner"] == "tie"
+        assert agg[0]["agreement"] == "1/4"
 
     def test_three_way_split_is_tie(self):
         results = [
@@ -309,7 +391,7 @@ class TestAggregateJuryVotes:
         assert agg[0]["agreement"] == "2/3"
 
     def test_short_judge_list_pads_as_failure(self):
-        """A judge that returned fewer results counts as failed for the rest."""
+        """A judge that died is reflected in the denominator (1/2, not 1/1)."""
         results = [
             [{"winner": "A", "reason": "r1"}, {"winner": "A", "reason": "r2"}],
             [{"winner": "A", "reason": "r3"}],  # judge died after first comparison
@@ -318,7 +400,7 @@ class TestAggregateJuryVotes:
         assert len(agg) == 2
         assert agg[0]["agreement"] == "2/2"
         assert agg[1]["winner"] == "A"
-        assert agg[1]["agreement"] == "1/1"
+        assert agg[1]["agreement"] == "1/2"
 
 
 # ---------------------------------------------------------------------------
@@ -366,6 +448,44 @@ class TestInferenceProviderJudge:
         results = judge.judge(comps)
         assert [r["winner"] for r in results] == ["A", "B", "tie"]
 
+    @patch("ocr_bench.backends.InferenceClient")
+    def test_none_content_and_empty_choices_yield_empty_dict(self, mock_client_cls):
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+
+        none_resp = MagicMock()
+        none_resp.choices = [MagicMock()]
+        none_resp.choices[0].message.content = None
+
+        empty_resp = MagicMock()
+        empty_resp.choices = []
+
+        mock_client.chat_completion.side_effect = [none_resp, empty_resp]
+
+        judge = InferenceProviderJudge(model="test-model")
+        judge.client = mock_client
+        results = judge.judge([_make_comparison(0), _make_comparison(1)])
+        assert results == [{}, {}]
+
+    @patch("ocr_bench.backends.InferenceClient")
+    def test_enable_thinking_only_sent_for_novita_qwen_by_default(self, mock_client_cls):
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+        resp = MagicMock()
+        resp.choices = [MagicMock()]
+        resp.choices[0].message.content = '{"winner": "A", "reason": "ok"}'
+        mock_client.chat_completion.return_value = resp
+
+        qwen = InferenceProviderJudge(model="Qwen/Qwen3.8-27B", provider="novita")
+        qwen.client = mock_client
+        qwen.judge([_make_comparison()])
+        assert "extra_body" in mock_client.chat_completion.call_args.kwargs
+
+        other = InferenceProviderJudge(model="meta-llama/Llama-4", provider="together")
+        other.client = mock_client
+        other.judge([_make_comparison()])
+        assert "extra_body" not in mock_client.chat_completion.call_args.kwargs
+
 
 # ---------------------------------------------------------------------------
 # OpenAICompatibleJudge
@@ -392,7 +512,7 @@ class TestOpenAICompatibleJudge:
         assert results[0]["winner"] == "B"
 
     @patch("ocr_bench.backends.OpenAI")
-    def test_passes_guided_json(self, mock_openai_cls):
+    def test_uses_standard_json_object_without_vendor_extra_body_by_default(self, mock_openai_cls):
         mock_client = MagicMock()
         mock_openai_cls.return_value = mock_client
 
@@ -405,5 +525,35 @@ class TestOpenAICompatibleJudge:
         judge.client = mock_client
 
         judge.judge([_make_comparison()])
-        call_kwargs = mock_client.chat.completions.create.call_args
-        assert "guided_json" in call_kwargs.kwargs.get("extra_body", {})
+        call_kwargs = mock_client.chat.completions.create.call_args.kwargs
+        assert call_kwargs["response_format"] == {"type": "json_object"}
+        assert "extra_body" not in call_kwargs
+
+    @patch("ocr_bench.backends.OpenAI")
+    def test_explicit_extra_body_is_forwarded(self, mock_openai_cls):
+        mock_client = MagicMock()
+        mock_openai_cls.return_value = mock_client
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = '{"winner": "A", "reason": "ok"}'
+        mock_client.chat.completions.create.return_value = mock_response
+
+        judge = OpenAICompatibleJudge(
+            base_url="http://localhost:8000/v1",
+            extra_body={"guided_json": {"type": "object"}},
+        )
+        judge.client = mock_client
+        judge.judge([_make_comparison()])
+        call_kwargs = mock_client.chat.completions.create.call_args.kwargs
+        assert "guided_json" in call_kwargs["extra_body"]
+        assert "response_format" not in call_kwargs
+
+        ie_judge = OpenAICompatibleJudge(
+            base_url="https://abc.endpoints.huggingface.cloud/v1",
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+        )
+        ie_judge.client = mock_client
+        ie_judge.judge([_make_comparison()])
+        ie_kwargs = mock_client.chat.completions.create.call_args.kwargs
+        assert ie_kwargs["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+        assert ie_kwargs["response_format"] == {"type": "json_object"}

@@ -5,9 +5,8 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
-import math
 import sys
-from collections.abc import Iterable
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
@@ -18,18 +17,12 @@ from rich.console import Console
 from rich.table import Table
 
 from ocr_bench import __version__
-from ocr_bench.adaptive import (
-    AdjacentPairDecision,
-    classify_adjacent_pairs,
-    comparison_pair_counts,
-    model_parameter_counts,
-    practical_preferences,
-    unresolved_pairs,
-)
 from ocr_bench.backends import (
     DEFAULT_JUDGE,
     DEFAULT_MAX_TOKENS,
+    FatalJudgeError,
     aggregate_jury_votes,
+    default_judge_spec,
     parse_judge_spec,
 )
 from ocr_bench.dataset import (
@@ -41,7 +34,13 @@ from ocr_bench.dataset import (
     load_flat_dataset,
     require_dataset_repo,
 )
-from ocr_bench.elo import ComparisonResult, Leaderboard, ShownFirst, compute_elo
+from ocr_bench.elo import (
+    ComparisonResult,
+    Leaderboard,
+    ShownFirst,
+    compute_elo,
+    rankings_resolved,
+)
 from ocr_bench.integrity import (
     SENTINEL_FLAG_RATE,
     ModelCoverage,
@@ -67,6 +66,7 @@ from ocr_bench.judge import (
     validate_prompt_template,
 )
 from ocr_bench.publish import (
+    PREPROCESSING_VERSION,
     EvalMetadata,
     ensure_dataset_repo,
     evaluation_provenance_hash,
@@ -99,14 +99,6 @@ def _non_negative_int(value: str) -> int:
     if ivalue < 0:
         raise argparse.ArgumentTypeError(f"must be >= 0, got {ivalue}")
     return ivalue
-
-
-def _float_greater_than_one(value: str) -> float:
-    """argparse type: float > 1 for meaningful size ratios."""
-    fvalue = float(value)
-    if not math.isfinite(fvalue) or fvalue <= 1:
-        raise argparse.ArgumentTypeError(f"must be greater than 1, got {fvalue}")
-    return fvalue
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -193,7 +185,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # Eval
-    judge.add_argument("--max-samples", type=int, default=None, help="Max samples to evaluate")
+    judge.add_argument(
+        "--max-samples", type=_positive_int, default=None, help="Max samples to evaluate"
+    )
     judge.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
     judge.add_argument(
         "--max-comparisons",
@@ -221,7 +215,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     judge.add_argument(
         "--min-chars",
-        type=int,
+        type=_non_negative_int,
         default=DEFAULT_MIN_CHARS,
         help=(
             "Skip a pair when both OCR outputs are shorter than this "
@@ -230,7 +224,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     judge.add_argument(
         "--max-tokens",
-        type=int,
+        type=_positive_int,
         default=DEFAULT_MAX_TOKENS,
         help=f"Max tokens for judge response (default: {DEFAULT_MAX_TOKENS})",
     )
@@ -315,39 +309,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable adaptive stopping (default: adaptive is on)",
     )
     judge.add_argument(
-        "--adaptive-strategy",
-        choices=["balanced", "targeted"],
-        default="balanced",
-        help=(
-            "Adaptive allocation strategy (default: balanced). 'balanced' keeps "
-            "judging every model pair in each page batch; 'targeted' is opt-in and, "
-            "after an initial balanced evidence threshold, tops up only adjacent pairs "
-            "whose 95%% CIs remain unresolved."
-        ),
-    )
-    judge.add_argument(
-        "--size-tie-ratio",
-        type=_float_greater_than_one,
-        default=None,
-        metavar="RATIO",
-        help=(
-            "Treat an unresolved adjacent pair as a practical smaller-model "
-            "preference when its parameter-count ratio is at least RATIO. Applies "
-            "to balanced and targeted adaptive stopping; targeted also stops topping "
-            "up that pair. Does not alter ELO or claim equivalence."
-        ),
-    )
-    judge.add_argument(
-        "--size-tie-min-samples",
-        type=_positive_int,
-        default=10,
-        metavar="N",
-        help=(
-            "Minimum direct comparisons before --size-tie-ratio may stop sampling "
-            "a pair (default: 10)."
-        ),
-    )
-    judge.add_argument(
         "--concurrency",
         type=_positive_int,
         default=8,
@@ -372,7 +333,9 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--models", nargs="+", default=None, help="Model slugs to run (default: core set)"
     )
-    run.add_argument("--max-samples", type=int, default=None, help="Per-model sample limit")
+    run.add_argument(
+        "--max-samples", type=_positive_int, default=None, help="Per-model sample limit"
+    )
     run.add_argument("--split", default="train", help="Dataset split (default: train)")
     run.add_argument("--flavor", default=None, help="Override GPU flavor for all models")
     run.add_argument("--timeout", default="4h", help="Per-job timeout (default: 4h)")
@@ -505,7 +468,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to a custom judge prompt template (mutually exclusive with --criteria).",
     )
     bench.add_argument(
-        "--max-samples", type=int, default=None, help="Per-model sample limit (also caps judging)"
+        "--max-samples",
+        type=_positive_int,
+        default=None,
+        help="Per-model sample limit (also caps judging)",
     )
     bench.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
     bench.add_argument(
@@ -513,26 +479,6 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["normalized", "raw"],
         default="normalized",
         help="OCR text prep for the judge (default: normalized; see `judge --help`).",
-    )
-    bench.add_argument(
-        "--adaptive-strategy",
-        choices=["balanced", "targeted"],
-        default="balanced",
-        help="Judge allocation strategy (default: balanced; see `judge --help`).",
-    )
-    bench.add_argument(
-        "--size-tie-ratio",
-        type=_float_greater_than_one,
-        default=None,
-        metavar="RATIO",
-        help="Optional practical smaller-model stopping ratio (see `judge --help`).",
-    )
-    bench.add_argument(
-        "--size-tie-min-samples",
-        type=_positive_int,
-        default=10,
-        metavar="N",
-        help="Minimum direct pair comparisons for the size rule (default: 10).",
     )
     bench.add_argument(
         "--concurrency",
@@ -633,30 +579,11 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _decisions_for_board(
-    board: Leaderboard,
-    comparisons: Iterable[object] | None,
-    *,
-    size_tie_ratio: float | None,
-    size_tie_min_samples: int,
-) -> list[AdjacentPairDecision]:
-    """Classify the board's adjacent pairs under the selected stopping rule."""
-    return classify_adjacent_pairs(
-        board,
-        comparison_pair_counts(comparisons if comparisons is not None else board.comparison_log),
-        size_tie_ratio=size_tie_ratio,
-        size_tie_min_samples=size_tie_min_samples,
-        parameter_counts=model_parameter_counts(),
-    )
-
-
 def print_leaderboard(
     board: Leaderboard,
     failed_models: list[str] | None = None,
     failed_outputs: dict[str, int] | None = None,
     *,
-    size_tie_ratio: float | None = None,
-    size_tie_min_samples: int = 10,
     coverage: dict[str, ModelCoverage] | None = None,
 ) -> None:
     """Print leaderboard as a Rich table, leaving failed runs unranked.
@@ -667,16 +594,6 @@ def print_leaderboard(
     from ocr_bench.publish import _get_model_sizes
 
     sizes = _get_model_sizes()
-    preferences: dict[str, list[AdjacentPairDecision]] = {}
-    if size_tie_ratio is not None:
-        preferences = practical_preferences(
-            _decisions_for_board(
-                board,
-                None,
-                size_tie_ratio=size_tie_ratio,
-                size_tie_min_samples=size_tie_min_samples,
-            )
-        )
     table = Table(title="OCR Model Leaderboard")
     table.add_column("Rank", style="bold")
     table.add_column("Model")
@@ -717,8 +634,6 @@ def print_leaderboard(
         model_label = model
         if (failed_outputs or {}).get(model):
             model_label += " ⚠"
-        if model in preferences:
-            model_label += " ★"
         table.add_row(
             str(rank),
             model_label,
@@ -747,19 +662,6 @@ def print_leaderboard(
     console.print(table)
     if coverage:
         _print_coverage_note(coverage)
-    if preferences:
-        console.print(
-            "[dim]★ Parameter-efficient practical preference: adjacent 95% CIs overlap, "
-            "but this model is sufficiently smaller under --size-tie-ratio. "
-            "This does not change ELO/rank or prove equivalence.[/dim]"
-        )
-        for smaller, decisions in preferences.items():
-            for decision in decisions:
-                console.print(
-                    f"  [dim]{smaller} over {decision.larger_model}: "
-                    f"{decision.size_ratio:.1f}× fewer parameters after "
-                    f"{decision.direct_comparisons} direct comparisons[/dim]"
-                )
 
 
 def _print_coverage_note(coverage: dict[str, ModelCoverage]) -> None:
@@ -896,16 +798,15 @@ def _convert_results(
     """Convert judged comparisons + aggregated outputs into ComparisonResult list."""
     results: list[ComparisonResult] = []
     for comp, result in zip(comparisons, aggregated, strict=True):
-        # Skip failures: empty dict (single judge failed) and 0/0 "ties"
-        # (every judge in a jury failed) — neither is a real verdict.
-        if not result or result.get("agreement") == "0/0":
+        # Skip failures: empty dict (single judge or full jury failed) or legacy 0/0.
+        if not result or result.get("agreement") == "0/0" or not result.get("winner"):
             continue
         results.append(
             ComparisonResult(
                 sample_idx=comp.sample_idx,
                 model_a=comp.model_a,
                 model_b=comp.model_b,
-                winner=result.get("winner", "tie"),
+                winner=result["winner"],
                 reason=result.get("reason", ""),
                 agreement=result.get("agreement", "1/1"),
                 swapped=comp.swapped,
@@ -998,7 +899,6 @@ def _string_list(value: object) -> list[str] | None:
 _ALREADY_MEETS_STOPPING_RULE = (
     "[green]Existing comparisons already meet the adaptive stopping criteria.[/green]"
 )
-# Added in balanced mode. Targeted mode cannot be combined with --no-adaptive.
 _HOW_TO_JUDGE_MORE = (
     " To judge more pages anyway, run with [bold]--no-adaptive[/bold] (add "
     "[bold]--max-comparisons N[/bold] to judge N more comparisons)."
@@ -1093,42 +993,40 @@ def _checkpoint(
     results_repo: str | None,
     results: list[ComparisonResult],
     model_names: list[str],
-) -> None:
+) -> bool:
     """Push a comparisons-only checkpoint, swallowing any failure.
 
-    Checkpointing is best-effort durability, not a correctness step: a failed
-    push (transient Hub error, auth hiccup) must not abort a multi-hour judge
-    run. Log a warning and continue — the next checkpoint, or the final
-    publish, re-pushes the full accumulated set anyway.
+    Returns True when the push succeeded so callers only advance
+    ``last_checkpoint`` on durable writes.
     """
     if not results_repo:
-        return
+        return False
     try:
         publish_checkpoint(results_repo, results, model_names)
         console.print(f"  [dim]Checkpoint: pushed {len(results)} comparisons[/dim]")
+        return True
     except Exception as exc:
         logger.warning("checkpoint_failed", error=str(exc))
         console.print(f"  [yellow]Checkpoint failed (continuing): {exc}[/yellow]")
+        return False
 
 
-def _unresolved_adjacent_pairs(
-    board: Leaderboard,
-    *,
-    size_tie_ratio: float | None = None,
-    size_tie_min_samples: int = 10,
-) -> list[str]:
-    """Adjacent pairs still unresolved under the selected adaptive rule."""
-    decisions = _decisions_for_board(
-        board,
-        None,
-        size_tie_ratio=size_tie_ratio,
-        size_tie_min_samples=size_tie_min_samples,
-    )
-    return [
-        f"{decision.higher_model} vs {decision.lower_model}"
-        for decision in decisions
-        if decision.status == "unresolved"
-    ]
+def _unresolved_adjacent_pairs(board: Leaderboard) -> list[str]:
+    """Adjacent ranked pairs whose 95% CIs still overlap or lack enough pages."""
+    unresolved: list[str] = []
+    for (higher_model, _), (lower_model, _) in pairwise(board.ranked):
+        higher_ci = board.elo_ci.get(higher_model)
+        lower_ci = board.elo_ci.get(lower_model)
+        resolved = (
+            board.has_enough_pages_to_resolve(higher_model)
+            and board.has_enough_pages_to_resolve(lower_model)
+            and higher_ci is not None
+            and lower_ci is not None
+            and lower_ci[1] < higher_ci[0]
+        )
+        if not resolved:
+            unresolved.append(f"{higher_model} vs {lower_model}")
+    return unresolved
 
 
 def _resolve_criteria(args: argparse.Namespace) -> tuple[str, str, str]:
@@ -1197,15 +1095,6 @@ def cmd_judge(args: argparse.Namespace) -> None:
     results_repo = _resolve_results_repo(args.dataset, args.save_results, args.no_publish)
     from_prs = False  # track for metadata
     max_comparisons = args.max_comparisons  # global budget; None = uncapped
-    adaptive_strategy = args.adaptive_strategy
-    if not adaptive and adaptive_strategy != "balanced":
-        raise DatasetError("--adaptive-strategy targeted requires adaptive mode")
-    if adaptive_strategy == "targeted":
-        console.print(
-            "[yellow]Targeted adaptive allocation is opt-in:[/yellow] after the initial "
-            "balanced evidence threshold, only unresolved adjacent pairs receive "
-            "more samples. The allocation strategy is recorded in results metadata."
-        )
     normalize = args.judge_text_mode == "normalized"
     if not normalize:
         console.print(
@@ -1461,11 +1350,10 @@ def cmd_judge(args: argparse.Namespace) -> None:
 
     _warn_text_cap(ds, ocr_columns, judged_sample, args.max_ocr_text_len, normalize)
 
-    # Stable ordering matters when ELOs tie: adjacency drives targeted sampling.
     model_names = sorted(set(ocr_columns.values()) - set(failed_models))
     current_models = set(model_names)
 
-    model_specs = args.models or [DEFAULT_JUDGE]
+    model_specs = args.models or [default_judge_spec()]
     judges = [
         parse_judge_spec(spec, max_tokens=args.max_tokens, concurrency=args.concurrency)
         for spec in model_specs
@@ -1473,7 +1361,7 @@ def cmd_judge(args: argparse.Namespace) -> None:
     is_jury = len(judges) > 1
     judge_names = [judge.name for judge in judges]
     judge_spec_hashes = hash_judge_specs(model_specs)
-    requested_max_samples = args.max_samples or len(ds)
+    requested_max_samples = len(judged_sample)
     source_fingerprint = ""
     source_column_fingerprints: dict[str, str] = {}
     pair_provenance_hashes: dict[tuple[str, str], str] = {}
@@ -1572,13 +1460,10 @@ def cmd_judge(args: argparse.Namespace) -> None:
             )
 
         if existing_results or preserved_out_of_grid_results:
-            # Every reused row must have been produced under the exact same
-            # source/config/split/fingerprint, judge or jury, sample selection,
-            # prompt, and preprocessing. Checkpoint rows carry this hash too,
-            # so an interrupted first run can resume before final metadata exists.
-            # Rows without a hash cannot be checked, so they need --full-rejudge.
-            existing_hashes = {result.provenance_hash for result in existing_results}
-            if "" in existing_hashes:
+            # Every existing row (both in-grid and preserved out-of-grid) must
+            # carry provenance so incompatible runs are never silently mixed.
+            all_existing = existing_results + preserved_out_of_grid_results
+            if any(not result.provenance_hash for result in all_existing):
                 console.print(
                     f"[red]Error:[/red] existing comparisons in "
                     f"[bold]{results_repo}[/bold] lack resume provenance. They were "
@@ -1609,6 +1494,44 @@ def cmd_judge(args: argparse.Namespace) -> None:
                     + _previous_judge_hint(existing_meta_rows, args.models)
                 )
                 sys.exit(1)
+            if preserved_out_of_grid_results and not existing_results:
+                # No in-grid pair hash could be checked directly; verify the
+                # stored run metadata matches this invocation's invariant settings
+                # so disjoint model subsets cannot silently mix incompatible runs.
+                latest_meta = existing_meta_rows[-1] if existing_meta_rows else None
+                meta_ok = False
+                if latest_meta is not None:
+                    raw_hashes = latest_meta.get("judge_spec_hashes")
+                    try:
+                        stored_hashes = (
+                            json.loads(raw_hashes) if isinstance(raw_hashes, str) else raw_hashes
+                        )
+                    except json.JSONDecodeError:
+                        stored_hashes = None
+                    meta_ok = (
+                        latest_meta.get("source_dataset") == args.dataset
+                        and latest_meta.get("source_split") == args.split
+                        and latest_meta.get("source_fingerprint") == source_fingerprint
+                        and stored_hashes == judge_spec_hashes
+                        and latest_meta.get("prompt_hash") == criteria_prompt_hash
+                        and latest_meta.get("judge_text_mode") == args.judge_text_mode
+                        and latest_meta.get("max_ocr_text_len") == args.max_ocr_text_len
+                        and latest_meta.get("judge_image_dim") == args.judge_image_dim
+                        and latest_meta.get("min_chars") == args.min_chars
+                        and latest_meta.get("preprocessing_version") == PREPROCESSING_VERSION
+                        and latest_meta.get("seed") == args.seed
+                        and latest_meta.get("max_samples") == requested_max_samples
+                    )
+                if not meta_ok:
+                    console.print(
+                        f"[red]Error:[/red] resume provenance mismatch for preserved "
+                        f"comparisons in [bold]{results_repo}[/bold]. The source, judge, "
+                        "sampling, prompt, or preprocessing does not match the existing "
+                        "repo metadata. Use a separate [bold]--save-results[/bold] repo "
+                        "or [bold]--full-rejudge[/bold]."
+                        + _previous_judge_hint(existing_meta_rows, args.models)
+                    )
+                    sys.exit(1)
 
             if existing_results:
                 skip_samples = {}
@@ -1675,118 +1598,53 @@ def cmd_judge(args: argparse.Namespace) -> None:
             provenance_hashes=pair_provenance_hashes,
         )
 
-    # Set when the run stops because it hit --max-comparisons (vs converging or
-    # running out of samples). Recorded in the metadata row and drives the
-    # unresolved-pairs report at the end.
+    # Set when the run stops because it hit --max-comparisons with unjudged
+    # pairs still remaining (vs converging or finishing all samples).
     budget_exhausted = False
 
+    # --- Unified balanced page-batch judging loop ---
+    # Visit the sample in a seeded random order so a budget or convergence stop
+    # leaves a random subset of pages rather than the end of a sorted dataset.
+    all_indices = judging_order(judged_sample, args.seed)
+    n_pairs = len(model_names) * (len(model_names) - 1) // 2
+    batch_samples = 5 if adaptive else max(5, args.concurrency)
+    min_before_check = max(3 * n_pairs, 20)
+    already_converged = False
+
+    if is_jury:
+        console.print(f"\nJury mode: {len(judges)} judges")
     if adaptive:
-        # --- Adaptive stopping: batch-by-batch with convergence check ---
-        from itertools import combinations as _combs
-
-        # Visit the sample in a random order, so a budget or convergence stop
-        # leaves a random subset of pages, not the end of a sorted dataset.
-        all_indices = judging_order(judged_sample, args.seed)
-        all_model_pairs = {
-            _normalize_pair(model_a, model_b) for model_a, model_b in _combs(model_names, 2)
-        }
-        n_pairs = len(all_model_pairs)
-        batch_samples = 5
-        min_before_check = max(3 * n_pairs, 20)
-
-        if is_jury:
-            console.print(f"\nJury mode: {len(judges)} judges")
         console.print(
             f"\n[bold]Adaptive mode[/bold]: {len(all_indices)} samples, "
             f"{n_pairs} pairs, batch size {batch_samples}, "
             f"checking after {min_before_check} comparisons"
         )
-        if max_comparisons is not None:
-            console.print(f"Budget: stop after {max_comparisons} comparisons")
+    else:
+        for judge in judges:
+            console.print(f"\nRunning judge: {judge.name}")
+    if max_comparisons is not None:
+        console.print(f"Budget: stop after {max_comparisons} comparisons")
 
-        def _stopping_decisions(
-            results: list[ComparisonResult],
-        ) -> tuple[Leaderboard, list[AdjacentPairDecision]]:
-            """Fit the board on ``results`` and classify its adjacent pairs.
+    new_results: list[ComparisonResult] = []
+    total_comparisons = 0  # judge calls attempted this run (auto-ties excluded)
+    last_checkpoint = 0
+    n_auto_total = 0
 
-            The run stops when no pair is unresolved. The check before the
-            first batch and the check after each batch both call this, so they
-            apply one rule.
-            """
-            fitted_board = compute_elo(results, model_names)
-            pair_decisions = _decisions_for_board(
-                fitted_board,
-                results,
-                size_tie_ratio=args.size_tie_ratio,
-                size_tie_min_samples=args.size_tie_min_samples,
-            )
-            return fitted_board, pair_decisions
+    stored_pages = {result.sample_idx for result in existing_results}
+    looked_at_stored_results = not adaptive
+    # Auto-tie-only batches encountered after total_comparisons hits
+    # max_comparisons. Held back until the rest of the sample is checked:
+    # discarded if any later batch has a judgeable pair (budget exhausted),
+    # recorded after the loop if no judgeable pairs remain.
+    trailing_auto_batches: list[list[Comparison]] = []
 
-        new_results: list[ComparisonResult] = []
-        total_comparisons = 0  # judge calls made this run (auto-ties excluded)
-        last_checkpoint = 0
-        n_auto_total = 0
-        # ``None`` preserves the existing balanced all-pairs behavior. Targeted
-        # mode fills this only AFTER enough balanced evidence exists to compute
-        # a first board, so it never starts from a disconnected sparse graph.
-        active_pairs: set[tuple[str, str]] | None = None
-        existing_models = {
-            model for result in existing_results for model in (result.model_a, result.model_b)
-        }
-        existing_pair_counts = comparison_pair_counts(existing_results)
-        missing_pair_evidence = {
-            pair for pair in all_model_pairs if existing_pair_counts.get(pair, 0) == 0
-        }
-        can_resume_targeted = existing_models == current_models and not missing_pair_evidence
-        if (
-            adaptive_strategy == "targeted"
-            and len(existing_results) >= min_before_check
-            and can_resume_targeted
-        ):
-            # Reconstruct the allocation state on resume. The comparison log
-            # records completed (pair, sample) work, not the active pair set;
-            # deriving it from the current board prevents a resumed targeted run
-            # from filling every pair it intentionally deprioritised previously.
-            _, resumed_decisions = _stopping_decisions(existing_results)
-            active_pairs = unresolved_pairs(resumed_decisions)
-            if active_pairs:
-                console.print(
-                    f"  [dim]Resume: targeting {len(active_pairs)} unresolved "
-                    f"adjacent pair(s), not all {n_pairs} pairs.[/dim]"
-                )
-            else:
-                console.print(_ALREADY_MEETS_STOPPING_RULE)
-                all_indices = []
-        elif adaptive_strategy == "targeted" and existing_results and not can_resume_targeted:
-            missing = sorted(current_models - existing_models)
-            reason = (
-                f"new models: {', '.join(missing)}"
-                if missing
-                else f"{len(missing_pair_evidence)} pair(s) have no direct evidence"
-            )
-            console.print(
-                "  [dim]Model grid changed or its balanced warm-up is incomplete; "
-                f"continuing balanced allocation ({reason}).[/dim]"
-            )
-
-        # Balanced mode looks at the stopping rule on the stored comparisons
-        # once, before it judges anything (see the loop). Targeted mode did so
-        # above, when it rebuilt its allocation.
-        stored_pages = {result.sample_idx for result in existing_results}
-        looked_at_stored_results = adaptive_strategy != "balanced"
-
+    try:
         for batch_num, batch_start in enumerate(range(0, len(all_indices), batch_samples)):
-            # Global budget: stop before a batch we can't afford at all.
-            if max_comparisons is not None and total_comparisons >= max_comparisons:
-                budget_exhausted = True
-                break
-
             batch_indices = all_indices[batch_start : batch_start + batch_samples]
             batch_comps = build_comparisons(
                 ds,
                 ocr_columns,
                 skip_samples=skip_samples,
-                include_pairs=active_pairs,
                 indices=batch_indices,
                 seed=args.seed,
                 min_chars=args.min_chars,
@@ -1799,284 +1657,155 @@ def cmd_judge(args: argparse.Namespace) -> None:
                 continue
 
             # This is the first batch with work left: every batch before it is
-            # complete. When every stored comparison is on a page of those
-            # earlier batches, the stored comparisons are exactly the first
-            # batches of the visiting order, and they end at the end of a
-            # batch: the point where a run looks at the stopping rule. Look at
-            # it now, so a rerun of a board that already meets the rule makes
-            # no judge call.
+            # complete. When every stored comparison is on a page of those earlier
+            # batches, the stored comparisons are exactly the first batches of the
+            # visiting order, and they end at the end of a batch: the point where a
+            # run looks at the stopping rule. Look at it now, so a rerun of a board
+            # that already meets the rule makes no judge call.
             #
-            # In every other case the batch is judged first and the rule is
-            # checked at its end, as in a run that was never stopped:
-            # - a batch that is partly judged (a run stopped inside it at a
-            #   budget, or a model was added);
-            # - a stored comparison on a later page (an earlier batch whose
-            #   judge calls all failed, or results stored in another visiting
-            #   order).
-            # A look at the rule in the middle of a batch at every stop would
-            # be more looks than one run takes, and more looks stop more
-            # boards early.
+            # In every other case the batch is judged first and the rule is checked
+            # at its end, as in a run that was never stopped (partly judged batch
+            # after a budget stop or checkpoint kill, added model, earlier failed
+            # batch, or results stored in another visiting order).
             if not looked_at_stored_results:
                 looked_at_stored_results = True
                 pages_of_earlier_batches = set(all_indices[:batch_start])
                 if len(existing_results) >= min_before_check and stored_pages.issubset(
                     pages_of_earlier_batches
                 ):
-                    _, stored_decisions = _stopping_decisions(existing_results)
-                    if not unresolved_pairs(stored_decisions):
+                    resumed_board = compute_elo(existing_results, model_names)
+                    if rankings_resolved(resumed_board):
                         console.print(_ALREADY_MEETS_STOPPING_RULE + _HOW_TO_JUDGE_MORE)
+                        already_converged = True
                         break
 
-            # Trim the final batch to land exactly on the budget: the run stops
-            # at the last judged pair that fits. The rest of the batch is
-            # dropped, auto-ties included, so no pair gets ties from pages
-            # where the other pairs were not judged.
+            # Global budget: judge at most N pairs. The run stops at the last
+            # judged pair that fits; the comparisons built after it are dropped,
+            # auto-ties included. With the random visiting order above, they come
+            # from random pages.
             if max_comparisons is not None:
-                batch_comps, hit_budget = _trim_to_budget(
-                    batch_comps, max_comparisons - total_comparisons
-                )
+                remaining_budget = max_comparisons - total_comparisons
+                if remaining_budget <= 0:
+                    if any(c.auto_result is None for c in batch_comps):
+                        budget_exhausted = True
+                        trailing_auto_batches.clear()
+                        break
+                    trailing_auto_batches.append(batch_comps)
+                    continue
+                batch_comps, hit_budget = _trim_to_budget(batch_comps, remaining_budget)
                 if hit_budget:
                     budget_exhausted = True
+                if not batch_comps:
+                    break
 
-            # Counted after the trim, which can drop auto-ties.
-            batch_auto = sum(c.auto_result is not None for c in batch_comps)
-            n_auto_total += batch_auto
-            batch_results = _judge_batch(batch_comps)
-            new_results.extend(batch_results)
-            total_comparisons += len(batch_comps) - batch_auto
-            # batch_comps goes out of scope → GC can free images
+            # Judge in chunks when checkpoint_every is smaller than one batch
+            # (common in tests or tiny checkpoint intervals), otherwise one call.
+            judgeable_in_batch = sum(c.auto_result is None for c in batch_comps)
+            chunk_size = (
+                checkpoint_every
+                if (checkpoint_every and checkpoint_every < judgeable_in_batch)
+                else len(batch_comps)
+            )
+            batch_results_count = 0
+            for sub_start in range(0, len(batch_comps), chunk_size):
+                sub = batch_comps[sub_start : sub_start + chunk_size]
+                sub_auto = sum(c.auto_result is not None for c in sub)
+                sub_results = _judge_batch(sub)
+                new_results.extend(sub_results)
+                batch_results_count += len(sub_results)
+                n_auto_total += sub_auto
+                total_comparisons += len(sub) - sub_auto
+
+                if (
+                    checkpoint_every
+                    and results_repo
+                    and total_comparisons - last_checkpoint >= checkpoint_every
+                ):
+                    if _checkpoint(
+                        results_repo,
+                        existing_results + new_results + preserved_out_of_grid_results,
+                        publication_model_names,
+                    ):
+                        last_checkpoint = total_comparisons
 
             total = len(existing_results) + len(new_results)
-            console.print(f"  Batch {batch_num + 1}: {len(batch_results)} new, {total} total")
-
-            # Periodic checkpoint: push the full accumulated comparison set,
-            # including out-of-grid history excluded from this ELO fit.
-            if (
-                checkpoint_every
-                and results_repo
-                and total_comparisons - last_checkpoint >= checkpoint_every
-            ):
-                _checkpoint(
-                    results_repo,
-                    existing_results + new_results + preserved_out_of_grid_results,
-                    publication_model_names,
-                )
-                last_checkpoint = total_comparisons
+            console.print(f"  Batch {batch_num + 1}: {batch_results_count} new, {total} total")
 
             if budget_exhausted:
                 break
 
-            if total >= min_before_check:
-                board, decisions = _stopping_decisions(existing_results + new_results)
+            if adaptive and total >= min_before_check:
+                accumulated = existing_results + new_results
+                board = compute_elo(accumulated, model_names)
 
                 if board.elo_ci:
                     console.print("  CI gaps:")
-                    for decision in decisions:
-                        hi_ci = board.elo_ci.get(decision.higher_model)
-                        lo_ci = board.elo_ci.get(decision.lower_model)
+                    for (hi_model, _), (lo_model, _) in pairwise(board.ranked):
+                        hi_ci = board.elo_ci.get(hi_model)
+                        lo_ci = board.elo_ci.get(lo_model)
                         if hi_ci is None or lo_ci is None:
                             continue
-                        gap = hi_ci[0] - lo_ci[1]  # positive = statistically resolved
-                        if decision.status == "resolved":
-                            status = "[green]ok[/green]"
-                        elif decision.status == "prefer-smaller":
-                            status = (
-                                f"[cyan]prefer {decision.smaller_model} "
-                                f"({decision.size_ratio:.1f}× smaller)[/cyan]"
-                            )
-                        else:
-                            status = f"[yellow]overlap {-gap:.0f}[/yellow]"
-                        console.print(
-                            f"    {decision.higher_model} vs {decision.lower_model}: "
-                            f"gap={gap:+.0f} {status}"
+                        gap = hi_ci[0] - lo_ci[1]
+                        resolved = (
+                            board.has_enough_pages_to_resolve(hi_model)
+                            and board.has_enough_pages_to_resolve(lo_model)
+                            and gap > 0
                         )
+                        status = (
+                            "[green]ok[/green]"
+                            if resolved
+                            else f"[yellow]overlap {-gap:.0f}[/yellow]"
+                        )
+                        console.print(f"    {hi_model} vs {lo_model}: gap={gap:+.0f} {status}")
 
-                next_pairs = unresolved_pairs(decisions)
-                if not next_pairs:
+                if rankings_resolved(board):
                     remaining = len(all_indices) - batch_start - len(batch_indices)
-                    skipped_pairs = (
-                        n_pairs
-                        if adaptive_strategy == "balanced" or active_pairs is None
-                        else len(active_pairs)
-                    )
                     console.print(
                         f"[green]Adaptive stopping criteria met after {total} comparisons! "
-                        f"Skipped up to ~{remaining * skipped_pairs} remaining.[/green]"
+                        f"Skipped up to ~{remaining * n_pairs} remaining.[/green]"
                     )
                     break
-
-                if adaptive_strategy == "targeted":
-                    active_pairs = next_pairs
-                    console.print(
-                        f"  [dim]Next batch targets {len(active_pairs)} unresolved "
-                        f"adjacent pair(s), not all {n_pairs} pairs.[/dim]"
-                    )
-
-        if budget_exhausted:
-            console.print(
-                f"\n[yellow]Budget reached ({total_comparisons} comparisons) — "
-                f"stopping and publishing.[/yellow]"
+    except FatalJudgeError:
+        if results_repo and new_results:
+            _checkpoint(
+                results_repo,
+                existing_results + new_results + preserved_out_of_grid_results,
+                publication_model_names,
             )
-        judged_valid = len(new_results) - n_auto_total
-        console.print(f"\n{judged_valid}/{total_comparisons} valid comparisons")
-        if n_auto_total:
-            console.print(f"[dim]{n_auto_total} identical outputs auto-tied (no judge call)[/dim]")
-    else:
-        # --- Standard single-pass flow ---
-        # Random visiting order: a --max-comparisons trim keeps the first pairs
-        # built, so in dataset order it would drop the end of a sorted dataset.
-        comparisons = build_comparisons(
-            ds,
-            ocr_columns,
-            indices=judging_order(judged_sample, args.seed),
-            seed=args.seed,
-            skip_samples=skip_samples,
-            min_chars=args.min_chars,
-            prompt_template=prompt_template,
-            max_ocr_text_len=args.max_ocr_text_len,
-            judge_image_dim=args.judge_image_dim,
-            normalize=normalize,
+        raise
+
+    if not budget_exhausted and trailing_auto_batches:
+        for auto_batch in trailing_auto_batches:
+            n_auto_total += len(auto_batch)
+            new_results.extend(_judge_batch(auto_batch))
+
+    if budget_exhausted:
+        console.print(
+            f"\n[yellow]Budget reached ({total_comparisons} comparisons) — "
+            f"stopping and publishing.[/yellow]"
         )
 
-        # Global budget: judge at most N pairs. The run stops at the last
-        # judged pair that fits; the comparisons built after it are dropped,
-        # auto-ties included. With the random visiting order above, they come
-        # from random pages.
-        if max_comparisons is not None:
-            comparisons, hit_budget = _trim_to_budget(comparisons, max_comparisons)
-            if hit_budget:
-                budget_exhausted = True
-
-        n_auto_total = sum(c.auto_result is not None for c in comparisons)
-        n_judge_calls = len(comparisons) - n_auto_total
-        if n_auto_total:
-            console.print(
-                f"\nBuilt {len(comparisons)} new pairwise comparisons "
-                f"({n_judge_calls} to judge, {n_auto_total} auto-tied)"
-            )
-        else:
-            console.print(f"\nBuilt {len(comparisons)} new pairwise comparisons")
-
-        if not comparisons and not existing_results:
-            console.print(
-                "[yellow]No valid comparisons — check that OCR columns have text.[/yellow]"
-            )
-            return
-
-        if not comparisons:
-            console.print("[green]All pairs already judged — refitting leaderboard.[/green]")
-            board = compute_elo(existing_results, model_names)
-            coverage = model_coverage(ds, ocr_columns, judged_sample, existing_results)
-            console.print()
-            print_leaderboard(
-                board,
-                failed_models,
-                failed_outputs,
-                size_tie_ratio=args.size_tie_ratio,
-                size_tie_min_samples=args.size_tie_min_samples,
-                coverage=coverage,
-            )
-            if results_repo:
-                metadata = EvalMetadata(
-                    source_dataset=args.dataset,
-                    source_split=args.split,
-                    source_fingerprint=source_fingerprint,
-                    source_column_fingerprints=source_column_fingerprints,
-                    source_configs=source_configs,
-                    source_revisions=source_revisions,
-                    source_columns=ocr_columns,
-                    source_output_columns=source_output_columns,
-                    judge_models=judge_names,
-                    judge_spec_hashes=judge_spec_hashes,
-                    seed=args.seed,
-                    max_samples=args.max_samples or len(ds),
-                    total_comparisons=0,
-                    valid_comparisons=0,
-                    max_comparisons=max_comparisons,
-                    budget_exhausted=budget_exhausted,
-                    from_prs=from_prs,
-                    failed_outputs=failed_outputs,
-                    failed_models=failed_models,
-                    model_coverage={m: c.to_dict() for m, c in coverage.items()},
-                    criteria=criteria,
-                    prompt_hash=criteria_prompt_hash,
-                    max_ocr_text_len=args.max_ocr_text_len,
-                    judge_image_dim=args.judge_image_dim,
-                    judge_text_mode=args.judge_text_mode,
-                    min_chars=args.min_chars,
-                    adaptive_strategy=adaptive_strategy,
-                    adaptive=adaptive,
-                    ocr_bench_version=__version__,
-                    size_tie_ratio=args.size_tie_ratio,
-                    size_tie_min_samples=args.size_tie_min_samples,
-                )
-                publish_results(
-                    results_repo,
-                    board,
-                    metadata,
-                    existing_metadata=existing_meta_rows,
-                    license_id=args.license,
-                    preserved_comparisons=preserved_out_of_grid_results,
-                )
-                console.print(f"\nResults published to [bold]{results_repo}[/bold]")
-                _refresh_viewer_space(results_repo)
-            return
-
-        if is_jury:
-            console.print(f"\nJury mode: {len(judges)} judges")
-
-        for judge in judges:
-            console.print(f"\nRunning judge: {judge.name}")
-
-        # Judge in chunks of checkpoint_every so checkpoints can fire mid-run;
-        # a single _judge_batch over everything would only checkpoint at the end.
-        # checkpoint_every == 0 → one chunk (no checkpointing).
-        chunk = checkpoint_every if checkpoint_every else len(comparisons)
-        new_results = []
-        total_comparisons = 0  # judge calls made (auto-ties excluded)
-        last_checkpoint = 0
-        for start in range(0, len(comparisons), chunk):
-            sub = comparisons[start : start + chunk]
-            new_results.extend(_judge_batch(sub))
-            # Auto-ties cost no judge call, so they neither advance the budget
-            # nor trigger checkpoints; the pushed results still include them.
-            total_comparisons += sum(c.auto_result is None for c in sub)
-            if (
-                checkpoint_every
-                and results_repo
-                and total_comparisons - last_checkpoint >= checkpoint_every
-            ):
-                _checkpoint(
-                    results_repo,
-                    existing_results + new_results + preserved_out_of_grid_results,
-                    publication_model_names,
-                )
-                last_checkpoint = total_comparisons
-
-        if budget_exhausted:
-            console.print(
-                f"\n[yellow]Budget reached ({total_comparisons} comparisons) — "
-                f"publishing what was judged.[/yellow]"
-            )
-        judged_valid = len(new_results) - n_auto_total
+    judged_valid = len(new_results) - n_auto_total
+    if total_comparisons > 0:
         console.print(f"\n{judged_valid}/{total_comparisons} valid comparisons")
-        if n_auto_total:
-            console.print(f"[dim]{n_auto_total} identical outputs auto-tied (no judge call)[/dim]")
+    if n_auto_total:
+        console.print(f"[dim]{n_auto_total} identical outputs auto-tied (no judge call)[/dim]")
 
-    # No new verdicts and nothing already on file → don't publish an empty
-    # (all-1500 ELO) board. The standard path guards before judging; this also
-    # catches the adaptive path when every batch was filtered out (e.g. an
-    # aggressive --min-chars on a blank-heavy dataset) or a budget so small
-    # everything was trimmed. Budget-exhausted WITH results still publishes.
+    # If we attempted judge calls and not a single one returned a valid verdict,
+    # fail loudly instead of publishing an all-1500 auto-tie-only or stale board.
+    if total_comparisons > 0 and judged_valid == 0:
+        console.print(
+            f"[red]Error:[/red] 0/{total_comparisons} judge calls returned a valid verdict — "
+            "aborting without publishing."
+        )
+        sys.exit(1)
+
     if not new_results and not existing_results:
         console.print("[yellow]No valid comparisons — check that OCR columns have text.[/yellow]")
         return
 
-    # A run that lands EXACTLY on the budget (e.g. the final batch fills it, or a
-    # non-adaptive build produces exactly N comparisons) never trips the mid-loop
-    # trim/break, so catch the exhausted state here for both paths.
-    if max_comparisons and total_comparisons >= max_comparisons:
-        budget_exhausted = True
+    if not new_results and existing_results and not already_converged:
+        console.print("[green]All pairs already judged — refitting leaderboard.[/green]")
 
     # --- Merge existing + new, compute ELO ---
     all_results = existing_results + new_results
@@ -2087,20 +1816,11 @@ def cmd_judge(args: argparse.Namespace) -> None:
         board,
         failed_models,
         failed_outputs,
-        size_tie_ratio=args.size_tie_ratio,
-        size_tie_min_samples=args.size_tie_min_samples,
         coverage=coverage,
     )
 
-    # A budget-capped run may stop before the ranking is statistically settled —
-    # surface which adjacent pairs are still unresolved so the operator knows
-    # what a top-up run should target.
     if budget_exhausted:
-        unresolved = _unresolved_adjacent_pairs(
-            board,
-            size_tie_ratio=args.size_tie_ratio,
-            size_tie_min_samples=args.size_tie_min_samples,
-        )
+        unresolved = _unresolved_adjacent_pairs(board)
         logger.warning(
             "budget_exhausted",
             limit=max_comparisons,
@@ -2126,9 +1846,9 @@ def cmd_judge(args: argparse.Namespace) -> None:
             judge_models=judge_names,
             judge_spec_hashes=judge_spec_hashes,
             seed=args.seed,
-            max_samples=args.max_samples or len(ds),
+            max_samples=requested_max_samples,
             total_comparisons=total_comparisons,
-            valid_comparisons=len(new_results) - n_auto_total,
+            valid_comparisons=judged_valid,
             max_comparisons=max_comparisons,
             budget_exhausted=budget_exhausted,
             auto_tied=n_auto_total,
@@ -2142,11 +1862,8 @@ def cmd_judge(args: argparse.Namespace) -> None:
             judge_image_dim=args.judge_image_dim,
             judge_text_mode=args.judge_text_mode,
             min_chars=args.min_chars,
-            adaptive_strategy=adaptive_strategy,
             adaptive=adaptive,
             ocr_bench_version=__version__,
-            size_tie_ratio=args.size_tie_ratio,
-            size_tie_min_samples=args.size_tie_min_samples,
         )
         publish_results(
             results_repo,
@@ -2564,7 +2281,7 @@ def cmd_bench(args: argparse.Namespace) -> None:
             "or judge the models that did succeed:\n"
             f"  ocr-bench judge {args.output_repo} --from-prs"
         )
-        return
+        sys.exit(1)
 
     # --- Phase 2: judge the OCR outputs (from the PRs the run just opened) ---
     judge_argv = [
@@ -2575,15 +2292,9 @@ def cmd_bench(args: argparse.Namespace) -> None:
         str(args.seed),
         "--judge-text-mode",
         args.judge_text_mode,
-        "--adaptive-strategy",
-        args.adaptive_strategy,
-        "--size-tie-min-samples",
-        str(args.size_tie_min_samples),
         "--concurrency",
         str(args.concurrency),
     ]
-    if args.size_tie_ratio is not None:
-        judge_argv += ["--size-tie-ratio", str(args.size_tie_ratio)]
     for model in args.judge_models or []:
         judge_argv += ["--model", model]
     # Forward whichever criteria flag was set (at most one — already validated
@@ -2824,7 +2535,12 @@ def main() -> None:
         if args.command == "judge":
             cmd_judge(args)
         elif args.command == "run":
-            cmd_run(args)
+            jobs = cmd_run(args) or []
+            if not args.no_wait:
+                from ocr_bench.run import failed_jobs
+
+                if failed_jobs(jobs):
+                    sys.exit(1)
         elif args.command == "view":
             cmd_view(args)
         elif args.command == "publish":
@@ -2835,7 +2551,7 @@ def main() -> None:
             cmd_audit(args)
         elif args.command == "share":
             cmd_share(args)
-    except DatasetError as exc:
+    except (DatasetError, FatalJudgeError) as exc:
         console.print(f"[red]Error:[/red] {exc}")
         sys.exit(1)
     except (OpenAIError, OSError) as exc:
