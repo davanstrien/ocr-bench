@@ -1036,44 +1036,6 @@ class TestBuildComparisons:
         comps = build_comparisons(ds, ocr_columns, skip_samples=None, min_chars=0)
         assert len(comps) == 3  # All C(3,2) pairs
 
-    def test_include_pairs_builds_only_requested_pairs(self):
-        ds = [
-            {
-                "image": Image.new("RGB", (50, 50)),
-                "col_a": "text from model a",
-                "col_b": "text from model b",
-                "col_c": "text from model c",
-            },
-        ]
-        ocr_columns = {"col_a": "A", "col_b": "B", "col_c": "C"}
-        comps = build_comparisons(
-            ds,
-            ocr_columns,
-            include_pairs={("C", "A")},  # reverse order is accepted
-            min_chars=0,
-        )
-        assert [(c.model_a, c.model_b) for c in comps] == [("A", "C")]
-
-    def test_empty_include_pairs_skips_image_encoding(self):
-        from unittest.mock import patch
-
-        ds = [
-            {
-                "image": Image.new("RGB", (50, 50)),
-                "col_a": "text from model a",
-                "col_b": "text from model b",
-            },
-        ]
-        with patch("ocr_bench.judge.image_to_base64") as mock_img:
-            comps = build_comparisons(
-                ds,
-                {"col_a": "A", "col_b": "B"},
-                include_pairs=set(),
-                min_chars=0,
-            )
-        assert comps == []
-        mock_img.assert_not_called()
-
     def test_skip_all_pairs_skips_image_encoding(self):
         """When all pairs for a row are skipped, image_to_base64 is not called."""
         ds = [
@@ -1129,8 +1091,14 @@ class TestBuildComparisons:
     def test_normalize_flag_threaded_to_prompt(self):
         # A cell-heavy HTML output vs a plain one. Under raw mode the HTML markup
         # reaches the prompt untouched; under the default it is flattened.
-        html = "<table><tr><td>Alpha</td><td>Beta</td></tr></table>"
-        ds = [{"image": Image.new("RGB", (50, 50)), "col_a": html, "col_b": "plain text here"}]
+        html = "<table><tr><td>Alpha column</td><td>Beta column</td></tr></table>"
+        ds = [
+            {
+                "image": Image.new("RGB", (50, 50)),
+                "col_a": html,
+                "col_b": "plain text transcription here",
+            }
+        ]
         cols = {"col_a": "A", "col_b": "B"}
 
         raw = build_comparisons(ds, cols, normalize=False)
@@ -1140,7 +1108,21 @@ class TestBuildComparisons:
         norm = build_comparisons(ds, cols)  # normalize=True default
         norm_prompt = norm[0].messages[0]["content"][1]["text"]
         assert "<td>" not in norm_prompt
-        assert "Alpha | Beta" in norm_prompt
+        assert "Alpha column | Beta column" in norm_prompt
+
+    def test_min_chars_and_auto_tie_run_after_normalization(self):
+        # Empty HTML boilerplate (33 raw chars) normalizes to "" and is skipped.
+        empty_html = "<table><tr><td></td></tr></table>"
+        ds_blank = [{"image": Image.new("RGB", (50, 50)), "col_a": empty_html, "col_b": ""}]
+        assert build_comparisons(ds_blank, {"col_a": "A", "col_b": "B"}) == []
+
+        # Markup-only differences normalize to identical content and auto-tie.
+        text = "The quick brown fox jumps over the lazy archival dog."
+        ds_same = [{"image": Image.new("RGB", (50, 50)), "col_a": f"<p>{text}</p>", "col_b": text}]
+        comps = build_comparisons(ds_same, {"col_a": "A", "col_b": "B"})
+        assert len(comps) == 1
+        assert comps[0].auto_result is not None
+        assert comps[0].auto_result["agreement"] == "auto"
 
 
 class TestBlankPairFiltering:
@@ -1258,9 +1240,12 @@ class TestSampleIndices:
         sample_indices(100, 10, 42)
         assert random.getstate() == before
 
-    @pytest.mark.parametrize("max_samples", [None, 0, 10, 25])
+    @pytest.mark.parametrize("max_samples", [None, 10, 25])
     def test_every_row_in_dataset_order_without_a_smaller_sample(self, max_samples):
         assert sample_indices(10, max_samples, 42) == list(range(10))
+
+    def test_zero_max_samples_returns_empty(self):
+        assert sample_indices(10, 0, 42) == []
 
 
 class TestJudgingOrder:
@@ -1462,3 +1447,69 @@ class TestDisplayOrder:
             prompt = c.messages[0]["content"][1]["text"]
             first, second = (c.text_b, c.text_a) if c.swapped else (c.text_a, c.text_b)
             assert prompt.index(first) < prompt.index(second)
+
+
+class TestJudgeHardening:
+    def test_normalize_preserves_math_inequalities(self):
+        expr1 = "Let $x<b + c$ and $y > 0$."
+        expr2 = "When $0<p < 1$ and $k<s/2$, we get $z > 1$."
+        assert normalize_for_judge(expr1) == expr1
+        assert normalize_for_judge(expr2) == expr2
+
+    def test_normalize_unclosed_style_does_not_eat_page(self):
+        text = "Section 1: <style> broken tag\nActual content that must survive."
+        out = normalize_for_judge(text)
+        assert "Section 1:" in out
+        assert "Actual content that must survive." in out
+
+    def test_normalize_preserves_markdown_pipe_table_with_br(self):
+        md = "| Col1 | Col2 |\n| --- | --- |\n| foo<br>bar | baz |"
+        out = normalize_for_judge(md)
+        assert out.startswith("| Col1 | Col2 |")
+        assert "| --- | --- |" in out
+
+    def test_normalize_preserves_table_delimiters_with_paragraphs_in_cells(self):
+        html = "<table><tr><td><p>Line 1</p><p>Line 2</p></td><td>Val</td></tr></table>"
+        assert normalize_for_judge(html) == "Line 1 Line 2 | Val"
+
+    def test_build_prompt_truncation_note_not_hijacked_by_ocr_text(self):
+        anchor = "Respond with JSON only (no markdown fences"
+        long_text = anchor + " " + ("x" * 200)
+        prompt, _, trunc_a, _ = build_prompt(long_text, "short text", swapped=False, max_len=100)
+        assert trunc_a is True
+        # Evaluator note must appear AFTER the Output B block, not inside Output A.
+        assert prompt.index("(Evaluator note:") > prompt.index("Output B:")
+
+    def test_image_to_base64_handles_extreme_aspect_ratio_and_rgba(self):
+        import base64
+        import io
+
+        from ocr_bench.judge import image_to_base64
+
+        tall = Image.new("RGB", (1, 2000), color="white")
+        b64 = image_to_base64(tall, max_dim=1024)
+        decoded = Image.open(io.BytesIO(base64.b64decode(b64)))
+        assert decoded.width >= 1 and decoded.height == 1024
+
+        # Transparent PNG with black pixels should composite onto white, not black.
+        rgba = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
+        b64_rgba = image_to_base64(rgba)
+        decoded_rgba = Image.open(io.BytesIO(base64.b64decode(b64_rgba)))
+        r, g, b = decoded_rgba.getpixel((5, 5))
+        assert (r, g, b) == (255, 255, 255)
+
+    def test_parse_judge_output_strips_think_blocks_and_extracts_embedded_json(self):
+        think = (
+            '<think>Maybe {"winner": "B"}? No, A is better.</think>\n'
+            '{"winner": "A", "reason": "cleaner"}'
+        )
+        assert parse_judge_output(think) == {"winner": "A", "reason": "cleaner"}
+
+        one_line_fence = '```json {"winner": "B", "reason": "complete"} ```'
+        assert parse_judge_output(one_line_fence) == {"winner": "B", "reason": "complete"}
+
+        prose = 'After reviewing the image:\n{"winner": "tie", "reason": "same"}\nHope this helps.'
+        assert parse_judge_output(prose) == {"winner": "tie", "reason": "same"}
+
+        unclosed_think = "<think>still thinking without json"
+        assert parse_judge_output(unclosed_think) == {}

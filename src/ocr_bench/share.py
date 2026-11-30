@@ -113,7 +113,6 @@ SETTINGS_KEYS = (
     "pages",
     "seed",
     "max_samples",
-    "adaptive_strategy",
     "comparisons",
     "auto_tied",
     "pair_pages_min",
@@ -1333,7 +1332,6 @@ def plan_share(
         "pages": len(sample_ids),
         "seed": metadata.get("seed"),
         "max_samples": metadata.get("max_samples"),
-        "adaptive_strategy": metadata.get("adaptive_strategy") or "balanced",
         "comparisons": len(comparisons),
         "auto_tied": sum(1 for c in comparisons if c.agreement == "auto"),
         # The range is over the pairs that were compared at least once; the

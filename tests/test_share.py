@@ -88,7 +88,6 @@ def _metadata(n_rows, **overrides):
         "judge_models": json.dumps(["novita:Qwen/Qwen3.8-27B"]),
         "seed": 42,
         "max_samples": n_rows,
-        "adaptive_strategy": "balanced",
         "failed_models": "[]",
         "failed_outputs": "{}",
         "criteria": "body-text",
@@ -165,7 +164,7 @@ class TestBoards:
         assert all(row["pages"] == 20 for row in plan.overall_rows)
         assert plan.settings["pages"] == 20
         assert plan.settings["comparisons"] == 60
-        assert (plan.settings["seed"], plan.settings["adaptive_strategy"]) == (42, "balanced")
+        assert plan.settings["seed"] == 42
 
     def test_judge_spec_hashes_are_published(self):
         evaluation = _evaluation(_results(range(20)))

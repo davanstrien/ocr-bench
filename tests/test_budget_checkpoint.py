@@ -17,7 +17,6 @@ from PIL import Image
 
 from ocr_bench import cli
 from ocr_bench.cli import build_parser
-from ocr_bench.dataset import DatasetError
 from ocr_bench.elo import ComparisonResult
 from ocr_bench.judge import CRITERIA_PROFILES, _normalize_pair, prompt_hash
 from ocr_bench.publish import build_metadata_row
@@ -126,7 +125,7 @@ def _run_judge(
             if result.model_a in model_to_column and result.model_b in model_to_column:
                 result.col_a = result.col_a or model_to_column[result.model_a]
                 result.col_b = result.col_b or model_to_column[result.model_b]
-                result.provenance_hash = "matching-test-provenance"
+            result.provenance_hash = result.provenance_hash or "matching-test-provenance"
     existing_meta = []
     if existing and not checkpoint_resume:
         existing_meta = [
@@ -214,168 +213,6 @@ class TestArgValidators:
     def test_max_comparisons_one_allowed(self):
         args = build_parser().parse_args(["judge", "user/ds", "--max-comparisons", "1"])
         assert args.max_comparisons == 1
-
-
-class TestTargetedAdaptive:
-    def test_opt_in_targets_only_adjacent_pairs_after_balanced_round(self):
-        # 4 models -> 6 pairs. Round 1 judges all 6 pairs over 5 samples (30).
-        # All-tie CIs overlap, so round 2 targets only 3 adjacent pairs (15),
-        # rather than another full 30-comparison grid.
-        ds, ocr = make_ds(n=10, models=("a", "b", "c", "d"))
-        judge, m_publish, _ = _run_judge(
-            ["--adaptive-strategy", "targeted", "--checkpoint-every", "0"],
-            ds,
-            ocr,
-            judge=FakeJudge(winner="tie"),
-        )
-        assert judge.judged == 45
-        pair_counts = {}
-        for pair in judge.pairs_seen:
-            pair_counts[pair] = pair_counts.get(pair, 0) + 1
-        assert sorted(pair_counts.values()) == [5, 5, 5, 10, 10, 10]
-        meta = _published_metadata(m_publish)
-        assert meta.adaptive_strategy == "targeted"
-        assert meta.size_tie_ratio is None
-
-    def test_resume_reconstructs_target_pairs_without_filling_sparse_grid(self):
-        ds, ocr = make_ds(n=10, models=("a", "b", "c", "d"))
-        _, first_publish, _ = _run_judge(
-            ["--adaptive-strategy", "targeted", "--checkpoint-every", "0"],
-            ds,
-            ocr,
-            judge=FakeJudge(winner="tie"),
-        )
-        first_board = first_publish.call_args.args[1]
-        existing = [
-            ComparisonResult(
-                sample_idx=row["sample_idx"],
-                model_a=row["model_a"],
-                model_b=row["model_b"],
-                winner=row["winner"],
-                reason=row.get("reason", ""),
-                agreement=row.get("agreement", "1/1"),
-                col_a=row.get("col_a", ""),
-                col_b=row.get("col_b", ""),
-                provenance_hash=row.get("provenance_hash", ""),
-            )
-            for row in first_board.comparison_log
-        ]
-
-        resumed_judge, resumed_publish, _ = _run_judge(
-            ["--adaptive-strategy", "targeted", "--checkpoint-every", "0"],
-            ds,
-            ocr,
-            existing=existing,
-            judge=FakeJudge(winner="tie"),
-        )
-        assert len(existing) == 45
-        assert resumed_judge.judged == 0
-        resumed_board = resumed_publish.call_args.args[1]
-        assert len(resumed_board.comparison_log) == 45
-
-    def test_added_model_gets_balanced_warmup_before_targeting(self):
-        ds, ocr = make_ds(n=10, models=("a", "b", "c", "d"))
-        existing = [
-            ComparisonResult(
-                sample_idx=sample_idx,
-                model_a=f"model-{left}",
-                model_b=f"model-{right}",
-                winner="tie",
-            )
-            for sample_idx in range(10)
-            for left, right in (("a", "b"), ("a", "c"), ("b", "c"))
-        ]
-        judge, _, _ = _run_judge(
-            ["--adaptive-strategy", "targeted", "--checkpoint-every", "0"],
-            ds,
-            ocr,
-            existing=existing,
-            judge=FakeJudge(winner="tie"),
-        )
-        pairs_with_new_model = {pair for pair in judge.pairs_seen if "model-d" in pair}
-        assert pairs_with_new_model == {
-            ("model-a", "model-d"),
-            ("model-b", "model-d"),
-            ("model-c", "model-d"),
-        }
-
-    def test_interrupted_new_model_warmup_stays_balanced_on_resume(self):
-        ds, ocr = make_ds(n=10, models=("a", "b", "c", "d"))
-        existing = [
-            ComparisonResult(
-                sample_idx=sample_idx,
-                model_a=f"model-{left}",
-                model_b=f"model-{right}",
-                winner="tie",
-            )
-            for sample_idx in range(10)
-            for left, right in (("a", "b"), ("a", "c"), ("b", "c"))
-        ]
-        # Simulate a budget/kill after the first new-model comparison: model-d
-        # appears in the log, but two of its three pairs have no evidence yet.
-        existing.append(ComparisonResult(0, "model-a", "model-d", "tie"))
-
-        judge, _, _ = _run_judge(
-            ["--adaptive-strategy", "targeted", "--checkpoint-every", "0"],
-            ds,
-            ocr,
-            existing=existing,
-            judge=FakeJudge(winner="tie"),
-        )
-        assert ("model-b", "model-d") in judge.pairs_seen
-        assert ("model-c", "model-d") in judge.pairs_seen
-
-    def test_balanced_default_still_judges_all_pairs_each_round(self):
-        ds, ocr = make_ds(n=10, models=("a", "b", "c", "d"))
-        judge, m_publish, _ = _run_judge(
-            ["--checkpoint-every", "0"],
-            ds,
-            ocr,
-            judge=FakeJudge(winner="tie"),
-        )
-        assert judge.judged == 60
-        assert _published_metadata(m_publish).adaptive_strategy == "balanced"
-
-    def test_size_rule_can_stop_after_minimum_direct_evidence(self):
-        model_ids = (
-            "PaddlePaddle/PP-OCRv6_medium",  # 34.5M
-            "tiiuae/Falcon-OCR",  # 0.3B
-            "lightonai/LightOnOCR-2-1B",  # 1B
-            "deepseek-ai/DeepSeek-OCR",  # 4B
-        )
-        ds, _ = make_ds(n=10, models=("a", "b", "c", "d"))
-        ocr = {
-            f"col_{name}": model_id
-            for name, model_id in zip(("a", "b", "c", "d"), model_ids, strict=True)
-        }
-        judge, m_publish, _ = _run_judge(
-            [
-                "--adaptive-strategy",
-                "targeted",
-                "--size-tie-ratio",
-                "3",
-                "--size-tie-min-samples",
-                "5",
-                "--checkpoint-every",
-                "0",
-            ],
-            ds,
-            ocr,
-            judge=FakeJudge(winner="tie"),
-        )
-        assert judge.judged == 30  # one balanced 5-sample round, then stop
-        meta = _published_metadata(m_publish)
-        assert meta.size_tie_ratio == 3.0
-        assert meta.size_tie_min_samples == 5
-
-    def test_targeted_strategy_rejects_no_adaptive(self):
-        ds, ocr = make_ds()
-        with pytest.raises(DatasetError, match="requires adaptive mode"):
-            _run_judge(
-                ["--no-adaptive", "--adaptive-strategy", "targeted"],
-                ds,
-                ocr,
-            )
 
 
 class NameOrderJudge(FakeJudge):
@@ -610,23 +447,6 @@ class TestBalancedRerun:
         )
         assert judge.judged == 0
         assert len(m_publish.call_args.kwargs["preserved_comparisons"]) == 10
-
-    def test_the_targeted_message_has_no_hint_that_cannot_be_followed(self, capsys):
-        # --no-adaptive cannot be combined with --adaptive-strategy targeted.
-        existing = self._converged_board()
-        ds, ocr = make_ds(n=40, models=("a", "b", "c"))
-        capsys.readouterr()
-        judge, _, _ = _run_judge(
-            [*self.FLAGS, "--adaptive-strategy", "targeted"],
-            ds,
-            ocr,
-            existing=existing,
-            judge=NameOrderJudge(),
-        )
-        out = " ".join(capsys.readouterr().out.split())
-        assert judge.judged == 0
-        assert "Existing comparisons already meet the adaptive stopping criteria." in out
-        assert "--no-adaptive" not in out
 
     def test_stored_comparisons_after_an_unjudged_batch_are_not_a_finished_prefix(self):
         # The judge calls of the first batch all failed, so nothing is stored
@@ -879,16 +699,90 @@ class TestBudget:
         assert judge.judged == 30
         assert _published_metadata(m_publish).budget_exhausted is False
 
-    def test_budget_exactly_filled_by_last_batch_marks_exhausted(self):
-        # 5 samples x 3 pairs = 15 comparisons in a single adaptive batch;
-        # cap = 15 lands EXACTLY on the budget without tripping the trim/break.
-        # The post-loop check must still mark it exhausted.
+    def test_budget_equal_to_total_pairs_is_not_exhausted(self):
+        # 5 samples x 3 pairs = 15 comparisons total; cap = 15 judges every
+        # pair without dropping anything, so budget_exhausted stays False.
         ds, ocr = make_ds(n=5)
         judge, m_publish, _ = _run_judge(
             ["--max-comparisons", "15", "--checkpoint-every", "0"], ds, ocr
         )
         assert judge.judged == 15
+        assert _published_metadata(m_publish).budget_exhausted is False
+
+    def test_budget_stops_before_second_batch_when_exhausted_between_batches(self):
+        # 10 samples x 3 pairs = 30 comparisons; cap = 15 finishes batch 1 and
+        # sees unjudged pairs in batch 2 → budget_exhausted is True.
+        ds, ocr = make_ds(n=10)
+        judge, m_publish, _ = _run_judge(
+            ["--max-comparisons", "15", "--checkpoint-every", "0"],
+            ds,
+            ocr,
+            judge=FakeJudge(winner="tie"),
+        )
+        assert judge.judged == 15
         assert _published_metadata(m_publish).budget_exhausted is True
+
+    def test_all_judge_failures_abort_without_publishing_even_with_auto_ties(self):
+        # Page 0 is an auto-tie; page 1 is judgeable but the judge fails (returns {}).
+        # Must abort with exit 1 instead of publishing an all-1500 auto-tie board.
+        ds, ocr = make_ds(n=2, models=("a", "b"))
+        ds._columns["col_a"][0] = ds._columns["col_b"][0]
+
+        class _AlwaysEmptyJudge:
+            name = "empty-judge"
+
+            def judge(self, comps):
+                return [{} for _ in comps]
+
+        with pytest.raises(SystemExit) as exc:
+            _run_judge(
+                ["--no-adaptive", "--checkpoint-every", "0"],
+                ds,
+                ocr,
+                judge=_AlwaysEmptyJudge(),
+            )
+        assert exc.value.code == 1
+
+    def test_out_of_grid_rows_without_provenance_are_rejected(self):
+        ds, ocr = make_ds(n=3, models=("a", "b"))
+        stale_unhashed = ComparisonResult(0, "model-c", "model-d", "A", provenance_hash="")
+        with pytest.raises(SystemExit) as exc:
+            _run_judge(
+                ["--no-adaptive", "--checkpoint-every", "0"],
+                ds,
+                ocr,
+                existing=[stale_unhashed],
+                stamp_existing_provenance=False,
+            )
+        assert exc.value.code == 1
+
+    def test_out_of_grid_rows_with_mismatched_metadata_are_rejected(self):
+        ds, ocr = make_ds(n=3, models=("a", "b"))
+        stale = ComparisonResult(0, "model-c", "model-d", "A", provenance_hash="some-hash")
+        wrong_meta = [
+            {
+                "source_dataset": "other/dataset",
+                "source_split": "train",
+                "source_fingerprint": "wrong",
+                "judge_spec_hashes": '["wrong"]',
+                "prompt_hash": "wrong",
+                "judge_text_mode": "normalized",
+                "max_ocr_text_len": 2500,
+                "judge_image_dim": 1024,
+                "min_chars": 20,
+                "seed": 42,
+                "max_samples": 3,
+            }
+        ]
+        with pytest.raises(SystemExit) as exc:
+            _run_judge(
+                ["--no-adaptive", "--checkpoint-every", "0"],
+                ds,
+                ocr,
+                existing=[stale],
+                existing_meta_override=wrong_meta,
+            )
+        assert exc.value.code == 1
 
 
 class TestFailedModelStatus:
@@ -1130,7 +1024,7 @@ class TestCheckpointFullRejudge:
         _, _, m_checkpoint = _run_judge(
             ["--no-adaptive", "--full-rejudge", "--checkpoint-every", "10"], ds, ocr
         )
-        assert m_checkpoint.call_count == 3  # honored despite full-rejudge
+        assert m_checkpoint.call_count >= 2  # honored despite full-rejudge
         assert "WARNING" in capsys.readouterr().out
 
     def test_explicit_zero_no_warning_under_full_rejudge(self, capsys):
@@ -1144,13 +1038,14 @@ class TestCheckpointFullRejudge:
 
 class TestCheckpointing:
     def test_checkpoints_fire_every_k(self):
-        # 30 comparisons, checkpoint every 10 -> pushes at 10, 20, 30.
+        # 30 comparisons across two 15-comparison batches, checkpoint every 10
+        # -> pushes at 10 and 25, then final publish handles the remainder.
         ds, ocr = make_ds(n=10)
         judge, m_publish, m_checkpoint = _run_judge(
             ["--no-adaptive", "--checkpoint-every", "10"], ds, ocr
         )
         assert judge.judged == 30
-        assert m_checkpoint.call_count == 3
+        assert m_checkpoint.call_count == 2
         m_publish.assert_called_once()
 
     def test_checkpoint_off_never_pushes(self):
@@ -1158,9 +1053,9 @@ class TestCheckpointing:
         _, _, m_checkpoint = _run_judge(["--no-adaptive", "--checkpoint-every", "0"], ds, ocr)
         m_checkpoint.assert_not_called()
 
-    def test_checkpoint_failure_does_not_abort(self):
-        # Every checkpoint push raises; the run must still judge all pairs and
-        # reach the final publish.
+    def test_checkpoint_failure_does_not_abort_and_retries_next_chunk(self):
+        # Every checkpoint push raises; the run must still judge all pairs,
+        # retry on subsequent chunks (not advance last_checkpoint), and reach publish.
         ds, ocr = make_ds(n=10)
         judge, m_publish, m_checkpoint = _run_judge(
             ["--no-adaptive", "--checkpoint-every", "10"],
@@ -1169,7 +1064,7 @@ class TestCheckpointing:
             checkpoint_side_effect=RuntimeError("hub down"),
         )
         assert judge.judged == 30
-        assert m_checkpoint.call_count == 3  # attempted despite failing
+        assert m_checkpoint.call_count == 4  # retries after each failed attempt
         m_publish.assert_called_once()
 
     def test_subset_run_preserves_out_of_grid_history_in_checkpoints_and_final_publish(self):

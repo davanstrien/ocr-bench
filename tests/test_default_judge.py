@@ -3,7 +3,12 @@
 import json
 from unittest.mock import patch
 
-from ocr_bench.backends import DEFAULT_JUDGE, InferenceProviderJudge, parse_judge_spec
+from ocr_bench.backends import (
+    DEFAULT_JUDGE,
+    DEFAULT_TIMEOUT,
+    InferenceProviderJudge,
+    parse_judge_spec,
+)
 from ocr_bench.cli import _previous_judge_hint
 from ocr_bench.publish import hash_judge_specs
 
@@ -22,7 +27,9 @@ def test_default_judge_is_pinned_provider_spec():
         backend = parse_judge_spec(DEFAULT_JUDGE)
     assert isinstance(backend, InferenceProviderJudge)
     assert backend.name == DEFAULT_JUDGE
-    client.assert_called_once_with(model="Qwen/Qwen3.8-27B", provider="novita")
+    client.assert_called_once_with(
+        model="Qwen/Qwen3.8-27B", provider="novita", timeout=DEFAULT_TIMEOUT
+    )
 
 
 class TestPreviousJudgeHint:

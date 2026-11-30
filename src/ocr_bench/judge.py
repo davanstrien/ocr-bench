@@ -432,15 +432,36 @@ _BLOCK_TAGS = frozenset(
 # Cell tags whose boundaries insert a cell delimiter within a row.
 _CELL_TAGS = frozenset({"td", "th"})
 
-# Tags whose *content* is not visible document text — suppressed entirely.
-_SKIP_CONTENT_TAGS = frozenset({"script", "style", "template"})
+# Table-row container tags that reset the cell counter and end any open cell.
+_ROW_RESET_TAGS = frozenset({"tr", "table", "thead", "tbody", "tfoot"})
 
-# Matches a KNOWN HTML tag (open/close/self-close) followed by a tag terminator
-# so ``<torn>`` / ``<https://…>`` don't count as HTML. Longest-name-first
-# alternation so e.g. "table" is tried before "td"/"tr" and "span" before "s".
+# Tags whose *content* is not visible document text — stripped in matched pairs
+# before parsing so an unclosed hallucinated <style>/<script> never swallows
+# the rest of the page.
+_SKIP_CONTENT_TAGS = frozenset({"script", "style", "template"})
+_SKIP_BLOCK_RE = re.compile(
+    r"<(script|style|template)\b[^>]*>.*?</\1\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+# Multi-letter known HTML tags (excludes single-letter tags a/b/i/p/q/s/u whose
+# opening forms collide with math inequalities like "x<b + c" or "0<p < 1").
+_MULTI_LETTER_HTML_TAGS = sorted(
+    (t for t in _KNOWN_HTML_TAGS if len(t) >= 2),
+    key=len,
+    reverse=True,
+)
+_ALL_HTML_TAGS_BY_LEN = sorted(_KNOWN_HTML_TAGS, key=len, reverse=True)
+
+# Enter the HTML path only when text contains either a closing known HTML tag
+# (e.g. "</b>", "</p>") or an opening/self-closing multi-letter HTML tag
+# (e.g. "<table>", "<br>", "<div>"). Plain text, markdown, GLAM tokens
+# (<torn>, <illegible>), and math inequalities ("x<b + c") pass through intact.
 _KNOWN_TAG_RE = re.compile(
-    r"</?(?:"
-    + "|".join(re.escape(t) for t in sorted(_KNOWN_HTML_TAGS, key=lambda t: len(t), reverse=True))
+    r"</(?:"
+    + "|".join(re.escape(t) for t in _ALL_HTML_TAGS_BY_LEN)
+    + r")\s*>|<(?:"
+    + "|".join(re.escape(t) for t in _MULTI_LETTER_HTML_TAGS)
     + r")(?=[\s/>])",
     re.IGNORECASE,
 )
@@ -454,32 +475,36 @@ class _JudgeTextExtractor(HTMLParser):
 
     ``convert_charrefs=True`` (the default) means HTML entities arrive already
     unescaped in ``handle_data``, so no explicit entity handling is needed.
-    Known block/cell tags emit newline / cell-delimiter boundaries and are then
-    dropped; ``<script>``/``<style>``/``<template>`` content is suppressed; any
-    unknown-named ``<tag>`` is re-emitted verbatim so transcription tokens and
-    autolinks embedded in real HTML survive. ``get_text`` collapses whitespace
-    conservatively.
+    Table cell delimiters are emitted *between* cells rather than before the
+    first cell of a row, so Markdown pipe tables containing ``<br>`` keep their
+    leading pipes, and block tags inside a ``<td>``/``<th>`` collapse to spaces
+    instead of splitting the row across lines.
     """
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._parts: list[str] = []
-        self._skip_depth = 0  # >0 while inside a script/style/template subtree
+        self._cells_in_row = 0
+        self._in_cell = False
 
-    def _boundary(self, tag: str) -> None:
+    def _start_boundary(self, tag: str) -> None:
         if tag in _CELL_TAGS:
-            self._parts.append(_CELL_DELIM)
-        elif tag in _BLOCK_TAGS:
+            if self._cells_in_row > 0:
+                self._parts.append(_CELL_DELIM)
+            self._cells_in_row += 1
+            self._in_cell = True
+        elif tag in _ROW_RESET_TAGS:
+            self._cells_in_row = 0
+            self._in_cell = False
             self._parts.append("\n")
+        elif tag in _BLOCK_TAGS:
+            self._parts.append(" " if self._in_cell else "\n")
 
     def handle_starttag(self, tag: str, attrs: Any) -> None:
         if tag in _SKIP_CONTENT_TAGS:
-            self._skip_depth += 1
-            return
-        if self._skip_depth:
-            return  # inside a script/style/template subtree — suppress entirely
+            return  # matched pairs already stripped; drop stray unclosed tag
         if tag in _KNOWN_HTML_TAGS:
-            self._boundary(tag)
+            self._start_boundary(tag)
         else:
             # Unknown token (e.g. <torn>, <gap>, <https://…>) inside genuine
             # HTML — keep it verbatim rather than dropping it as markup.
@@ -488,41 +513,40 @@ class _JudgeTextExtractor(HTMLParser):
     def handle_startendtag(self, tag: str, attrs: Any) -> None:
         # Self-closing form, e.g. <br/> or <td/>.
         if tag in _SKIP_CONTENT_TAGS:
-            return  # self-closing script/style/template carries no content
-        if self._skip_depth:
             return
         if tag in _KNOWN_HTML_TAGS:
-            self._boundary(tag)
+            if tag in _CELL_TAGS:
+                if self._cells_in_row > 0:
+                    self._parts.append(_CELL_DELIM)
+                self._cells_in_row += 1
+            else:
+                self._start_boundary(tag)
         else:
             self._parts.append(self.get_starttag_text() or f"<{tag}/>")
 
     def handle_endtag(self, tag: str) -> None:
         if tag in _SKIP_CONTENT_TAGS:
-            if self._skip_depth > 0:
-                self._skip_depth -= 1
-            return
-        if self._skip_depth:
             return
         if tag in _KNOWN_HTML_TAGS:
-            # Closing a block puts following content on its own line; cells rely
-            # on the next cell's opening delimiter, so no boundary on cell close.
-            if tag in _BLOCK_TAGS:
+            if tag in _CELL_TAGS:
+                self._in_cell = False
+            elif tag in _ROW_RESET_TAGS:
+                self._cells_in_row = 0
+                self._in_cell = False
                 self._parts.append("\n")
+            elif tag in _BLOCK_TAGS:
+                self._parts.append(" " if self._in_cell else "\n")
         else:
             self._parts.append(f"</{tag}>")
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth == 0:
-            self._parts.append(data)
+        self._parts.append(data)
 
     def get_text(self) -> str:
         raw = "".join(self._parts)
         lines = []
         for line in raw.split("\n"):
             line = _HWS_RE.sub(" ", line).strip()
-            # Drop the spurious leading delimiter emitted before a row's first cell.
-            if line.startswith("|"):
-                line = line[1:].lstrip()
             if line:
                 lines.append(line)
         return "\n".join(lines)
@@ -531,14 +555,14 @@ class _JudgeTextExtractor(HTMLParser):
 def normalize_for_judge(text: str) -> str:
     """Flatten HTML markup to bare content for the judge's length budget.
 
-    Only text containing a KNOWN HTML tag enters the HTML path; plain text and
-    markdown pass through unchanged, and unknown ``<tag>`` tokens (GLAM
-    transcription conventions like ``<torn>``/``<illegible>``/``<gap>``, or
-    markdown autolinks ``<https://…>``) are preserved verbatim. In the HTML
-    path: table cells become ``' | '``-delimited lines so cell boundaries
-    survive, ``<br>`` becomes a newline, ``<script>``/``<style>``/
-    ``<template>`` content is dropped, entities are unescaped, and whitespace
-    is collapsed conservatively.
+    Only text containing an unambiguous HTML tag enters the HTML path; plain
+    text, markdown, math inequalities (``x<b + c``), and unknown ``<tag>``
+    tokens (``<torn>``, ``<illegible>``, ``<https://…>``) pass through
+    unchanged. In the HTML path: table cells become ``' | '``-delimited lines,
+    ``<br>`` becomes a newline (or space inside a table cell), matched
+    ``<script>``/``<style>``/``<template>`` blocks are dropped (while stray
+    unclosed tags do not eat the rest of the page), entities are unescaped, and
+    whitespace is collapsed conservatively.
 
     Never raises — non-str input and malformed HTML degrade to best-effort
     text (the guards live inside the protected region so nothing before the
@@ -555,8 +579,9 @@ def normalize_for_judge(text: str) -> str:
             )
         if not text or not _KNOWN_TAG_RE.search(text):
             return text
+        cleaned = _SKIP_BLOCK_RE.sub("", text)
         parser = _JudgeTextExtractor()
-        parser.feed(text)
+        parser.feed(cleaned)
         parser.close()
         return parser.get_text()
     except Exception:
@@ -684,13 +709,19 @@ def image_to_base64(image: Image.Image, max_dim: int = MAX_IMAGE_DIM) -> str:
     """Convert a PIL image to a base64-encoded JPEG string, resizing if needed.
 
     16-bit, 32-bit and float greyscale images are scaled into the 8-bit range
-    first (see :func:`_wide_grey_to_8bit`).
+    first (see :func:`_wide_grey_to_8bit`). Transparent images are composited
+    onto a white background so transparent scans do not turn black in JPEG.
     """
-    if image.mode != "RGB":
+    if image.mode in ("RGBA", "LA", "PA") or (image.mode == "P" and "transparency" in image.info):
+        rgba = image.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.getchannel("A"))
+        image = bg
+    elif image.mode != "RGB":
         image = _wide_grey_to_8bit(image).convert("RGB")
     if max(image.size) > max_dim:
         ratio = max_dim / max(image.size)
-        new_size = (int(image.width * ratio), int(image.height * ratio))
+        new_size = (max(1, int(image.width * ratio)), max(1, int(image.height * ratio)))
         image = image.resize(new_size, Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     image.save(buf, format="JPEG", quality=85)
@@ -743,8 +774,9 @@ def build_prompt(
     disp_a_truncated, disp_b_truncated = (trunc_b, trunc_a) if swapped else (trunc_a, trunc_b)
     if swapped:
         a, b = b, a
-    prompt = prompt_template.format(ocr_text_a=a, ocr_text_b=b)
-
+    # Insert any truncation notes into the template BEFORE substituting OCR
+    # text so document content matching the JSON anchor cannot hijack placement.
+    template = prompt_template
     notes = []
     if disp_a_truncated:
         notes.append(_truncation_note("A"))
@@ -752,15 +784,16 @@ def build_prompt(
         notes.append(_truncation_note("B"))
     if notes:
         note_block = "\n".join(notes) + "\n\n"
-        if _JSON_INSTRUCTION_ANCHOR in prompt:
-            prompt = prompt.replace(
+        if _JSON_INSTRUCTION_ANCHOR in template:
+            template = template.replace(
                 _JSON_INSTRUCTION_ANCHOR, note_block + _JSON_INSTRUCTION_ANCHOR, 1
             )
         else:
             # Custom criteria templates need not use the built-in JSON wording;
             # appending still keeps the harness note outside both OCR values.
-            prompt = f"{prompt.rstrip()}\n\n{note_block.rstrip()}"
+            template = f"{template.rstrip()}\n\n{note_block.rstrip()}"
 
+    prompt = template.format(ocr_text_a=a, ocr_text_b=b)
     return prompt, swapped, trunc_a, trunc_b
 
 
@@ -805,7 +838,7 @@ def sample_indices(dataset_len: int, max_samples: int | None = None, seed: int =
         List of integer indices into the dataset.
     """
     indices = list(range(dataset_len))
-    if max_samples and max_samples < len(indices):
+    if max_samples is not None and max_samples < len(indices):
         # A private generator gives the same sample as seeding the module-level
         # one, without changing the global random state for other callers.
         indices = random.Random(seed).sample(indices, max_samples)
@@ -860,7 +893,6 @@ def build_comparisons(
     max_samples: int | None = None,
     seed: int = 42,
     skip_samples: dict[tuple[str, str], set[int]] | None = None,
-    include_pairs: set[tuple[str, str]] | None = None,
     indices: list[int] | None = None,
     min_chars: int = DEFAULT_MIN_CHARS,
     prompt_template: str = CRITERIA_PROFILES[DEFAULT_CRITERIA],
@@ -884,22 +916,20 @@ def build_comparisons(
             judged on only some samples is still built for the rest, so a
             resumed run tops up partially-judged pairs. If None, nothing is
             skipped.
-        include_pairs: Optional order-independent set of model pairs to build.
-            Used by opt-in targeted adaptive judging after its initial balanced
-            evidence threshold. ``None`` keeps the existing all-pairs behavior.
         indices: Explicit row indices to use. When provided, ``max_samples``
             and ``seed`` are not used for index selection (seed is still used
             for the display order).
         min_chars: Skip a pair when BOTH outputs are shorter than this (after
-            stripping) — neither model produced meaningful text. Set to 0 to
-            disable the filter.
+            HTML normalization when ``normalize=True``, and stripping) — neither
+            model produced meaningful text. Set to 0 to disable the filter.
         prompt_template: Criteria profile template (see ``CRITERIA_PROFILES``)
             used to build each comparison prompt.
         max_ocr_text_len: Per-output character cap applied after HTML
             normalization when building each prompt.
         judge_image_dim: Longer-side pixel cap for the judge image.
-        normalize: When True (default), flatten HTML to bare content before the
-            cap (format-neutral). When False, cap the text as-is (raw mode).
+        normalize: When True (default), flatten HTML to bare content before
+            min-char filtering, auto-tie checks, and the length cap. When False,
+            use raw text as-is.
 
     Returns:
         List of Comparison objects. Pairs needing a judge carry pre-built chat
@@ -915,13 +945,6 @@ def build_comparisons(
         repeated = sorted({name for name in model_names if model_names.count(name) > 1})
         raise ValueError(f"Two OCR columns have the same model name: {', '.join(repeated)}")
     pairs = list(combinations(range(len(col_names)), 2))
-    if include_pairs is not None:
-        normalized_include = {_normalize_pair(a, b) for a, b in include_pairs}
-        pairs = [
-            (i, j)
-            for i, j in pairs
-            if _normalize_pair(model_names[i], model_names[j]) in normalized_include
-        ]
 
     # Normalize skip map for symmetric (order-independent) pair lookup.
     normalized_skip: dict[tuple[str, str], set[int]] = {}
@@ -961,10 +984,15 @@ def build_comparisons(
             row = dataset[idx]
             texts = {col: ocr_text(row[col]) for col in col_names}
 
+        # Normalize once per column when normalize=True so min_chars, auto-tie,
+        # and build_prompt all see the exact same normalized content.
+        judged_texts = (
+            {col: normalize_for_judge(val) for col, val in texts.items()} if normalize else texts
+        )
+
         # Classify each pair before touching the image. Each entry is
-        # (i, j, text_a, text_b, auto_result) where auto_result is None for a
-        # pair the judge must score, or an auto-tie dict for identical outputs.
-        valid_pairs: list[tuple[int, int, str, str, dict[str, str] | None]] = []
+        # (i, j, raw_a, raw_b, judged_a, judged_b, auto_result).
+        valid_pairs: list[tuple[int, int, str, str, str, str, dict[str, str] | None]] = []
         for i, j in needed_pairs:
             text_a = texts[col_names[i]]
             text_b = texts[col_names[j]]
@@ -973,27 +1001,31 @@ def build_comparisons(
             # are counted per model separately (integrity.compute_model_stats).
             if is_sentinel(text_a) or is_sentinel(text_b):
                 continue
-            stripped_a, stripped_b = text_a.strip(), text_b.strip()
+            judged_a = judged_texts[col_names[i]]
+            judged_b = judged_texts[col_names[j]]
+            stripped_a, stripped_b = judged_a.strip(), judged_b.strip()
             # Neither model produced meaningful text — a wasted judge call.
             if len(stripped_a) < min_chars and len(stripped_b) < min_chars:
                 continue
-            # Identical outputs are an unambiguous tie — record without judging.
+            # Identical content is an unambiguous tie — record without judging.
             if stripped_a == stripped_b:
-                valid_pairs.append((i, j, text_a, text_b, _AUTO_TIE_RESULT.copy()))
+                valid_pairs.append(
+                    (i, j, text_a, text_b, judged_a, judged_b, _AUTO_TIE_RESULT.copy())
+                )
             else:
-                valid_pairs.append((i, j, text_a, text_b, None))
+                valid_pairs.append((i, j, text_a, text_b, judged_a, judged_b, None))
 
         if not valid_pairs:
             continue
 
         # Only decode/encode the image if at least one pair needs the judge;
         # rows whose pairs are all auto-ties skip the image entirely.
-        needs_judge = any(auto is None for (_, _, _, _, auto) in valid_pairs)
+        needs_judge = any(auto is None for (_, _, _, _, _, _, auto) in valid_pairs)
         image_b64 = (
             image_to_base64(dataset[idx]["image"], max_dim=judge_image_dim) if needs_judge else ""
         )
 
-        for i, j, text_a, text_b, auto in valid_pairs:
+        for i, j, text_a, text_b, judged_a, judged_b, auto in valid_pairs:
             if auto is not None:
                 comparisons.append(
                     Comparison(
@@ -1013,12 +1045,12 @@ def build_comparisons(
 
             swapped = display_swapped(seed, idx, model_names[i], model_names[j])
             prompt, swapped, trunc_a, trunc_b = build_prompt(
-                text_a,
-                text_b,
+                judged_a,
+                judged_b,
                 swapped,
                 prompt_template=prompt_template,
                 max_len=max_ocr_text_len,
-                normalize=normalize,
+                normalize=False,  # already normalized above when normalize=True
             )
             messages = build_messages(image_b64, prompt)
 
@@ -1043,34 +1075,67 @@ def build_comparisons(
 
 # --- Output parsing ---
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_FENCED_BLOCK_RE = re.compile(r"```(?:[a-zA-Z0-9_-]+)?\s*(.*?)\s*```", re.DOTALL)
+
+
+def _extract_json_dict(text: str) -> dict[str, Any] | None:
+    """Parse a JSON object directly, from a markdown fence, or embedded in prose."""
+    try:
+        obj = json.loads(text)
+        return obj if isinstance(obj, dict) else None
+    except json.JSONDecodeError:
+        pass
+
+    fence = _FENCED_BLOCK_RE.search(text)
+    if fence:
+        try:
+            obj = json.loads(fence.group(1))
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+
+    decoder = json.JSONDecoder()
+    pos = 0
+    candidate: dict[str, Any] | None = None
+    while (start := text.find("{", pos)) != -1:
+        try:
+            obj, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            pos = start + 1
+            continue
+        if isinstance(obj, dict):
+            if "winner" in obj:
+                return obj
+            if candidate is None:
+                candidate = obj
+        pos = end
+    return candidate
+
 
 def parse_judge_output(text: str) -> dict[str, str]:
-    """Parse judge JSON output, handling markdown fences and invalid values.
+    """Parse judge JSON output, handling thinking blocks, fences, and surrounding prose.
 
     Returns dict with "winner" and "reason" keys, or empty dict on failure.
     """
-    text = text.strip()
-    if text.startswith("```"):
-        # A truncated response can be a bare opening fence with no body
-        parts = text.split("\n", 1)
-        text = parts[1].rsplit("```", 1)[0].strip() if len(parts) == 2 else ""
-    try:
-        result = json.loads(text)
-    except json.JSONDecodeError:
+    cleaned = _THINK_BLOCK_RE.sub("", text).strip()
+    if not cleaned:
         logger.warning("Failed to parse judge output: %s", text[:200])
         return {}
-    if not isinstance(result, dict):
-        logger.warning("Judge output is not a JSON object: %s", text[:200])
+    result = _extract_json_dict(cleaned)
+    if result is None:
+        logger.warning("Failed to parse judge output: %s", cleaned[:200])
         return {}
     winner = result.get("winner")
     if not isinstance(winner, str):
-        logger.warning("Judge output has non-string winner: %s", text[:200])
+        logger.warning("Judge output has non-string winner: %s", cleaned[:200])
         return {}
     winner = winner.upper().strip()
     if winner == "TIE":
         winner = "tie"
     if winner not in ("A", "B", "tie"):
-        logger.warning("Judge output has invalid winner: %s", text[:200])
+        logger.warning("Judge output has invalid winner: %s", cleaned[:200])
         return {}
     reason = result.get("reason", "")
     if not isinstance(reason, str):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import abc
 import hashlib
+import os
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from itertools import zip_longest
@@ -15,12 +16,18 @@ import structlog
 from huggingface_hub import InferenceClient
 from openai import APIConnectionError, OpenAI
 
-from ocr_bench.judge import JUDGE_SCHEMA, Comparison, parse_judge_output
+from ocr_bench.elo import VALID_WINNERS
+from ocr_bench.judge import Comparison, parse_judge_output
 
 logger = structlog.get_logger()
 
 # Number of attempts for a transient judge call (connection/timeout/429/5xx).
 _RETRY_ATTEMPTS = 5
+
+# Per-request HTTP timeout (seconds). Applied to both InferenceClient and OpenAI
+# clients; stamina's wall-clock timeout is disabled so a slow VLM call isn't
+# denied retries after stamina's 45s default.
+DEFAULT_TIMEOUT: float = 120.0
 
 # Transport-level failures worth retrying — no HTTP status (connection reset,
 # DNS failure, read timeout, server hang-up mid-response). `APIConnectionError`
@@ -44,6 +51,22 @@ except Exception:  # pragma: no cover
     pass
 
 
+class FatalJudgeError(RuntimeError):
+    """Raised on non-retryable judge configuration/request errors (4xx except 429).
+
+    Bad/expired tokens (401/403), unknown models (404), or rejected payloads
+    (400/422) will fail on every comparison, so the run aborts immediately
+    instead of burning budget or publishing an empty board.
+    """
+
+
+def _http_status(exc: BaseException) -> int | None:
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status if isinstance(status, int) else None
+
+
 def _is_retryable(exc: Exception) -> bool:
     """Retry only *transient* judge failures.
 
@@ -52,12 +75,28 @@ def _is_retryable(exc: Exception) -> bool:
     id, or any other 4xx — are NOT retried, so they surface immediately
     instead of after several pointless backoffs.
     """
-    status = getattr(exc, "status_code", None)
-    if status is None:
-        status = getattr(getattr(exc, "response", None), "status_code", None)
+    status = _http_status(exc)
     if status is not None:
         return status == 429 or status >= 500
     return isinstance(exc, _TRANSPORT_ERRORS)
+
+
+def _is_fatal(exc: BaseException) -> bool:
+    """True for non-retryable 4xx API errors (auth, model not found, bad request)."""
+    if isinstance(exc, FatalJudgeError):
+        return True
+    status = _http_status(exc)
+    return status is not None and 400 <= status < 500 and status != 429
+
+
+def _extract_content(response: Any) -> str:
+    """Safely extract stripped text content from a chat-completion response."""
+    choices = getattr(response, "choices", None) or []
+    if not choices:
+        return ""
+    message = getattr(choices[0], "message", None)
+    content = getattr(message, "content", None)
+    return content.strip() if isinstance(content, str) else ""
 
 
 class JudgeBackend(abc.ABC):
@@ -73,9 +112,10 @@ class JudgeBackend(abc.ABC):
     def judge(self, comparisons: list[Comparison]) -> list[dict[str, str]]:
         """Run the judge on a list of comparisons (concurrently if supported).
 
-        Returns a list of parsed results (one per comparison).
-        Each result is a dict with ``winner`` and ``reason`` keys,
-        or an empty dict on failure.
+        Returns a list of parsed results (one per comparison). Each result is a
+        dict with ``winner`` and ``reason`` keys, or an empty dict on transient
+        or parse failure. Raises :class:`FatalJudgeError` immediately on
+        non-retryable 4xx API errors (400/401/403/404/422).
         """
         if self.concurrency <= 1 or len(comparisons) <= 1:
             results = []
@@ -83,13 +123,18 @@ class JudgeBackend(abc.ABC):
                 try:
                     results.append(self._call_single(comp))
                 except Exception as exc:
+                    if _is_fatal(exc):
+                        if isinstance(exc, FatalJudgeError):
+                            raise
+                        raise FatalJudgeError(f"{self.name}: {exc}") from exc
                     logger.warning("judge_call_failed", idx=i, error=str(exc))
                     results.append({})
             return results
 
-        # Concurrent execution preserving order
+        # Concurrent execution preserving order; cancel remaining futures on fatal 4xx.
         results: list[dict[str, str]] = [{}] * len(comparisons)
-        with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
+        pool = ThreadPoolExecutor(max_workers=self.concurrency)
+        try:
             future_to_idx = {
                 pool.submit(self._call_single, comp): i for i, comp in enumerate(comparisons)
             }
@@ -98,8 +143,16 @@ class JudgeBackend(abc.ABC):
                 try:
                     results[idx] = future.result()
                 except Exception as exc:
+                    if _is_fatal(exc):
+                        for pending in future_to_idx:
+                            pending.cancel()
+                        if isinstance(exc, FatalJudgeError):
+                            raise
+                        raise FatalJudgeError(f"{self.name}: {exc}") from exc
                     logger.warning("judge_call_failed", idx=idx, error=str(exc))
                     results[idx] = {}
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
         return results
 
 
@@ -120,23 +173,38 @@ class InferenceProviderJudge(JudgeBackend):
         provider: str | None = None,
         max_tokens: int = DEFAULT_MAX_TOKENS,
         concurrency: int = 1,
+        extra_body: dict[str, Any] | None = None,
     ):
         self.name = f"{provider + ':' if provider else ''}{model}"
         self.model = model
+        self.provider = provider
         self.max_tokens = max_tokens
         self.concurrency = concurrency
-        self.client = InferenceClient(model=model, provider=provider)  # ty: ignore[invalid-argument-type]
+        # Only pass Novita/Qwen thinking toggle by default; arbitrary providers
+        # may reject unknown extra_body keys with HTTP 400.
+        if extra_body is not None:
+            self.extra_body: dict[str, Any] | None = extra_body
+        elif provider == "novita" and "qwen" in model.lower():
+            self.extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
+        else:
+            self.extra_body = None
+        self.client = InferenceClient(model=model, provider=provider, timeout=DEFAULT_TIMEOUT)  # ty: ignore[invalid-argument-type]
 
-    @stamina.retry(on=_is_retryable, attempts=_RETRY_ATTEMPTS)
+    @stamina.retry(on=_is_retryable, attempts=_RETRY_ATTEMPTS, timeout=None)
     def _call_single(self, comp: Comparison) -> dict[str, str]:
-        response = self.client.chat_completion(  # ty: ignore[no-matching-overload]
-            messages=comp.messages,
-            max_tokens=self.max_tokens,
-            temperature=0.0,
-            response_format={"type": "json_object"},
-            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-        )
-        raw = response.choices[0].message.content.strip()
+        kwargs: dict[str, Any] = {
+            "messages": comp.messages,
+            "max_tokens": self.max_tokens,
+            "temperature": 0.0,
+            "response_format": {"type": "json_object"},
+        }
+        if self.extra_body is not None:
+            kwargs["extra_body"] = self.extra_body
+        response = self.client.chat_completion(**kwargs)
+        raw = _extract_content(response)
+        if not raw:
+            logger.warning("empty_response", backend=self.name, sample=comp.sample_idx)
+            return {}
         result = parse_judge_output(raw)
         if not result:
             logger.warning("empty_parse", backend=self.name, sample=comp.sample_idx)
@@ -144,7 +212,7 @@ class InferenceProviderJudge(JudgeBackend):
 
 
 class OpenAICompatibleJudge(JudgeBackend):
-    """OpenAI-compatible endpoint (local vLLM server, Ollama, HF IE, etc.)."""
+    """OpenAI-compatible endpoint (OpenAI, local vLLM, Ollama, SGLang, HF IE/Jobs)."""
 
     def __init__(
         self,
@@ -152,7 +220,7 @@ class OpenAICompatibleJudge(JudgeBackend):
         model: str = "default",
         max_tokens: int = DEFAULT_MAX_TOKENS,
         api_key: str = "not-needed",
-        extra_body: dict | None = None,
+        extra_body: dict[str, Any] | None = None,
         temperature: float = 0.0,
         concurrency: int = 1,
     ):
@@ -162,20 +230,32 @@ class OpenAICompatibleJudge(JudgeBackend):
         self.model = model
         self.max_tokens = max_tokens
         self.temperature = temperature
-        self.extra_body = extra_body if extra_body is not None else {"guided_json": JUDGE_SCHEMA}
+        self.extra_body = extra_body
         self.concurrency = concurrency
-        self.client = OpenAI(base_url=base_url, api_key=api_key)
-
-    @stamina.retry(on=_is_retryable, attempts=_RETRY_ATTEMPTS)
-    def _call_single(self, comp: Comparison) -> dict[str, str]:
-        response = self.client.chat.completions.create(
-            model=self.model,
-            messages=comp.messages,  # ty: ignore[invalid-argument-type]
-            max_tokens=self.max_tokens,
-            temperature=self.temperature,
-            extra_body=self.extra_body,
+        # Disable OpenAI SDK retries so stamina owns the retry budget cleanly.
+        self.client = OpenAI(
+            base_url=base_url,
+            api_key=api_key,
+            max_retries=0,
+            timeout=DEFAULT_TIMEOUT,
         )
-        raw = response.choices[0].message.content.strip()
+
+    @stamina.retry(on=_is_retryable, attempts=_RETRY_ATTEMPTS, timeout=None)
+    def _call_single(self, comp: Comparison) -> dict[str, str]:
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": comp.messages,
+            "max_tokens": self.max_tokens,
+            "temperature": self.temperature,
+            "response_format": {"type": "json_object"},
+        }
+        if self.extra_body is not None:
+            kwargs["extra_body"] = self.extra_body
+        response = self.client.chat.completions.create(**kwargs)
+        raw = _extract_content(response)
+        if not raw:
+            logger.warning("empty_response", backend=self.name, sample=comp.sample_idx)
+            return {}
         result = parse_judge_output(raw)
         if not result:
             logger.warning("empty_parse", backend=self.name, sample=comp.sample_idx)
@@ -187,8 +267,13 @@ class OpenAICompatibleJudge(JudgeBackend):
 # ---------------------------------------------------------------------------
 
 # Pinned to the provider the default was evaluated on: the same model can
-# behave differently across providers (e.g. some reject enable_thinking=False).
+# behave differently across providers.
 DEFAULT_JUDGE = "novita:Qwen/Qwen3.8-27B"
+
+
+def default_judge_spec() -> str:
+    """Return the active default judge spec (``OCR_BENCH_JUDGE`` or ``DEFAULT_JUDGE``)."""
+    return os.environ.get("OCR_BENCH_JUDGE", "").strip() or DEFAULT_JUDGE
 
 
 def parse_judge_spec(
@@ -204,6 +289,7 @@ def parse_judge_spec(
       - ``"https://job--8000.hf.jobs/v1/:model"`` → :class:`OpenAICompatibleJudge`
         (HF Jobs serving, OpenAI-compatible with HF token auth)
       - ``"http://..."`` or ``"https://..."`` (other) → :class:`OpenAICompatibleJudge`
+        (uses ``OPENAI_API_KEY`` if set, else ``"not-needed"``)
       - ``"provider:org/model"`` (colon before first ``/``) → :class:`InferenceProviderJudge`
       - anything else → :class:`InferenceProviderJudge` (no provider)
     """
@@ -221,24 +307,9 @@ def parse_judge_spec(
         parsed_url = urlsplit(url_part)
         hostname = (parsed_url.hostname or "").lower()
         is_https = parsed_url.scheme == "https"
-        if is_https and hostname.endswith(".endpoints.huggingface.cloud"):
-            from huggingface_hub import get_token
-
-            base_url = url_part.rstrip("/")
-            if not base_url.endswith("/v1"):
-                base_url += "/v1"
-            token = get_token() or "not-needed"
-            return OpenAICompatibleJudge(
-                base_url=base_url,
-                model=model_name,
-                api_key=token,
-                max_tokens=max_tokens,
-                temperature=0.0,
-                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-                concurrency=concurrency,
-            )
-        if is_https and hostname.endswith(".hf.jobs"):
-            # Jobs serving usually runs vLLM, so keep the default guided_json schema.
+        if is_https and (
+            hostname.endswith(".endpoints.huggingface.cloud") or hostname.endswith(".hf.jobs")
+        ):
             from huggingface_hub import get_token
 
             base_url = url_part.rstrip("/")
@@ -254,6 +325,7 @@ def parse_judge_spec(
         return OpenAICompatibleJudge(
             base_url=url_part,
             model=model_name,
+            api_key=os.environ.get("OPENAI_API_KEY") or "not-needed",
             max_tokens=max_tokens,
             concurrency=concurrency,
         )
@@ -283,7 +355,7 @@ def aggregate_jury_votes(
     all_results: list[list[dict[str, str]]],
     judge_names: list[str],
 ) -> list[dict[str, Any]]:
-    """Aggregate votes from multiple judges using majority voting.
+    """Aggregate votes from multiple judges using strict-majority voting.
 
     Args:
         all_results: List of result lists, one per judge. Each inner list
@@ -291,11 +363,14 @@ def aggregate_jury_votes(
         judge_names: Names of the judges (same order as *all_results*).
 
     Returns:
-        Aggregated results with ``winner``, ``reason``, and ``agreement`` fields.
+        One dict per comparison with ``winner``, ``reason``, and ``agreement``
+        (``"<verdict_votes>/<total_judges>"``), or ``{}`` if no judge produced
+        a valid verdict.
     """
     if not all_results:
         return []
 
+    n_judges = len(judge_names)
     aggregated: list[dict[str, Any]] = []
 
     # Transpose judge-major results to comparison-major; a judge that
@@ -305,27 +380,25 @@ def aggregate_jury_votes(
         reasons: list[str] = []
         for name, result in zip(judge_names, judge_results, strict=True):
             winner = result.get("winner", "")
-            if winner:
+            if winner in VALID_WINNERS:
                 votes.append(winner)
                 reasons.append(f"{name}: {result.get('reason', '')}")
 
         if not votes:
-            aggregated.append({"winner": "tie", "reason": "no valid votes", "agreement": "0/0"})
+            aggregated.append({})
             continue
 
         counter = Counter(votes)
-        top = counter.most_common(2)
-        majority_winner, majority_count = top[0]
-        if len(top) > 1 and top[1][1] == majority_count:
-            # No strict majority (1-1, 2-2, three-way split, ...): record a
-            # tie rather than letting Counter's insertion order side with
-            # whichever judge happens to be listed first.
-            majority_winner = "tie"
-        agreement = f"{majority_count}/{len(votes)}"
+        top_winner, top_count = counter.most_common(1)[0]
+        # Require a strict majority of valid votes (> 50%); splits and mere
+        # pluralities (e.g. 2-1-1) resolve to "tie".
+        verdict = top_winner if top_count > len(votes) / 2 else "tie"
+        verdict_votes = counter.get(verdict, 0)
+        agreement = f"{verdict_votes}/{n_judges}"
 
         aggregated.append(
             {
-                "winner": majority_winner,
+                "winner": verdict,
                 "reason": "; ".join(reasons),
                 "agreement": agreement,
             }
