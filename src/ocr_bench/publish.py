@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import io
 import json
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import structlog
 from datasets import Dataset, load_dataset
-from huggingface_hub import HfApi
+from huggingface_hub import CommitOperationAdd, CommitOperationDelete, DatasetCard, HfApi
 from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
 
 from ocr_bench.dataset import DatasetError
@@ -471,24 +473,87 @@ def _align_metadata_rows(rows: list[dict]) -> list[dict]:
     return [{k: row.get(k) for k in keys} for row in rows]
 
 
+_CHECKPOINT_README = """\
+---
+tags:
+  - ocr-bench
+  - leaderboard
+configs:
+  - config_name: comparisons
+    data_files:
+      - split: train
+        path: comparisons/train-*.parquet
+---
+
+# OCR Bench Results (checkpoint in progress)
+
+Mid-run comparisons checkpoint written by [ocr-bench](https://github.com/davanstrien/ocr-bench).
+"""
+
+
+def _parquet_bytes(rows: list[dict]) -> bytes:
+    """Serialize row dicts into an in-memory Parquet file readable by ``datasets``."""
+    buf = io.BytesIO()
+    Dataset.from_list(rows).to_parquet(buf)
+    return buf.getvalue()
+
+
+def _list_repo_files_or_create(api: HfApi, repo_id: str) -> list[str]:
+    """Return existing files in ``repo_id``, creating the dataset repo if missing."""
+    try:
+        return list(api.list_repo_files(repo_id, repo_type="dataset"))
+    except RepositoryNotFoundError:
+        api.create_repo(repo_id, repo_type="dataset", exist_ok=True)
+        return []
+
+
+def _readme_has_comparisons_config(api: HfApi, repo_id: str) -> bool:
+    """Return True if ``repo_id``'s README.md declares a ``comparisons`` config."""
+    readme_path = api.hf_hub_download(repo_id, "README.md", repo_type="dataset")
+    try:
+        card = DatasetCard(Path(readme_path).read_text())
+        configs = card.data.to_dict().get("configs") or []
+    except Exception:
+        return False
+    return isinstance(configs, list) and any(
+        isinstance(entry, dict) and entry.get("config_name") == "comparisons" for entry in configs
+    )
+
+
+def _config_operations(
+    prefix: str,
+    rows: list[dict],
+    existing_files: list[str],
+) -> list[CommitOperationAdd | CommitOperationDelete]:
+    """Build atomic add/delete operations replacing a config's Parquet shard(s)."""
+    target = f"{prefix}/train-00000-of-00001.parquet"
+    ops: list[CommitOperationAdd | CommitOperationDelete] = [
+        CommitOperationAdd(path_in_repo=target, path_or_fileobj=_parquet_bytes(rows))
+    ]
+    for path in sorted(existing_files):
+        if path.startswith(f"{prefix}/") and path.endswith(".parquet") and path != target:
+            ops.append(CommitOperationDelete(path_in_repo=path))
+    return ops
+
+
 def publish_checkpoint(
     repo_id: str,
     results: list[ComparisonResult],
     model_names: list[str],
+    *,
+    api: HfApi | None = None,
 ) -> None:
-    """Push ONLY the comparisons config as a mid-run checkpoint.
+    """Push ONLY the comparisons config as a mid-run checkpoint in one commit.
 
     Append-only and cheap: unlike :func:`publish_results` this writes no
-    leaderboard, README, or metadata — those churn the repo and are written
-    once at the final publish. The point of a checkpoint is durability: a run
-    killed between checkpoints loses at most the comparisons judged since the
-    last one, and a relaunch WITHOUT ``--full-rejudge`` picks the checkpointed
-    comparisons back up (see ``load_existing_comparisons`` + ``skip_samples`` in
-    ``cli.cmd_judge``).
+    leaderboard or metadata — those churn the repo and are written once at the
+    final publish. On a fresh repo without a ``README.md``, writes a minimal
+    config card so ``load_dataset(..., name="comparisons")`` works if the first
+    run stops before final publish; existing cards are left untouched.
 
     ``results`` must be the *full* accumulated set (existing + new so far);
-    ``push_to_hub`` replaces the config's data, so passing the whole set each
-    time keeps the published comparisons config complete and monotonic.
+    passing the whole set each time replaces the ``comparisons/`` Parquet data
+    atomically (removing any stale multi-shard files in the same commit).
 
     Reuses :func:`compute_elo` with bootstrapping disabled purely to build the
     canonicalised comparison rows the same way the final publish does — the
@@ -498,8 +563,22 @@ def publish_checkpoint(
     board = compute_elo(results, model_names, n_bootstrap=0)
     if not board.comparison_log:
         return
-    comp_ds = Dataset.from_list(board.comparison_log)
-    comp_ds.push_to_hub(repo_id, config_name="comparisons")
+    api = api or HfApi()
+    existing_files = _list_repo_files_or_create(api, repo_id)
+    operations = _config_operations("comparisons", board.comparison_log, existing_files)
+    if "README.md" not in existing_files or not _readme_has_comparisons_config(api, repo_id):
+        operations.append(
+            CommitOperationAdd(
+                path_in_repo="README.md",
+                path_or_fileobj=_CHECKPOINT_README.encode(),
+            )
+        )
+    api.create_commit(
+        repo_id=repo_id,
+        repo_type="dataset",
+        operations=operations,
+        commit_message=f"ocr-bench checkpoint: {len(board.comparison_log)} comparisons",
+    )
     logger.info("published_checkpoint", repo=repo_id, n=len(board.comparison_log))
 
 
@@ -510,8 +589,15 @@ def publish_results(
     existing_metadata: list[dict] | None = None,
     license_id: str | None = None,
     preserved_comparisons: list[ComparisonResult] | None = None,
+    *,
+    api: HfApi | None = None,
 ) -> None:
-    """Push evaluation results to Hub as a dataset with multiple configs.
+    """Push evaluation results to Hub in a single atomic commit.
+
+    Writes ``comparisons/``, ``data/`` (default leaderboard), ``metadata/``,
+    and ``README.md`` together via :meth:`HfApi.create_commit` so a mid-publish
+    failure can never leave configs out of sync, and removes any stale extra
+    Parquet shards from earlier multi-shard pushes in the same commit.
 
     Configs:
       - (default): Leaderboard table — ``load_dataset("repo")`` returns this.
@@ -534,10 +620,6 @@ def publish_results(
         )
         preserved_board = compute_elo(preserved_comparisons, preserved_models, n_bootstrap=0)
         comparison_rows.extend(preserved_board.comparison_log)
-    if comparison_rows:
-        comp_ds = Dataset.from_list(comparison_rows)
-        comp_ds.push_to_hub(repo_id, config_name="comparisons")
-        logger.info("published_comparisons", repo=repo_id, n=len(comparison_rows))
 
     # Leaderboard — the default config.
     rows = build_leaderboard_rows(
@@ -545,28 +627,40 @@ def publish_results(
         failed_models=metadata.failed_models,
         failed_outputs=metadata.failed_outputs,
     )
-    lb_ds = Dataset.from_list(rows)
-    lb_ds.push_to_hub(repo_id)
-    logger.info("published_leaderboard", repo=repo_id, n=len(rows))
 
     # Metadata — append-only. Align all rows to the union of keys so a newer
     # row's columns (auto_tied, budget fields, failed_outputs) aren't dropped
     # when an older row written before those fields existed comes first.
     meta_row = build_metadata_row(metadata)
     all_meta = _align_metadata_rows((existing_metadata or []) + [meta_row])
-    Dataset.from_list(all_meta).push_to_hub(repo_id, config_name="metadata")
-    logger.info("published_metadata", repo=repo_id, n=len(all_meta))
 
-    # README — auto-generated dataset card with leaderboard
+    # README — auto-generated dataset card with leaderboard.
     readme = _build_readme(repo_id, rows, board, metadata, license_id=license_id)
-    api = HfApi()
-    api.upload_file(
-        path_or_fileobj=readme.encode(),
-        path_in_repo="README.md",
+
+    api = api or HfApi()
+    existing_files = _list_repo_files_or_create(api, repo_id)
+
+    operations: list[CommitOperationAdd | CommitOperationDelete] = []
+    if comparison_rows:
+        operations.extend(_config_operations("comparisons", comparison_rows, existing_files))
+    if rows:
+        operations.extend(_config_operations("data", rows, existing_files))
+    operations.extend(_config_operations("metadata", all_meta, existing_files))
+    operations.append(CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=readme.encode()))
+
+    api.create_commit(
         repo_id=repo_id,
         repo_type="dataset",
+        operations=operations,
+        commit_message="Publish ocr-bench evaluation results",
     )
-    logger.info("published_readme", repo=repo_id)
+    logger.info(
+        "published_results",
+        repo=repo_id,
+        comparisons=len(comparison_rows),
+        leaderboard=len(rows),
+        metadata=len(all_meta),
+    )
 
 
 def _build_readme(

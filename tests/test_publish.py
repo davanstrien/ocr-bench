@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pyarrow.parquet as pq
 import pytest
+from datasets import load_dataset
+from huggingface_hub import CommitOperationAdd, CommitOperationDelete
+from huggingface_hub.errors import RepositoryNotFoundError
 
 from ocr_bench.elo import ComparisonResult, Leaderboard, compute_elo
 from ocr_bench.publish import (
@@ -568,9 +574,38 @@ class TestAlignMetadataRows:
         assert aligned[1]["prompt_hash"] == "fe138e71ecc3"
 
 
+def _commit_files(mock_api: MagicMock) -> tuple[dict[str, bytes], list[str]]:
+    """Extract added file payloads and deleted paths from a single create_commit call."""
+    mock_api.create_commit.assert_called_once()
+    ops = mock_api.create_commit.call_args.kwargs["operations"]
+    added: dict[str, bytes] = {}
+    deleted: list[str] = []
+    for op in ops:
+        if isinstance(op, CommitOperationAdd):
+            raw = op.path_or_fileobj
+            added[op.path_in_repo] = raw if isinstance(raw, bytes) else bytes(raw)
+        elif isinstance(op, CommitOperationDelete):
+            deleted.append(op.path_in_repo)
+    return added, deleted
+
+
+def _read_parquet_rows(payload: bytes) -> list[dict]:
+    import io
+
+    return pq.read_table(io.BytesIO(payload)).to_pylist()
+
+
+def _write_commit_to_dir(root: Path, added: dict[str, bytes]) -> None:
+    for rel_path, data in added.items():
+        dest = root / rel_path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+
+
 class TestPublishCheckpoint:
-    @patch("ocr_bench.publish.Dataset")
-    def test_pushes_only_comparisons_config(self, mock_ds_cls):
+    def test_pushes_comparisons_and_minimal_readme_on_fresh_repo(self, tmp_path):
+        api = MagicMock()
+        api.list_repo_files.return_value = [".gitattributes"]
         results = [
             ComparisonResult(
                 sample_idx=0,
@@ -581,26 +616,81 @@ class TestPublishCheckpoint:
             ),
             ComparisonResult(sample_idx=1, model_a="a", model_b="b", winner="B"),
         ]
-        publish_checkpoint("user/results", results, ["a", "b"])
+        publish_checkpoint("user/results", results, ["a", "b"], api=api)
 
-        mock_ds = mock_ds_cls.from_list.return_value
-        # Exactly one push — no leaderboard/metadata/README churn.
-        mock_ds.push_to_hub.assert_called_once()
-        assert mock_ds.push_to_hub.call_args.kwargs["config_name"] == "comparisons"
-        rows = mock_ds_cls.from_list.call_args.args[0]
+        added, deleted = _commit_files(api)
+        assert sorted(added) == ["README.md", "comparisons/train-00000-of-00001.parquet"]
+        assert deleted == []
+        rows = _read_parquet_rows(added["comparisons/train-00000-of-00001.parquet"])
         assert rows[0]["provenance_hash"] == "safe123"
 
-    @patch("ocr_bench.publish.Dataset")
-    def test_no_push_when_no_results(self, mock_ds_cls):
-        publish_checkpoint("user/results", [], ["a", "b"])
-        mock_ds_cls.from_list.assert_not_called()
+        # Fresh checkpoint repo must be directly readable by datasets.load_dataset.
+        _write_commit_to_dir(tmp_path, added)
+        loaded = load_dataset(str(tmp_path), name="comparisons", split="train").to_list()
+        assert len(loaded) == 2
+        assert loaded[0]["provenance_hash"] == "safe123"
+
+    def test_preserves_existing_readme_with_comparisons_config_and_deletes_stale_shards(
+        self, tmp_path
+    ):
+        existing_card = tmp_path / "README.md"
+        existing_card.write_text(
+            "---\nconfigs:\n  - config_name: comparisons\n"
+            "    data_files:\n      - split: train\n"
+            "        path: comparisons/train-*.parquet\n---\n# Existing board\n"
+        )
+        api = MagicMock()
+        api.list_repo_files.return_value = [
+            ".gitattributes",
+            "README.md",
+            "comparisons/train-00000-of-00002.parquet",
+            "comparisons/train-00001-of-00002.parquet",
+            "data/train-00000-of-00001.parquet",
+        ]
+        api.hf_hub_download.return_value = str(existing_card)
+        results = [ComparisonResult(sample_idx=0, model_a="a", model_b="b", winner="A")]
+        publish_checkpoint("user/results", results, ["a", "b"], api=api)
+
+        added, deleted = _commit_files(api)
+        assert list(added) == ["comparisons/train-00000-of-00001.parquet"]
+        assert deleted == [
+            "comparisons/train-00000-of-00002.parquet",
+            "comparisons/train-00001-of-00002.parquet",
+        ]
+
+    def test_replaces_existing_readme_lacking_comparisons_config(self, tmp_path):
+        # A repo created in the Hub UI with a license has a README.md without a
+        # configs: block; a checkpoint must add the comparisons config so a
+        # killed first run can resume via load_dataset(..., name="comparisons").
+        ui_card = tmp_path / "existing_readme.md"
+        ui_card.write_text("---\nlicense: apache-2.0\n---\n")
+        api = MagicMock()
+        api.list_repo_files.return_value = [".gitattributes", "README.md"]
+        api.hf_hub_download.return_value = str(ui_card)
+        results = [ComparisonResult(sample_idx=0, model_a="a", model_b="b", winner="A")]
+        publish_checkpoint("user/results", results, ["a", "b"], api=api)
+
+        added, deleted = _commit_files(api)
+        assert sorted(added) == ["README.md", "comparisons/train-00000-of-00001.parquet"]
+        assert deleted == []
+
+        repo_dir = tmp_path / "repo"
+        _write_commit_to_dir(repo_dir, added)
+        loaded = load_dataset(str(repo_dir), name="comparisons", split="train").to_list()
+        assert len(loaded) == 1
+        assert loaded[0]["winner"] == "A"
+
+    def test_no_push_when_no_results(self):
+        api = MagicMock()
+        publish_checkpoint("user/results", [], ["a", "b"], api=api)
+        api.list_repo_files.assert_not_called()
+        api.create_commit.assert_not_called()
 
 
 class TestPublishResults:
-    @patch("ocr_bench.publish.HfApi")
-    @patch("ocr_bench.publish.Dataset")
-    def test_publishes_three_configs(self, mock_ds_cls, mock_api_cls):
-        mock_ds = mock_ds_cls.from_list.return_value
+    def test_publishes_all_configs_and_readme_in_one_atomic_commit(self, tmp_path):
+        api = MagicMock()
+        api.list_repo_files.return_value = [".gitattributes"]
         board = _make_board()
         meta = EvalMetadata(
             source_dataset="repo/data",
@@ -610,23 +700,69 @@ class TestPublishResults:
             total_comparisons=10,
             valid_comparisons=8,
         )
-        publish_results("user/results", board, meta)
+        publish_results("user/results", board, meta, api=api)
 
-        # 3 pushes: comparisons, default leaderboard, metadata
-        assert mock_ds.push_to_hub.call_count == 3
-        calls = mock_ds.push_to_hub.call_args_list
-        # comparisons
-        assert calls[0].kwargs["config_name"] == "comparisons"
-        # default leaderboard (no config_name kwarg)
-        assert calls[1] == (("user/results",),)
-        # metadata
-        assert calls[2].kwargs["config_name"] == "metadata"
-        # README uploaded
-        mock_api_cls.return_value.upload_file.assert_called_once()
+        added, deleted = _commit_files(api)
+        assert sorted(added) == [
+            "README.md",
+            "comparisons/train-00000-of-00001.parquet",
+            "data/train-00000-of-00001.parquet",
+            "metadata/train-00000-of-00001.parquet",
+        ]
+        assert deleted == []
+        api.upload_file.assert_not_called()
 
-    @patch("ocr_bench.publish.HfApi")
-    @patch("ocr_bench.publish.Dataset")
-    def test_publishes_failed_model_as_status_row(self, mock_ds_cls, mock_api_cls):
+        # Verify all three configs round-trip through datasets.load_dataset.
+        _write_commit_to_dir(tmp_path, added)
+        lb = load_dataset(str(tmp_path), split="train").to_list()
+        comps = load_dataset(str(tmp_path), name="comparisons", split="train").to_list()
+        metas = load_dataset(str(tmp_path), name="metadata", split="train").to_list()
+        assert [r["model"] for r in lb] == ["model-a", "model-c", "model-b"]
+        assert len(comps) == 1
+        assert len(metas) == 1
+        assert metas[0]["source_dataset"] == "repo/data"
+
+    def test_deletes_stale_shards_across_configs_and_creates_missing_repo(self):
+        api = MagicMock()
+        api.list_repo_files.return_value = [
+            "comparisons/train-00000-of-00002.parquet",
+            "comparisons/train-00001-of-00002.parquet",
+            "data/train-00001-of-00002.parquet",
+            "metadata/train-00001-of-00002.parquet",
+            "README.md",
+        ]
+        board = _make_board()
+        meta = EvalMetadata(
+            source_dataset="repo/data",
+            judge_models=["j1"],
+            seed=42,
+            max_samples=10,
+            total_comparisons=10,
+            valid_comparisons=8,
+        )
+        publish_results("user/results", board, meta, api=api)
+        _, deleted = _commit_files(api)
+        assert sorted(deleted) == [
+            "comparisons/train-00000-of-00002.parquet",
+            "comparisons/train-00001-of-00002.parquet",
+            "data/train-00001-of-00002.parquet",
+            "metadata/train-00001-of-00002.parquet",
+        ]
+
+        # Direct caller with a missing repo creates it before committing.
+        api2 = MagicMock()
+        api2.list_repo_files.side_effect = RepositoryNotFoundError(
+            "missing", response=SimpleNamespace(status_code=404, headers={}, request=None)
+        )
+        publish_results("user/new-results", board, meta, api=api2)
+        api2.create_repo.assert_called_once_with(
+            "user/new-results", repo_type="dataset", exist_ok=True
+        )
+        api2.create_commit.assert_called_once()
+
+    def test_publishes_failed_model_as_status_row(self):
+        api = MagicMock()
+        api.list_repo_files.return_value = []
         board = _make_board()
         meta = EvalMetadata(
             source_dataset="repo/data",
@@ -639,18 +775,17 @@ class TestPublishResults:
             failed_models=["model-b"],
         )
 
-        publish_results("user/results", board, meta)
+        publish_results("user/results", board, meta, api=api)
 
-        leaderboard_rows = mock_ds_cls.from_list.call_args_list[1].args[0]
+        added, _ = _commit_files(api)
+        leaderboard_rows = _read_parquet_rows(added["data/train-00000-of-00001.parquet"])
         failed = next(row for row in leaderboard_rows if row["model"] == "model-b")
         assert failed["status"] == "failed"
         assert failed["elo"] is None
 
-    @patch("ocr_bench.publish.HfApi")
-    @patch("ocr_bench.publish.Dataset")
-    def test_preserves_out_of_grid_comparisons_without_ranking_them(
-        self, mock_ds_cls, mock_api_cls
-    ):
+    def test_preserves_out_of_grid_comparisons_without_ranking_them(self):
+        api = MagicMock()
+        api.list_repo_files.return_value = []
         board = _make_board()
         stale = [
             ComparisonResult(
@@ -674,17 +809,19 @@ class TestPublishResults:
             board,
             meta,
             preserved_comparisons=stale,
+            api=api,
         )
 
-        comparison_rows = mock_ds_cls.from_list.call_args_list[0].args[0]
+        added, _ = _commit_files(api)
+        comparison_rows = _read_parquet_rows(added["comparisons/train-00000-of-00001.parquet"])
         assert len(comparison_rows) == len(board.comparison_log) + 1
         assert any(row["model_b"] == "retired-model" for row in comparison_rows)
-        leaderboard_rows = mock_ds_cls.from_list.call_args_list[1].args[0]
+        leaderboard_rows = _read_parquet_rows(added["data/train-00000-of-00001.parquet"])
         assert all(row["model"] != "retired-model" for row in leaderboard_rows)
 
-    @patch("ocr_bench.publish.HfApi")
-    @patch("ocr_bench.publish.Dataset")
-    def test_skips_comparisons_if_empty(self, mock_ds_cls, mock_api_cls):
+    def test_skips_comparisons_if_empty(self):
+        api = MagicMock()
+        api.list_repo_files.return_value = []
         board = Leaderboard(
             elo={"m": 1500.0},
             wins={"m": 0},
@@ -700,14 +837,18 @@ class TestPublishResults:
             total_comparisons=0,
             valid_comparisons=0,
         )
-        publish_results("user/results", board, meta)
+        publish_results("user/results", board, meta, api=api)
 
-        # default leaderboard + metadata = 2
-        assert mock_ds_cls.from_list.return_value.push_to_hub.call_count == 2
+        added, _ = _commit_files(api)
+        assert sorted(added) == [
+            "README.md",
+            "data/train-00000-of-00001.parquet",
+            "metadata/train-00000-of-00001.parquet",
+        ]
 
-    @patch("ocr_bench.publish.HfApi")
-    @patch("ocr_bench.publish.Dataset")
-    def test_appends_existing_metadata(self, mock_ds_cls, mock_api_cls):
+    def test_appends_existing_metadata(self):
+        api = MagicMock()
+        api.list_repo_files.return_value = []
         board = _make_board()
         meta = EvalMetadata(
             source_dataset="repo/data",
@@ -718,18 +859,16 @@ class TestPublishResults:
             valid_comparisons=5,
         )
         existing_meta = [{"source_dataset": "repo/data", "judge_models": '["j1"]'}]
-        publish_results("user/results", board, meta, existing_metadata=existing_meta)
+        publish_results("user/results", board, meta, existing_metadata=existing_meta, api=api)
 
-        # The metadata Dataset.from_list call should have 2 rows
-        from_list_calls = mock_ds_cls.from_list.call_args_list
-        # Last from_list call is metadata
-        meta_rows = from_list_calls[-1].args[0]
+        added, _ = _commit_files(api)
+        meta_rows = _read_parquet_rows(added["metadata/train-00000-of-00001.parquet"])
         assert len(meta_rows) == 2
         assert meta_rows[0]["source_dataset"] == "repo/data"
 
-    @patch("ocr_bench.publish.HfApi")
-    @patch("ocr_bench.publish.Dataset")
-    def test_aligns_auto_tied_across_metadata_rows(self, mock_ds_cls, mock_api_cls):
+    def test_aligns_auto_tied_across_metadata_rows(self):
+        api = MagicMock()
+        api.list_repo_files.return_value = []
         board = _make_board()
         meta = EvalMetadata(
             source_dataset="repo/data",
@@ -743,9 +882,10 @@ class TestPublishResults:
         # Older row written before auto_tied existed — _align_metadata_rows must
         # give it the key (filled None) so the appended schema stays consistent.
         existing_meta = [{"source_dataset": "repo/data", "judge_models": '["j1"]'}]
-        publish_results("user/results", board, meta, existing_metadata=existing_meta)
+        publish_results("user/results", board, meta, existing_metadata=existing_meta, api=api)
 
-        meta_rows = mock_ds_cls.from_list.call_args_list[-1].args[0]
+        added, _ = _commit_files(api)
+        meta_rows = _read_parquet_rows(added["metadata/train-00000-of-00001.parquet"])
         assert meta_rows[0]["auto_tied"] is None  # aligned onto the old row
         assert meta_rows[1]["auto_tied"] == 1  # this run's count
 
