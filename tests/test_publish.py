@@ -630,7 +630,15 @@ class TestPublishCheckpoint:
         assert len(loaded) == 2
         assert loaded[0]["provenance_hash"] == "safe123"
 
-    def test_preserves_existing_readme_and_deletes_stale_shards(self):
+    def test_preserves_existing_readme_with_comparisons_config_and_deletes_stale_shards(
+        self, tmp_path
+    ):
+        existing_card = tmp_path / "README.md"
+        existing_card.write_text(
+            "---\nconfigs:\n  - config_name: comparisons\n"
+            "    data_files:\n      - split: train\n"
+            "        path: comparisons/train-*.parquet\n---\n# Existing board\n"
+        )
         api = MagicMock()
         api.list_repo_files.return_value = [
             ".gitattributes",
@@ -639,6 +647,7 @@ class TestPublishCheckpoint:
             "comparisons/train-00001-of-00002.parquet",
             "data/train-00000-of-00001.parquet",
         ]
+        api.hf_hub_download.return_value = str(existing_card)
         results = [ComparisonResult(sample_idx=0, model_a="a", model_b="b", winner="A")]
         publish_checkpoint("user/results", results, ["a", "b"], api=api)
 
@@ -648,6 +657,28 @@ class TestPublishCheckpoint:
             "comparisons/train-00000-of-00002.parquet",
             "comparisons/train-00001-of-00002.parquet",
         ]
+
+    def test_replaces_existing_readme_lacking_comparisons_config(self, tmp_path):
+        # A repo created in the Hub UI with a license has a README.md without a
+        # configs: block; a checkpoint must add the comparisons config so a
+        # killed first run can resume via load_dataset(..., name="comparisons").
+        ui_card = tmp_path / "existing_readme.md"
+        ui_card.write_text("---\nlicense: apache-2.0\n---\n")
+        api = MagicMock()
+        api.list_repo_files.return_value = [".gitattributes", "README.md"]
+        api.hf_hub_download.return_value = str(ui_card)
+        results = [ComparisonResult(sample_idx=0, model_a="a", model_b="b", winner="A")]
+        publish_checkpoint("user/results", results, ["a", "b"], api=api)
+
+        added, deleted = _commit_files(api)
+        assert sorted(added) == ["README.md", "comparisons/train-00000-of-00001.parquet"]
+        assert deleted == []
+
+        repo_dir = tmp_path / "repo"
+        _write_commit_to_dir(repo_dir, added)
+        loaded = load_dataset(str(repo_dir), name="comparisons", split="train").to_list()
+        assert len(loaded) == 1
+        assert loaded[0]["winner"] == "A"
 
     def test_no_push_when_no_results(self):
         api = MagicMock()

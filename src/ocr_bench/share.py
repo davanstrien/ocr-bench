@@ -1491,7 +1491,7 @@ def push_share(
             raise ShareError(f"{dest} was not found after it was created.")
     revision, present, checked_private = existing
     if not public and not checked_private:
-        state = "was created public by another process" if created else "exists and is public"
+        state = "is public after creation" if created else "exists and is public"
         raise ShareError(
             f"{dest} {state}, and --public was not passed. Nothing was written. "
             "Pass --public to write to a public board repo, or choose a private repo."

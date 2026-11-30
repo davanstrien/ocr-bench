@@ -7,10 +7,11 @@ import hashlib
 import io
 import json
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import structlog
 from datasets import Dataset, load_dataset
-from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi
+from huggingface_hub import CommitOperationAdd, CommitOperationDelete, DatasetCard, HfApi
 from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
 
 from ocr_bench.dataset import DatasetError
@@ -506,6 +507,19 @@ def _list_repo_files_or_create(api: HfApi, repo_id: str) -> list[str]:
         return []
 
 
+def _readme_has_comparisons_config(api: HfApi, repo_id: str) -> bool:
+    """Return True if ``repo_id``'s README.md declares a ``comparisons`` config."""
+    readme_path = api.hf_hub_download(repo_id, "README.md", repo_type="dataset")
+    try:
+        card = DatasetCard(Path(readme_path).read_text())
+        configs = card.data.to_dict().get("configs") or []
+    except Exception:
+        return False
+    return isinstance(configs, list) and any(
+        isinstance(entry, dict) and entry.get("config_name") == "comparisons" for entry in configs
+    )
+
+
 def _config_operations(
     prefix: str,
     rows: list[dict],
@@ -552,7 +566,7 @@ def publish_checkpoint(
     api = api or HfApi()
     existing_files = _list_repo_files_or_create(api, repo_id)
     operations = _config_operations("comparisons", board.comparison_log, existing_files)
-    if "README.md" not in existing_files:
+    if "README.md" not in existing_files or not _readme_has_comparisons_config(api, repo_id):
         operations.append(
             CommitOperationAdd(
                 path_in_repo="README.md",

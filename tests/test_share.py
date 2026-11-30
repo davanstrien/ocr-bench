@@ -1200,7 +1200,7 @@ class TestPush:
                 super().create_repo(repo_id, repo_type, private=False, exist_ok=exist_ok)
 
         api = PublicRaceApi()
-        with pytest.raises(ShareError, match="created public by another process"):
+        with pytest.raises(ShareError, match="is public after creation"):
             self._push(api)
         assert "create_commit" not in [call[0] for call in api.calls]
 
