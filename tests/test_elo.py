@@ -1,6 +1,9 @@
-"""Tests for Bradley-Terry MLE rating computation."""
+"""Tests for Bradley-Terry rating computation."""
 
+import math
 import random
+
+import pytest
 
 from ocr_bench.elo import (
     INITIAL_ELO,
@@ -13,7 +16,9 @@ from ocr_bench.elo import (
     _clearly_above,
     _percentile_bounds,
     _rank_ranges,
+    _swap_reason_ab,
     compute_elo,
+    rankable_together,
     rankings_resolved,
 )
 
@@ -181,7 +186,7 @@ class TestComputeElo:
 
 class TestBradleyTerryProperties:
     def test_order_independent(self):
-        """BT-MLE produces the same ratings regardless of comparison order."""
+        """Regularized Bradley-Terry produces the same ratings regardless of comparison order."""
         results = (
             [ComparisonResult(sample_idx=i, model_a="a", model_b="b", winner="A") for i in range(5)]
             + [
@@ -292,10 +297,10 @@ class TestBootstrapCI:
     def test_enough_consistent_pages_can_resolve(self):
         pages = [
             ComparisonResult(sample_idx=page, model_a="alpha", model_b="beta", winner="A")
-            for page in range(9)
-        ] + [ComparisonResult(sample_idx=9, model_a="alpha", model_b="beta", winner="A")]
+            for page in range(10)
+        ]
         board = compute_elo(pages, ["alpha", "beta"], n_bootstrap=50)
-        board.elo_ci = {"alpha": (1600.0, 1700.0), "beta": (1300.0, 1400.0)}
+        assert board.pages_by_model == {"alpha": 10, "beta": 10}
         assert rankings_resolved(board)
 
     def test_model_on_few_pages_never_resolves(self):
@@ -735,3 +740,154 @@ class TestRankRanges:
                     samples[high_index],
                 ), (n_samples, ci)
         assert _percentile_bounds([float(v) for v in range(125)], 0.84) == (10.0, 115.0)
+
+
+class TestStabilityAndValidation:
+    def test_undefeated_model_stays_finite_and_bounded(self):
+        results = [
+            ComparisonResult(sample_idx=page, model_a="champ", model_b="other", winner="A")
+            for page in range(20)
+        ]
+        board = compute_elo(results, ["champ", "other"], n_bootstrap=100)
+        for model in ("champ", "other"):
+            assert math.isfinite(board.elo[model])
+            lo, hi = board.elo_ci[model]
+            assert math.isfinite(lo) and math.isfinite(hi)
+            assert 500 < lo <= hi < 2500
+        assert board.elo["champ"] > board.elo["other"] + 400
+
+    def test_near_sweep_bootstrap_does_not_explode_other_models_cis(self):
+        # champ wins 18/20 against both mid and weak (~12% of page resamples are 20-0);
+        # mid and weak split 10/10. Regularization keeps all intervals finite and sane.
+        results: list[ComparisonResult] = []
+        for page in range(20):
+            champ_winner = "B" if page in (0, 10) else "A"
+            results.append(ComparisonResult(page, "champ", "mid", champ_winner))
+            results.append(ComparisonResult(page, "champ", "weak", champ_winner))
+            results.append(ComparisonResult(page, "mid", "weak", "A" if page % 2 == 0 else "B"))
+        board = compute_elo(results, ["champ", "mid", "weak"], n_bootstrap=200)
+        for model in ("champ", "mid", "weak"):
+            lo, hi = board.elo_ci[model]
+            assert math.isfinite(lo) and math.isfinite(hi)
+            assert lo <= board.elo[model] <= hi
+        # Without regularization, 20-0 resamples blow up unrelated models by >500 Elo.
+        mid_lo, mid_hi = board.elo_ci["mid"]
+        assert mid_hi - mid_lo < 400
+
+    def test_model_order_invariance(self):
+        results = [
+            ComparisonResult(sample_idx=0, model_a="a", model_b="b", winner="A"),
+            ComparisonResult(sample_idx=1, model_a="b", model_b="c", winner="A"),
+            ComparisonResult(sample_idx=2, model_a="c", model_b="a", winner="A"),
+            ComparisonResult(sample_idx=3, model_a="a", model_b="b", winner="A"),
+        ]
+        board1 = compute_elo(results, ["a", "b", "c"], n_bootstrap=0)
+        board2 = compute_elo(results, ["c", "a", "b"], n_bootstrap=0)
+        for model in ("a", "b", "c"):
+            assert abs(board1.elo[model] - board2.elo[model]) < 1e-6
+
+    def test_pages_by_model_populated_without_bootstrap(self):
+        results = [
+            ComparisonResult(sample_idx=0, model_a="a", model_b="b", winner="A"),
+            ComparisonResult(sample_idx=0, model_a="a", model_b="c", winner="B"),
+            ComparisonResult(sample_idx=2, model_a="a", model_b="b", winner="tie"),
+        ]
+        board = compute_elo(results, ["a", "b", "c"], n_bootstrap=0)
+        assert board.pages_by_model == {"a": 2, "b": 2, "c": 1}
+
+    @pytest.mark.parametrize("bad_winner", ["", "a", "b", "TIE", "invalid"])
+    def test_invalid_winner_raises(self, bad_winner):
+        results = [
+            ComparisonResult(sample_idx=0, model_a="a", model_b="b", winner=bad_winner),  # type: ignore[arg-type]
+        ]
+        with pytest.raises(ValueError, match="Invalid winner"):
+            compute_elo(results, ["a", "b"], n_bootstrap=0)
+
+    def test_self_comparison_raises(self):
+        results = [
+            ComparisonResult(sample_idx=0, model_a="a", model_b="a", winner="A"),
+        ]
+        with pytest.raises(ValueError, match="Self-comparison"):
+            compute_elo(results, ["a", "b"], n_bootstrap=0)
+
+    def test_swap_reason_ab_canonicalises_labels_without_mangling_prose(self):
+        assert (
+            _swap_reason_ab("Output A is cleaner than Output B; output A kept a header.")
+            == "Output B is cleaner than Output A; output B kept a header."
+        )
+        assert (
+            _swap_reason_ab("Output A and B both miss the header; Outputs A vs B tie.")
+            == "Output B and A both miss the header; Outputs B vs A tie."
+        )
+        assert (
+            _swap_reason_ab("Output A is better than B; Output A/B and Output A, B differ.")
+            == "Output B is better than A; Output B/A and Output B, A differ."
+        )
+        # Prose articles, verbs, and font names like OCR A must stay untouched.
+        assert _swap_reason_ab("Both output a clean transcription, better than a blur.") == (
+            "Both output a clean transcription, better than a blur."
+        )
+        assert _swap_reason_ab("The model outputs A instead of 4.") == (
+            "The model outputs A instead of 4."
+        )
+        assert _swap_reason_ab("Uses the OCR A typeface.") == "Uses the OCR A typeface."
+
+    def test_compute_elo_swaps_reason_in_comparison_log(self):
+        results = [
+            ComparisonResult(
+                sample_idx=0,
+                model_a="alpha",
+                model_b="beta",
+                winner="A",
+                reason="Output A captures all headers, unlike Output B.",
+                swapped=True,
+            ),
+        ]
+        board = compute_elo(results, ["alpha", "beta"], n_bootstrap=0)
+        assert board.comparison_log[0]["winner"] == "B"
+        assert (
+            board.comparison_log[0]["reason"] == "Output B captures all headers, unlike Output A."
+        )
+
+
+class TestRankableTogether:
+    def test_strongly_connected_cycle_is_rankable(self):
+        results = [
+            ComparisonResult(0, "a", "b", "A"),
+            ComparisonResult(1, "b", "c", "A"),
+            ComparisonResult(2, "c", "a", "A"),
+        ]
+        assert rankable_together(["a", "b", "c"], results) is True
+
+    def test_tie_connects_in_both_directions(self):
+        results = [ComparisonResult(0, "a", "b", "tie")]
+        assert rankable_together(["a", "b"], results) is True
+
+    def test_undefeated_model_is_not_rankable_without_prior(self):
+        results = [
+            ComparisonResult(0, "a", "b", "A"),
+            ComparisonResult(1, "a", "b", "A"),
+        ]
+        assert rankable_together(["a", "b"], results) is False
+
+    def test_disconnected_groups_are_not_rankable(self):
+        results = [
+            ComparisonResult(0, "a", "b", "tie"),
+            ComparisonResult(1, "c", "d", "tie"),
+        ]
+        assert rankable_together(["a", "b", "c", "d"], results) is False
+
+    def test_respects_swapped_results(self):
+        results = [
+            ComparisonResult(0, "a", "b", "A", swapped=False),
+            ComparisonResult(1, "a", "b", "A", swapped=True),  # B actually won
+        ]
+        assert rankable_together(["a", "b"], results) is True
+
+    def test_fewer_than_two_models_returns_false(self):
+        assert rankable_together([], []) is False
+        assert rankable_together(["only"], []) is False
+
+    def test_self_comparison_raises(self):
+        with pytest.raises(ValueError, match="Self-comparison"):
+            rankable_together(["a", "b"], [ComparisonResult(0, "a", "a", "A")])

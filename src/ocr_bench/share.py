@@ -51,8 +51,8 @@ from ocr_bench.elo import (
     MIN_PAGES_TO_RESOLVE,
     ComparisonResult,
     Leaderboard,
-    _unswap_winner,
     compute_elo,
+    rankable_together,
 )
 from ocr_bench.judge import sample_indices
 from ocr_bench.publish import (
@@ -156,8 +156,8 @@ MIN_DISTINCT_ALNUM = 4
 
 N_BOOTSTRAP = 1000
 METHOD = (
-    "Bradley-Terry MLE; page-level bootstrap (1000 resamples, seed 42) for the 95% CIs "
-    "and, from paired rating differences, the rank ranges"
+    "Regularized Bradley-Terry (L2 prior); page-level bootstrap (1000 resamples, seed 42) "
+    "for the 95% CIs and, from paired rating differences, the rank ranges"
 )
 # Ratings are rounded to integers, so a refit can differ by one at a .5 boundary.
 ELO_TOLERANCE = 1
@@ -431,8 +431,9 @@ def check_board_matches(board: Leaderboard, leaderboard: list[dict], results_rep
         ):
             raise ShareError(
                 f"The leaderboard of {results_repo} does not match its comparisons "
-                f"({model}). A judge run probably stopped after a checkpoint. Run judge "
-                "again to completion, then share."
+                f"({model}). A judge run may have stopped after a checkpoint, or the "
+                "board was fit with an older ocr-bench rating version. Run judge "
+                "again to refit the leaderboard, then share."
             )
 
 
@@ -630,40 +631,6 @@ def rankable_models(
     if len(kept) < 2 or not rankable_together(kept, between):
         return [], []
     return kept, between
-
-
-def rankable_together(models: list[str], comparisons: list[ComparisonResult]) -> bool:
-    """Whether Bradley-Terry gives every model a finite rating from these comparisons.
-
-    Draw an arrow from each model to every model it beat or tied. The fit has a
-    finite rating for every model only when each model can reach every other
-    along the arrows. It fails when two groups were never compared (targeted
-    runs judge only some pairs), and when one group beat or lost to the other in
-    every comparison: a model that won all its comparisons gets an unbounded
-    rating and a zero-width interval.
-    """
-    beat: dict[str, set[str]] = {model: set() for model in models}
-    beaten_by: dict[str, set[str]] = {model: set() for model in models}
-    for c in comparisons:
-        if c.model_a not in beat or c.model_b not in beat:
-            continue
-        winner = _unswap_winner(c.winner, c.swapped)
-        if winner in ("A", "tie"):
-            beat[c.model_a].add(c.model_b)
-            beaten_by[c.model_b].add(c.model_a)
-        if winner in ("B", "tie"):
-            beat[c.model_b].add(c.model_a)
-            beaten_by[c.model_a].add(c.model_b)
-    return _reaches_all(models, beat) and _reaches_all(models, beaten_by)
-
-
-def _reaches_all(models: list[str], arrows: dict[str, set[str]]) -> bool:
-    reached, todo = {models[0]}, [models[0]]
-    while todo:
-        for other in arrows[todo.pop()] - reached:
-            reached.add(other)
-            todo.append(other)
-    return reached == set(models)
 
 
 def _has_line_break(text: str) -> bool:
@@ -1287,9 +1254,9 @@ def plan_share(
         raise ShareError(
             "The comparisons cannot rank every leaderboard model against every other: "
             "two groups of models were never compared, or one model won (or lost) "
-            "every comparison. Bradley-Terry gives no finite rating then, so share "
-            "publishes no board. Judge the missing pairs, or leave such a model out "
-            "with judge --configs."
+            "every comparison. The data alone does not identify those ratings "
+            "(they would depend on the prior), so share publishes no board. Judge "
+            "the missing pairs, or leave such a model out with judge --configs."
         )
 
     board = compute_elo(comparisons, models, n_bootstrap=N_BOOTSTRAP)

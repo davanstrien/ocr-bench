@@ -8,8 +8,9 @@ aggregator — plus algebraic invariants of the swap and ELO logic.
 from __future__ import annotations
 
 import json
+import math
 
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from ocr_bench.backends import aggregate_jury_votes
@@ -151,7 +152,10 @@ class TestComputeEloProperties:
         board = compute_elo(results, MODELS, n_bootstrap=0)
         assert set(board.elo) == set(MODELS)
         for model in MODELS:
+            assert math.isfinite(board.elo[model])
             assert board.wins[model] >= 0
+        avg_elo = sum(board.elo.values()) / len(MODELS)
+        assert abs(avg_elo - 1500.0) < 1e-6
 
     @given(comparison_results())
     def test_wins_and_losses_balance(self, results):
@@ -162,7 +166,7 @@ class TestComputeEloProperties:
 
     @given(comparison_results())
     def test_swap_is_neutralised(self, results):
-        """Flipping swapped + winner on every result must not change tallies."""
+        """Flipping swapped + winner on every result must not change tallies or ratings."""
         flipped = [
             ComparisonResult(
                 sample_idx=r.sample_idx,
@@ -178,3 +182,28 @@ class TestComputeEloProperties:
         assert a.wins == b.wins
         assert a.losses == b.losses
         assert a.ties == b.ties
+        for model in MODELS:
+            assert abs(a.elo[model] - b.elo[model]) < 1e-6
+
+    @given(comparison_results(), st.permutations(MODELS))
+    def test_model_order_invariance(self, results, permuted_models):
+        """Ratings must not depend on the order of model_names."""
+        a = compute_elo(results, MODELS, n_bootstrap=0)
+        b = compute_elo(results, list(permuted_models), n_bootstrap=0)
+        for model in MODELS:
+            assert abs(a.elo[model] - b.elo[model]) < 1e-6
+
+    @given(comparison_results())
+    @settings(max_examples=40, deadline=None)
+    def test_bootstrap_cis_are_finite_and_ordered(self, results):
+        """Bootstrap CIs stay finite and ordered even on 100%-win or disconnected grids."""
+        board = compute_elo(results, MODELS, n_bootstrap=25)
+        seen = {m for r in results for m in (r.model_a, r.model_b)}
+        for model in MODELS:
+            assert math.isfinite(board.elo[model])
+            assert 0.0 < board.elo[model] < 3000.0
+        for model in seen:
+            assert model in board.elo_ci
+            lo, hi = board.elo_ci[model]
+            assert math.isfinite(lo) and math.isfinite(hi)
+            assert 0.0 < lo <= hi < 3000.0
