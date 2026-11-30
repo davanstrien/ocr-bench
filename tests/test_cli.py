@@ -456,6 +456,7 @@ def _screen_report() -> ScreenReport:
         models=models,
         rows=10,
         max_ocr_text_len=2500,
+        unflagged_p95=3100,
         longest_unflagged=3100,
         unflagged_outputs=19,
         unflagged_over_cap=4,
@@ -540,6 +541,29 @@ class TestCmdAuditJsonAndScreen:
         # The screen table keeps the configs' order.
         screen_part = out[out.index("Screen") :]
         assert screen_part.index("cfg2") > screen_part.index("1/10")
+
+    def test_screen_cap_line_distinguishes_p95_from_all(self, monkeypatch, capsys):
+        # p95 suggests 3500, but longest unflagged output is 9000 -> must NOT say "fits them all".
+        report = _audit_report()
+        report.screen = _screen_report()
+        report.screen.longest_unflagged = 9000
+        _, out = self._run(monkeypatch, capsys, report, argv=("--screen",))
+        flat = " ".join(out.split())
+        assert "--max-ocr-text-len 3500 fits at least 95% of them" in flat
+        assert "fits them all" not in flat
+
+        # p95 fits current cap (2500), but 2 outlier outputs exceed it -> must
+        # NOT say "fits all of them".
+        report2 = _audit_report()
+        report2.screen = _screen_report()
+        report2.screen.unflagged_p95 = 2400
+        report2.screen.longest_unflagged = 9000
+        report2.screen.unflagged_over_cap = 2
+        _, out2 = self._run(monkeypatch, capsys, report2, argv=("--screen",))
+        flat2 = " ".join(out2.split())
+        assert "fits at least 95% of them" in flat2
+        assert "2 longer, up to 9000 characters" in flat2
+        assert "fits all of them" not in flat2
 
     def test_screen_skip_reason_is_printed(self, monkeypatch, capsys):
         report = _audit_report()

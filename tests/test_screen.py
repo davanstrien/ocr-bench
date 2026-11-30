@@ -172,11 +172,47 @@ class TestLoopKind:
         assert len(text) >= LOOP_MIN_CHARS
         assert loop_kind(text) is None
 
+    def test_space_padded_markdown_table_is_not_a_repeat_loop(self):
+        # Legitimate fixed-width Markdown tables have wide padding runs; collapsing
+        # horizontal whitespace prevents zlib from mistaking padding for a loop.
+        rows = [
+            f"| {_SURNAMES[i % 25]:<40} | {_COINS[(i * 7) % 6]:<40} | {1800 + (i * 17) % 97:<30} |"
+            for i in range(40)
+        ]
+        text = "\n".join(rows)
+        assert len(text) >= LOOP_MIN_CHARS
+        assert loop_kind(text) is None
+
+    def test_space_padded_repeating_loop_is_still_flagged(self):
+        text = "| same cell          | same value          |\n" * 60
+        assert loop_kind(text) == "repeat"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "".join(f"{n}.0\n" for n in range(1, 120)),
+            "".join(f"- {n * 10}\n" for n in range(1, 120)),
+            "".join(f"{n}\n" for n in range(1000, 850, -1)),
+        ],
+        ids=["decimal", "step-10", "countdown"],
+    )
+    def test_decimal_stepped_and_countdown_lists_are_counting_loops(self, text):
+        assert len(text) >= LOOP_MIN_CHARS
+        assert loop_kind(text) == "counting"
+
 
 class TestLongestCountingRun:
     def test_counts_numbers_that_go_up_by_one(self):
         assert longest_counting_run("- 7\n- 8\n- 9") == 3
         assert longest_counting_run("7. 8. 9. 10.") == 4
+
+    def test_counts_decimal_stepped_and_countdown_runs(self):
+        assert longest_counting_run("1.0\n2.0\n3.0") == 3
+        assert longest_counting_run("0.1, 0.2, 0.3, 0.4") == 4
+        assert longest_counting_run("- 10\n- 20\n- 30\n- 40") == 4
+        assert longest_counting_run("1000\n999\n998") == 3
+        # Constant repeated values have step 0 and are not a counting run.
+        assert longest_counting_run("5 5 5 5 5") == 1
 
     def test_a_gap_starts_a_new_run(self):
         assert longest_counting_run("1 2 3 5 6") == 3
@@ -344,6 +380,41 @@ class TestScreenOutputs:
         report = _screen(texts, cap=2500)
         assert report.unflagged_over_cap == 0
         assert report.suggested_max_ocr_text_len is None
+
+    def test_cap_suggestion_uses_p95_not_raw_max_outlier(self):
+        # 20 pages: 19 normal pages (1000 chars) + 1 legitimate dense page (20000 chars).
+        # Using p95 prevents one extreme outlier from suggesting a 20,000-char cap.
+        rows_a = [_prose(1000, i) for i in range(19)] + [_prose(20000, 100)]
+        rows_b = [_prose(1000, i + 50) for i in range(19)] + [_prose(20000, 101)]
+        rows_c = [_prose(1000, i + 100) for i in range(19)] + [_prose(20000, 102)]
+        report = _screen({"a": rows_a, "b": rows_b, "c": rows_c}, cap=2500)
+        assert report.longest_unflagged == 20000
+        assert report.unflagged_p95 <= 2500
+        assert report.suggested_max_ocr_text_len is None
+
+    def test_looping_models_do_not_mark_blank_page_as_text_page(self):
+        # Two models hallucinate loops on a blank page; the only model that
+        # correctly returned "" must NOT be flagged empty_on_text.
+        loop_a = "hallucinated line\n" * 120
+        loop_b = "".join(f"- {n}\n" for n in range(1, 200))
+        report = _screen({"a": [""], "b": [loop_a], "c": [loop_b]})
+        models = _by_name(report)
+        assert models["b"].loop_rows == [0]
+        assert models["c"].loop_rows == [0]
+        assert models["a"].text_pages == 0
+        assert models["a"].empty_on_text_rows == []
+        assert models["a"].flagged == []
+
+    def test_looping_model_is_excluded_from_others_median(self):
+        # Model c loops (20k chars); without excluding loops, median([100, 20000])
+        # would hide that model d (800 chars) is >5x longer than the sane peer a (100 chars).
+        loop = "hallucinated line\n" * 1000
+        report = _screen(
+            {"a": [_prose(100, 1)], "c": [loop], "d": [_prose(800, 2)]},
+        )
+        models = _by_name(report)
+        assert models["c"].loop_rows == [0]
+        assert models["d"].long_rows == [0]
 
     def test_char_run_rows_are_listed(self):
         texts = {name: [_prose(400, seed)] for seed, name in enumerate("abc")}

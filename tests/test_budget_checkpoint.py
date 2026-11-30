@@ -1065,6 +1065,43 @@ class TestTextCapWarning:
         assert "truncates 20 of 20 outputs" in out
         assert "No cap is suggested: the screen checks need outputs from 3 or more models" in out
 
+    def test_p95_warning_does_not_claim_every_output_when_outliers_exceed_p95(self, capsys):
+        from ocr_bench.screen import ScreenReport
+
+        ds, ocr = _prose_ds(5, {"a": 300, "b": 320, "c": 340})
+        # Case 1: suggested cap (3500) is below longest_unflagged (9000).
+        screen_suggest = ScreenReport(
+            models=[],
+            rows=5,
+            max_ocr_text_len=100,
+            unflagged_p95=3100,
+            longest_unflagged=9000,
+            unflagged_outputs=15,
+            unflagged_over_cap=15,
+        )
+        with patch.object(cli, "suggest_text_cap", return_value=screen_suggest):
+            cli._warn_text_cap(ds, ocr, list(range(5)), 100, normalize=True)
+        out = " ".join(capsys.readouterr().out.split())
+        assert "--max-ocr-text-len 3500 fits at least 95% of outputs" in out
+        assert "fits every output" not in out
+
+        # Case 2: p95 fits current cap, but unflagged outliers exceed it.
+        screen_fit_p95 = ScreenReport(
+            models=[],
+            rows=5,
+            max_ocr_text_len=100,
+            unflagged_p95=90,
+            longest_unflagged=9000,
+            unflagged_outputs=15,
+            unflagged_over_cap=2,
+        )
+        with patch.object(cli, "suggest_text_cap", return_value=screen_fit_p95):
+            cli._warn_text_cap(ds, ocr, list(range(5)), 100, normalize=True)
+        out2 = " ".join(capsys.readouterr().out.split())
+        assert "--max-ocr-text-len 100 fits at least 95% of outputs" in out2
+        assert "2 longer, up to 9000 characters" in out2
+        assert "Every output over the cap is flagged" not in out2
+
 
 class TestCheckpointFullRejudge:
     def test_default_disabled_under_full_rejudge(self, capsys):

@@ -9,6 +9,7 @@ import pytest
 from ocr_bench.run import (
     DEFAULT_MODELS,
     MODEL_REGISTRY,
+    UV_SCRIPTS_OCR_REV,
     JobRun,
     ModelConfig,
     build_script_args,
@@ -98,6 +99,8 @@ class TestModelRegistry:
     def test_all_configs_have_required_fields(self):
         for slug, cfg in MODEL_REGISTRY.items():
             assert cfg.script.startswith("https://"), f"{slug} script not HTTPS"
+            assert f"/raw/{UV_SCRIPTS_OCR_REV}/" in cfg.script, f"{slug} script not pinned"
+            assert "/raw/main/" not in cfg.script, f"{slug} script floats on main"
             assert cfg.model_id, f"{slug} missing model_id"
             assert cfg.size, f"{slug} missing size"
             assert cfg.default_flavor, f"{slug} missing default_flavor"
@@ -160,6 +163,8 @@ class TestBuildScriptArgs:
             "--create-pr",
             "--split",
             "train",
+            "--seed",
+            "42",
         ]
 
     def test_non_default_split(self):
@@ -182,9 +187,10 @@ class TestBuildScriptArgs:
         idx = args.index("--seed")
         assert args[idx + 1] == "123"
 
-    def test_default_seed_omitted(self):
+    def test_default_seed_is_passed_explicitly(self):
         args = build_script_args("in", "out", "x", seed=42)
-        assert "--seed" not in args
+        idx = args.index("--seed")
+        assert args[idx + 1] == "42"
 
     def test_extra_args(self):
         args = build_script_args("in", "out", "x", extra_args=["--prompt-mode", "free"])
@@ -339,6 +345,64 @@ class TestLaunchOcrJobs:
 
         mock_api.run_uv_job.assert_not_called()
 
+    @patch("ocr_bench.run.get_token", return_value="ambient-token")
+    def test_respects_explicit_api_token(self, mock_token):
+        mock_api = MagicMock()
+        mock_api.token = "api-scoped-token"
+        mock_api.run_uv_job.return_value = MagicMock(id="j1", url="https://example.com")
+
+        launch_ocr_jobs("in", "out", models=["glm-ocr"], api=mock_api)
+
+        assert mock_api.run_uv_job.call_args.kwargs["secrets"] == {"HF_TOKEN": "api-scoped-token"}
+        mock_token.assert_not_called()
+
+    @patch("ocr_bench.run.get_token", return_value="ambient-token")
+    def test_api_token_false_does_not_leak_ambient_token(self, mock_token):
+        mock_api = MagicMock()
+        mock_api.token = False
+
+        with pytest.raises(RuntimeError, match="(?i)token"):
+            launch_ocr_jobs("in", "out", models=["glm-ocr"], api=mock_api)
+
+        mock_token.assert_not_called()
+
+    @patch("ocr_bench.run.get_token", return_value="fake-token")
+    def test_deduplicates_model_slugs_preserving_order(self, mock_token):
+        mock_api = MagicMock()
+        mock_api.run_uv_job.return_value = MagicMock(id="j1", url="https://example.com")
+
+        jobs = launch_ocr_jobs(
+            "in", "out", models=["dots-ocr", "glm-ocr", "dots-ocr", "glm-ocr"], api=mock_api
+        )
+
+        assert [j.model_slug for j in jobs] == ["dots-ocr", "glm-ocr"]
+        assert mock_api.run_uv_job.call_count == 2
+
+    @patch("ocr_bench.run.get_token", return_value="fake-token")
+    def test_enforces_output_repo_visibility_on_direct_call(self, mock_token):
+        from types import SimpleNamespace
+
+        from ocr_bench.dataset import DatasetError
+
+        mock_api = MagicMock()
+        mock_api.repo_info.side_effect = [
+            SimpleNamespace(private=True, gated=False),  # input_dataset
+            SimpleNamespace(private=False, gated=False),  # output_repo (public!)
+        ]
+
+        with pytest.raises(DatasetError, match="private or gated"):
+            launch_ocr_jobs("private/in", "public/out", models=["glm-ocr"], api=mock_api)
+
+        mock_api.run_uv_job.assert_not_called()
+
+    @patch("ocr_bench.run.get_token", return_value="fake-token")
+    def test_private_and_allow_public_together_raises(self, mock_token):
+        mock_api = MagicMock()
+        with pytest.raises(ValueError, match="private and allow_public"):
+            launch_ocr_jobs(
+                "in", "out", models=["glm-ocr"], private=True, allow_public=True, api=mock_api
+            )
+
 
 class TestParseHfJobsHeader:
     def test_reads_recipe_header(self):
@@ -383,6 +447,10 @@ class TestParseHfJobsHeader:
         )
         with pytest.raises(ValueError, match="multiple"):
             parse_hf_jobs_header(script)
+
+    def test_non_dict_tool_and_hf_jobs_return_empty(self):
+        assert parse_hf_jobs_header('# /// script\n# tool = "oops"\n# ///\n') == {}
+        assert parse_hf_jobs_header('# /// script\n# [tool]\n# hf-jobs = "oops"\n# ///\n') == {}
 
 
 class TestFetchHfJobsHeader:
@@ -460,6 +528,11 @@ class TestLaunchSettings:
         settings = launch_settings(config, flavor_override="a100-large", header=VLLM_HEADER)
         assert settings["flavor"] == "a100-large"
 
+    def test_non_dict_header_env_and_non_str_fields_are_guarded(self):
+        config = ModelConfig(script="s", model_id="m", size="1B")
+        header = {"image": 123, "python": ["py"], "env": ["FOO=bar"]}
+        assert launch_settings(config, header=header) == {"flavor": "l4x1"}
+
 
 class TestPollJobs:
     @patch("ocr_bench.run.time.sleep")
@@ -504,6 +577,48 @@ class TestPollJobs:
         result = poll_jobs(jobs, interval=1, api=mock_api)
         assert result[0].status == "completed"
         assert mock_sleep.call_count == 2
+
+    @patch("ocr_bench.run.time.sleep")
+    def test_retries_transient_inspect_errors_with_backoff(self, mock_sleep):
+        mock_api = MagicMock()
+        done = MagicMock()
+        done.status.stage = "COMPLETED"
+        mock_api.inspect_job.side_effect = [
+            ConnectionError("502 bad gateway"),
+            ConnectionError("503 unavailable"),
+            done,
+        ]
+
+        jobs = [JobRun(model_slug="glm-ocr", job_id="j1", job_url="url1")]
+        result = poll_jobs(jobs, interval=10, api=mock_api)
+        assert result[0].status == "completed"
+        assert [c.args[0] for c in mock_sleep.call_args_list] == [10, 20, 40]
+
+    @patch("ocr_bench.run.time.sleep")
+    def test_raises_after_max_consecutive_inspect_errors(self, mock_sleep):
+        mock_api = MagicMock()
+        mock_api.inspect_job.side_effect = ConnectionError("hub down")
+
+        jobs = [JobRun(model_slug="glm-ocr", job_id="j1", job_url="url1")]
+        with pytest.raises(ConnectionError, match="hub down"):
+            poll_jobs(jobs, interval=1, max_consecutive_errors=3, api=mock_api)
+        assert mock_api.inspect_job.call_count == 3
+
+    @pytest.mark.parametrize(
+        "stage",
+        ["failed", "FAILED", "TIMED_OUT", "timeout", "STOPPED", "CANCELLED"],
+    )
+    @patch("ocr_bench.run.time.sleep")
+    def test_handles_additional_case_insensitive_terminal_stages(self, mock_sleep, stage):
+        mock_api = MagicMock()
+        info = MagicMock()
+        info.status.stage = stage
+        mock_api.inspect_job.return_value = info
+
+        jobs = [JobRun(model_slug="glm-ocr", job_id="j1", job_url="url1")]
+        result = poll_jobs(jobs, interval=1, api=mock_api)
+        assert result[0].status == stage.lower()
+        assert failed_jobs(result) == result
 
 
 class TestFailedJobs:

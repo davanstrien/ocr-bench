@@ -6,13 +6,15 @@ import hashlib
 import json
 import math
 import os
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal
 
 import structlog
-from datasets import Dataset, Image, get_dataset_config_names, load_dataset
+from datasets import Dataset, Image, Value, get_dataset_config_names, load_dataset
+from datasets.data_files import EmptyDatasetError
+from datasets.exceptions import DataFilesNotFoundError, DatasetNotFoundError
 from huggingface_hub import HfApi
 from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
 
@@ -59,16 +61,33 @@ def _stored_image_bytes(image: dict[str, Any], column: str) -> bytes:
         return image_file.read()
 
 
-def fingerprint_identity_columns(column_names: list[str]) -> list[str]:
+def _image_column(column_names: list[str], features: Mapping[str, Any] | None) -> str | None:
+    """Return the preferred image column name, preferring actual ``datasets.Image`` features."""
+    if features:
+        image_columns = [col for col in column_names if isinstance(features.get(col), Image)]
+    else:
+        image_columns = [col for col in column_names if col == "image" or "image" in col.lower()]
+    if not image_columns:
+        return None
+    return "image" if "image" in image_columns else image_columns[0]
+
+
+def fingerprint_identity_columns(
+    column_names: list[str],
+    features: Mapping[str, Any] | None = None,
+) -> list[str]:
     """The columns that identify a page in :func:`evaluation_input_fingerprints`.
 
-    Stable passthrough ids when present, plus one image column. IDs detect
-    reordering; image content also catches a page replaced in place with the same id.
+    Stable passthrough ids when present, plus one image column. When ``features``
+    is provided, only actual ``datasets.Image`` columns are considered so metadata
+    columns like ``image_width`` or ``image_url`` are not hashed instead of page
+    images. IDs detect reordering; image content also catches a page replaced in
+    place with the same id.
     """
     identity_columns = [key for key in ALIGNMENT_KEYS if key in column_names]
-    image_columns = [col for col in column_names if col == "image" or "image" in col.lower()]
-    if image_columns:
-        identity_columns.append("image" if "image" in image_columns else image_columns[0])
+    image_col = _image_column(column_names, features)
+    if image_col is not None:
+        identity_columns.append(image_col)
     return identity_columns
 
 
@@ -84,7 +103,7 @@ def evaluation_input_fingerprints(
     independently so adding a new model does not invalidate safe comparisons
     between unchanged existing models.
     """
-    identity_columns = fingerprint_identity_columns(dataset.column_names)
+    identity_columns = fingerprint_identity_columns(dataset.column_names, dataset.features)
     if not identity_columns:
         raise DatasetError(
             "Cannot fingerprint evaluated pages: no stable identity or image column found"
@@ -229,8 +248,13 @@ def _alignment_value_missing(value: object) -> bool:
     return isinstance(value, str) and not value.strip()
 
 
+_MISSING = object()
+
+
 def _alignment_value_key(value: object) -> object:
     """Convert a possibly nested Arrow value into a hashable identity key."""
+    if _alignment_value_missing(value):
+        return _MISSING
     try:
         hash(value)
     except TypeError:
@@ -277,12 +301,46 @@ def find_alignment_mismatch(
 # ---------------------------------------------------------------------------
 
 
+_OCR_METADATA_COLUMNS = frozenset(
+    {
+        "ocr_model",
+        "ocr_time",
+        "ocr_status",
+        "ocr_error",
+        "ocr_latency",
+        "ocr_config",
+    }
+)
+
+
+def _entry_model_id(entry: dict[str, Any], default: str) -> str:
+    """Extract a non-empty string model label from an ``inference_info`` entry."""
+    for key in ("model_id", "model_name"):
+        value = entry.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return default
+
+
+def _is_heuristic_ocr_column(ds: Dataset, col: str) -> bool:
+    """Whether ``col`` is a plausible OCR text column for heuristic discovery."""
+    if col.lower() in _OCR_METADATA_COLUMNS:
+        return False
+    features = getattr(ds, "features", None)
+    if features and col in features:
+        feat = features[col]
+        if not (isinstance(feat, Value) and feat.dtype in ("string", "large_string")):
+            return False
+    return True
+
+
 def discover_ocr_columns(dataset: Dataset) -> dict[str, str]:
     """Discover OCR output columns and their model names from a dataset.
 
     Strategy:
       1. Parse ``inference_info`` JSON from the first row (list or single entry).
-      2. Fallback: heuristic column-name matching (``markdown``, ``ocr``, ``text``).
+      2. Fallback: heuristic column-name matching (``markdown``, ``ocr``, ``text``),
+         skipping non-string columns and common OCR metadata columns.
       3. Disambiguate duplicate model names by appending the column name.
 
     Returns:
@@ -293,25 +351,26 @@ def discover_ocr_columns(dataset: Dataset) -> dict[str, str]:
     """
     columns: dict[str, str] = {}
 
-    try:
-        if "inference_info" not in dataset.column_names:
-            raise KeyError("no inference_info column")
-        info_raw = dataset["inference_info"][0]  # column access avoids image decode
-        if info_raw:
-            info = json.loads(info_raw)
-            if not isinstance(info, list):
-                info = [info]
-            for entry in info:
-                col = entry.get("column_name", "")
-                model = entry.get("model_id", entry.get("model_name", "unknown"))
-                if col and col in dataset.column_names:
-                    columns[col] = model
-    except (json.JSONDecodeError, TypeError, KeyError) as exc:
-        logger.warning("could_not_parse_inference_info", error=str(exc))
+    if "inference_info" in dataset.column_names and len(dataset) > 0:
+        try:
+            info_raw = dataset["inference_info"][0]  # column access avoids image decode
+            if info_raw:
+                info = json.loads(info_raw)
+                entries = info if isinstance(info, list) else [info]
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    col = entry.get("column_name")
+                    if isinstance(col, str) and col and col in dataset.column_names:
+                        columns[col] = _entry_model_id(entry, "unknown")
+        except (json.JSONDecodeError, TypeError, KeyError, IndexError) as exc:
+            logger.warning("could_not_parse_inference_info", error=str(exc))
 
     # Fallback: heuristic
     if not columns:
         for col in dataset.column_names:
+            if not _is_heuristic_ocr_column(dataset, col):
+                continue
             lower = col.lower()
             if "markdown" in lower or "ocr" in lower or col == "text":
                 columns[col] = col
@@ -407,12 +466,19 @@ def discover_pr_configs(
     duplicates: dict[str, list[int]] | None = None,
     main_configs: Collection[str] = (),
     superseded: dict[str, list[int]] | None = None,
+    allowed_authors: Collection[str] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Discover dataset configs from open PRs on a Hub dataset repo.
 
     PR titles must end with ``[config_name]`` to be detected. When several open
     PRs carry the same config (for example a re-run of a failed model), the
     newest PR (highest number) is used and the others are reported.
+
+    Only PRs from trusted authors are considered: when ``allowed_authors`` is
+    given, only authors in that set are accepted; otherwise the repo owner, the
+    authenticated user (via ``api.whoami()``), and members of the repo's
+    organization (when applicable) are trusted, and PRs from other authors are
+    skipped with a warning.
 
     A config in ``main_configs`` is also on main. If main changed that
     config's data after its newest open PR did (for example, a later re-run was
@@ -431,6 +497,9 @@ def discover_pr_configs(
         superseded: If given, filled with {config: [open PR numbers]} for each
             config that changed on main after its newest open PR. Such a
             config has no ``duplicates`` entry.
+        allowed_authors: Optional explicit set of trusted Hub usernames. When
+            omitted, trusts the repo owner, the authenticated user, and
+            organization members (when the repo belongs to an org).
 
     Returns:
         Tuple of (config_names, {config_name: pr_revision}), one entry per
@@ -438,6 +507,48 @@ def discover_pr_configs(
     """
     if api is None:
         api = HfApi()
+
+    explicit_allowed = set(allowed_authors) if allowed_authors is not None else None
+    owner = repo_id.split("/", 1)[0] if "/" in repo_id else ""
+    resolved_extra_authors: set[str] | None = None
+
+    def _is_trusted_author(author: object) -> bool:
+        if not isinstance(author, str) or not author:
+            return False
+        if explicit_allowed is not None:
+            return author in explicit_allowed
+        if owner and author == owner:
+            return True
+        nonlocal resolved_extra_authors
+        if resolved_extra_authors is None:
+            extra: set[str] = set()
+            try:
+                who = api.whoami()
+                if isinstance(who, dict):
+                    name = who.get("name")
+                    if isinstance(name, str) and name:
+                        extra.add(name)
+            except Exception as exc:
+                logger.warning("pr_author_whoami_failed", repo_id=repo_id, error=str(exc))
+            if owner:
+                try:
+                    for member in api.list_organization_members(owner):
+                        username = getattr(member, "username", None)
+                        if isinstance(username, str) and username:
+                            extra.add(username)
+                except Exception as exc:
+                    status = getattr(getattr(exc, "response", None), "status_code", None)
+                    if status == 404:
+                        logger.debug("pr_author_owner_not_org", repo_id=repo_id, owner=owner)
+                    else:
+                        logger.warning(
+                            "pr_author_org_members_failed",
+                            repo_id=repo_id,
+                            owner=owner,
+                            error=str(exc),
+                        )
+            resolved_extra_authors = extra
+        return author in resolved_extra_authors
 
     wanted = set(only) if only is not None else None
     newest: dict[str, int] = {}  # config -> highest open PR number
@@ -452,6 +563,16 @@ def discover_pr_configs(
             continue
         config = title[title.rindex("[") + 1 : -1].strip()
         if not config or (wanted is not None and config not in wanted):
+            continue
+        author = getattr(disc, "author", None)
+        if not _is_trusted_author(author):
+            logger.warning(
+                "untrusted_pr_author",
+                repo_id=repo_id,
+                pr=disc.num,
+                author=author,
+                config=config,
+            )
             continue
         if config not in newest:
             order.append(config)
@@ -489,11 +610,19 @@ def discover_configs(repo_id: str) -> list[str]:
     """List non-default configs from the main branch of a Hub dataset.
 
     Returns:
-        Config names excluding "default", or empty list if none found.
+        Config names excluding "default", or empty list if no configs exist on main.
     """
     try:
         configs = get_dataset_config_names(repo_id)
-    except Exception as exc:
+    except GatedRepoError:
+        raise
+    except (
+        RepositoryNotFoundError,
+        DataFilesNotFoundError,
+        DatasetNotFoundError,
+        EmptyDatasetError,
+        ValueError,
+    ) as exc:
         logger.info("no_configs_on_main", repo=repo_id, reason=str(exc))
         return []
     return [c for c in configs if c != "default"]
@@ -545,14 +674,16 @@ def _load_configs(
 
 
 def _image_fingerprints(ds: Dataset) -> list[str] | None:
-    """Hash each row's stored image bytes, or return None if any row has no bytes."""
-    feature = ds.features.get("image")
-    if not isinstance(feature, Image):
+    """Hash each row's stored image bytes from its ``Image`` column, or None if unavailable."""
+    if not ds.features:
         return None
-    undecoded = ds.select_columns(["image"]).cast_column("image", Image(decode=False))
+    col = _image_column(ds.column_names, ds.features)
+    if col is None:
+        return None
+    undecoded = ds.select_columns([col]).cast_column(col, Image(decode=False))
     fingerprints: list[str] = []
     for row in undecoded:
-        image_bytes = (row["image"] or {}).get("bytes")
+        image_bytes = (row[col] or {}).get("bytes")
         if not image_bytes:
             return None
         fingerprints.append(hashlib.sha256(image_bytes).hexdigest())
@@ -563,14 +694,16 @@ def _find_image_mismatch(reference: list[str] | None, other: Dataset) -> int | N
     """Compare page order using stored image bytes.
 
     Returns the first differing row when both configs hold the same images in a
-    different order, ``None`` when the order matches, and ``"unverified"`` when
-    the check cannot decide. Different image sets stay unverified, because a
-    recipe may re-encode images without changing the page order.
+    different order, ``None`` when the order matches and every row has a unique
+    image hash, and ``"unverified"`` when the check cannot decide (missing bytes,
+    empty dataset, duplicate image hashes, or re-encoded image sets).
     """
     fingerprints = _image_fingerprints(other)
-    if reference is None or fingerprints is None or len(reference) != len(fingerprints):
+    if not reference or not fingerprints or len(reference) != len(fingerprints):
         return "unverified"
     if reference == fingerprints:
+        if len(set(reference)) != len(reference):
+            return "unverified"
         return None
     if sorted(reference) != sorted(fingerprints):
         return "unverified"
@@ -596,6 +729,7 @@ def check_config_alignment(loaded: list[LoadedConfig]) -> AlignmentResult:
     verified: list[str] = []
     unverified: list[str] = []
     verified_by_image = False
+    reference_image_col = _image_column(ref.ds.column_names, ref.ds.features) or "image"
     reference_images: list[str] | None = None
     reference_images_loaded = False
 
@@ -645,16 +779,16 @@ def check_config_alignment(loaded: list[LoadedConfig]) -> AlignmentResult:
                 status="misaligned",
                 reference_config=ref.config,
                 config=lc.config,
-                column="image",
+                column=reference_image_col,
                 index=int(image_result),
-                shared_keys=["image"],
+                shared_keys=[reference_image_col],
                 verified_configs=verified,
                 unverified_configs=unverified,
             )
 
     ordered = [k for k in ALIGNMENT_KEYS if k in used]
     if verified_by_image:
-        ordered.append("image")
+        ordered.append(reference_image_col)
     if not verified:
         # Nothing could be checked against the reference at all.
         return AlignmentResult(
@@ -710,8 +844,17 @@ def load_config_dataset(
     if not config_names:
         raise DatasetError("No config names provided")
 
+    deduped_configs = list(dict.fromkeys(config_names))
+    if len(deduped_configs) < len(config_names):
+        logger.warning(
+            "duplicate_config_names_ignored",
+            repo_id=repo_id,
+            requested=config_names,
+            loaded=deduped_configs,
+        )
+
     pr_revisions = pr_revisions or {}
-    loaded = _load_configs(repo_id, config_names, split, pr_revisions)
+    loaded = _load_configs(repo_id, deduped_configs, split, pr_revisions)
 
     usable: list[LoadedConfig] = []
     for lc in loaded:
@@ -722,6 +865,13 @@ def load_config_dataset(
 
     if not usable:
         raise DatasetError("No configs loaded successfully")
+
+    for lc in usable:
+        if len(lc.ds) == 0:
+            raise DatasetError(
+                f"Dataset {repo_id} (config '{lc.config}', split '{split}') has no rows, "
+                "so it has no OCR outputs."
+            )
 
     # Every config must cover the same rows. A row-count mismatch is the silent-
     # corruption path issue #5 warns about: the positional merge would pair one
@@ -781,9 +931,16 @@ def load_config_dataset(
             drop = [text_col] if text_col != config else []
             unified = lc.ds.remove_columns(drop) if drop else lc.ds
             if config != text_col:
+                if config in unified.column_names:
+                    raise DatasetError(
+                        f"Config name '{config}' collides with an existing column in {repo_id}."
+                    )
                 unified = unified.add_column(config, text_values)
-            # Also rename text_col to config if they differ and text_col was kept
         else:
+            if config in unified.column_names:
+                raise DatasetError(
+                    f"Config name '{config}' collides with an existing column in {repo_id}."
+                )
             unified = unified.add_column(config, text_values)
 
     if unified is None:
@@ -831,7 +988,7 @@ def _select_inference_info_entry(ds: Dataset) -> dict | None:
     output text coupled even when the newest entry is incomplete. Scalar legacy
     metadata remains usable even when it relies on text-column heuristics.
     """
-    if "inference_info" not in ds.column_names:
+    if "inference_info" not in ds.column_names or len(ds) == 0:
         return None
     try:
         info_raw = ds["inference_info"][0]  # column access avoids image decode
@@ -842,8 +999,8 @@ def _select_inference_info_entry(ds: Dataset) -> dict | None:
             for entry in reversed(info):
                 if not isinstance(entry, dict):
                     continue
-                column_name = entry.get("column_name", "")
-                if column_name and column_name in ds.column_names:
+                column_name = entry.get("column_name")
+                if isinstance(column_name, str) and column_name and column_name in ds.column_names:
                     return entry
             return None
         if isinstance(info, dict):
@@ -853,14 +1010,6 @@ def _select_inference_info_entry(ds: Dataset) -> dict | None:
     return None
 
 
-def _extract_model_id(ds: Dataset, config: str) -> str:
-    """Extract the model from the same inference entry as the output column."""
-    info = _select_inference_info_entry(ds)
-    if info is None:
-        return config
-    return info.get("model_id", info.get("model_name", config))
-
-
 def _find_text_column(ds: Dataset) -> str | None:
     """Find the likely OCR text column in a dataset.
 
@@ -868,14 +1017,15 @@ def _find_text_column(ds: Dataset) -> str | None:
       1. The last ``inference_info`` entry whose ``column_name`` exists in the
          dataset. OCR scripts append entries, and using one shared entry keeps
          the selected model identity and output column in sync.
-      2. First column matching ``markdown`` (case-insensitive).
-      3. First column matching ``ocr`` (case-insensitive).
-      4. Column named exactly ``text``.
+      2. First string column matching ``markdown`` (case-insensitive).
+      3. First string column matching ``ocr`` (case-insensitive), excluding
+         metadata columns such as ``ocr_model`` or ``ocr_time``.
+      4. String column named exactly ``text``.
     """
     info = _select_inference_info_entry(ds)
     if info is not None:
-        col_name = info.get("column_name", "")
-        if col_name and col_name in ds.column_names:
+        col_name = info.get("column_name")
+        if isinstance(col_name, str) and col_name and col_name in ds.column_names:
             return col_name
 
     return _find_text_column_by_heuristic(ds)
@@ -887,9 +1037,9 @@ def _find_text_column_by_heuristic(ds: Dataset) -> str | None:
     # Prioritized heuristic: markdown > ocr > text
     for pattern in ["markdown", "ocr"]:
         for col in ds.column_names:
-            if pattern in col.lower():
+            if pattern in col.lower() and _is_heuristic_ocr_column(ds, col):
                 return col
-    if "text" in ds.column_names:
+    if "text" in ds.column_names and _is_heuristic_ocr_column(ds, "text"):
         return "text"
     return None
 
@@ -898,14 +1048,13 @@ def _resolve_config_output(ds: Dataset, config: str) -> tuple[str, str | None]:
     """Resolve a config's model label and text column as one atomic choice."""
     info = _select_inference_info_entry(ds)
     if info is not None:
-        column_name = info.get("column_name", "")
-        if column_name and column_name in ds.column_names:
-            model_id = info.get("model_id", info.get("model_name", config))
+        model_id = _entry_model_id(info, config)
+        column_name = info.get("column_name")
+        if isinstance(column_name, str) and column_name and column_name in ds.column_names:
             return model_id, column_name
 
         # Scalar legacy metadata often records only a model id. Preserve that
         # behavior while using the established heuristic for its sole output.
-        model_id = info.get("model_id", info.get("model_name", config))
         return model_id, _find_text_column_by_heuristic(ds)
 
     return config, _find_text_column_by_heuristic(ds)

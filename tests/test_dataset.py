@@ -11,19 +11,23 @@ from unittest.mock import MagicMock, patch
 import pytest
 from datasets import Dataset
 from datasets import Image as HFImage
-from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
+from datasets.data_files import EmptyDatasetError
+from datasets.exceptions import DataFilesNotFoundError
+from huggingface_hub.errors import GatedRepoError, HfHubHTTPError, RepositoryNotFoundError
 from PIL import Image
 
 from ocr_bench.dataset import (
     DatasetError,
     LoadedConfig,
     _find_text_column,
+    alignment_keys_identify_rows,
     check_config_alignment,
     discover_configs,
     discover_ocr_columns,
     discover_pr_configs,
     evaluation_input_fingerprints,
     find_alignment_mismatch,
+    fingerprint_identity_columns,
     load_config_dataset,
     load_flat_dataset,
     require_dataset_repo,
@@ -109,6 +113,46 @@ class TestEvaluationInputFingerprints:
         assert extended_page_fp == page_fp
         assert extended_column_fps["ocr_a"] == column_fps["ocr_a"]
         assert extended_column_fps["ocr_b"] == column_fps["ocr_b"]
+
+    def test_fingerprint_prefers_real_image_feature_over_image_metadata_columns(self):
+        ds = Dataset.from_dict(
+            {
+                "id": ["p0", "p1"],
+                "image_width": [100, 100],
+                "image_url": ["https://a", "https://b"],
+                "page_image": [
+                    Image.new("RGB", (2, 2), "white"),
+                    Image.new("RGB", (2, 2), "white"),
+                ],
+                "ocr_a": ["a0", "a1"],
+            }
+        )
+        assert fingerprint_identity_columns(ds.column_names, ds.features) == ["id", "page_image"]
+        # Without features, backward-compatible name-based fallback still works.
+        assert fingerprint_identity_columns(["id", "page_image"]) == ["id", "page_image"]
+
+        # Changing pixels in page_image must change the page fingerprint.
+        fp_before, _ = evaluation_input_fingerprints(ds, {"ocr_a": "A"}, [0, 1])
+        changed = Dataset.from_dict(
+            {
+                "id": ["p0", "p1"],
+                "image_width": [100, 100],
+                "image_url": ["https://a", "https://b"],
+                "page_image": [
+                    Image.new("RGB", (2, 2), "black"),
+                    Image.new("RGB", (2, 2), "white"),
+                ],
+                "ocr_a": ["a0", "a1"],
+            }
+        )
+        fp_after, _ = evaluation_input_fingerprints(changed, {"ocr_a": "A"}, [0, 1])
+        assert fp_before != fp_after
+
+    def test_fingerprint_skips_non_image_metadata_when_no_image_feature(self):
+        ds = Dataset.from_dict(
+            {"id": ["p0"], "image_width": [100], "image_url": ["https://a"], "ocr_a": ["a0"]}
+        )
+        assert fingerprint_identity_columns(ds.column_names, ds.features) == ["id"]
 
 
 # ---------------------------------------------------------------------------
@@ -232,6 +276,43 @@ class TestDiscoverOcrColumns:
         # Falls back to heuristic since inference_info column didn't match
         assert "ocr_output" in result
 
+    def test_inference_info_non_dict_entry_and_null_model_id_handled(self):
+        info = json.dumps(
+            [
+                "not-a-dict",
+                {"column_name": "ocr_a", "model_id": None, "model_name": "fallback-a"},
+                {"column_name": "ocr_b", "model_id": ""},
+            ]
+        )
+        ds = Dataset.from_dict(
+            {
+                "ocr_a": ["a"],
+                "ocr_b": ["b"],
+                "inference_info": [info],
+            }
+        )
+        assert discover_ocr_columns(ds) == {"ocr_a": "fallback-a", "ocr_b": "unknown"}
+
+    def test_empty_dataset_does_not_crash_on_inference_info(self):
+        ds = Dataset.from_dict({"ocr_output": ["t"], "inference_info": ["{}"]}).select([])
+        assert discover_ocr_columns(ds) == {"ocr_output": "ocr_output"}
+
+    def test_heuristic_skips_non_string_and_metadata_columns(self):
+        ds = Dataset.from_dict(
+            {
+                "ocr_model": ["zai-org/GLM-OCR"],
+                "ocr_time": [1.23],
+                "ocr_status": ["ok"],
+                "ocr_error": [""],
+                "ocr_latency": [0.5],
+                "ocr_config": ["glm-ocr"],
+                "markdown_len": [100],
+                "ocr_output": ["real text"],
+            }
+        )
+        assert discover_ocr_columns(ds) == {"ocr_output": "ocr_output"}
+        assert _find_text_column(ds) == "ocr_output"
+
 
 # ---------------------------------------------------------------------------
 # _find_text_column
@@ -345,12 +426,13 @@ class TestFindTextColumn:
 
 
 class TestDiscoverPrConfigs:
-    def _make_disc(self, num, title, is_pr=True, status="open"):
+    def _make_disc(self, num, title, is_pr=True, status="open", author="repo"):
         d = MagicMock()
         d.num = num
         d.title = title
         d.is_pull_request = is_pr
         d.status = status
+        d.author = author
         return d
 
     def test_extracts_config_from_bracket_title(self):
@@ -454,6 +536,75 @@ class TestDiscoverPrConfigs:
         discover_pr_configs("repo/id", merge=True, api=api)
         api.merge_pull_request.assert_called_once_with("repo/id", 22, repo_type="dataset")
 
+    def test_skips_untrusted_pr_author_and_keeps_trusted_pr(self):
+        api = MagicMock()
+        api.whoami.side_effect = RuntimeError("unauthenticated")
+        api.list_organization_members.return_value = []
+        api.get_repo_discussions.return_value = [
+            self._make_disc(99, "Poisoned [dots-ocr]", author="attacker"),
+            self._make_disc(12, "Legit [dots-ocr]", author="repo"),
+            self._make_disc(15, "Deleted user [glm-ocr]", author=None),
+        ]
+        names, revisions = discover_pr_configs("repo/id", merge=True, api=api)
+        assert names == ["dots-ocr"]
+        assert revisions == {}
+        api.merge_pull_request.assert_called_once_with("repo/id", 12, repo_type="dataset")
+
+    def test_trusts_authenticated_user_and_org_members_on_org_repo(self):
+        api = MagicMock()
+        api.whoami.return_value = {"name": "me"}
+        api.list_organization_members.return_value = [SimpleNamespace(username="teammate")]
+        api.get_repo_discussions.return_value = [
+            self._make_disc(1, "Mine [cfg_a]", author="me"),
+            self._make_disc(2, "Teammate [cfg_b]", author="teammate"),
+            self._make_disc(3, "Stranger [cfg_c]", author="stranger"),
+        ]
+        names, revisions = discover_pr_configs("biglam/ocr-outputs", api=api)
+        assert names == ["cfg_a", "cfg_b"]
+        assert revisions == {"cfg_a": "refs/pr/1", "cfg_b": "refs/pr/2"}
+
+    def test_explicit_allowed_authors_overrides_defaults(self):
+        api = MagicMock()
+        api.get_repo_discussions.return_value = [
+            self._make_disc(1, "Owner [cfg_a]", author="repo"),
+            self._make_disc(2, "Bot [cfg_b]", author="trusted-bot"),
+        ]
+        names, revisions = discover_pr_configs("repo/id", api=api, allowed_authors={"trusted-bot"})
+        assert names == ["cfg_b"]
+        assert revisions == {"cfg_b": "refs/pr/2"}
+
+    def test_logs_warning_when_author_lookups_fail_non_404(self):
+        api = MagicMock()
+        api.whoami.side_effect = RuntimeError("token expired")
+        api.list_organization_members.side_effect = HfHubHTTPError(
+            "503 unavailable",
+            response=SimpleNamespace(status_code=503, headers={}, request=None),
+        )
+        api.get_repo_discussions.return_value = [
+            self._make_disc(1, "Teammate [cfg_a]", author="teammate"),
+        ]
+        with patch("ocr_bench.dataset.logger") as mock_logger:
+            names, _ = discover_pr_configs("org/ds", api=api)
+        assert names == []
+        warn_events = [call.args[0] for call in mock_logger.warning.call_args_list]
+        assert "pr_author_whoami_failed" in warn_events
+        assert "pr_author_org_members_failed" in warn_events
+
+    def test_user_namespace_404_on_org_members_does_not_warn(self):
+        api = MagicMock()
+        api.whoami.return_value = {"name": "other-user"}
+        api.list_organization_members.side_effect = HfHubHTTPError(
+            "404 not an org",
+            response=SimpleNamespace(status_code=404, headers={}, request=None),
+        )
+        api.get_repo_discussions.return_value = [
+            self._make_disc(1, "Stranger [cfg_a]", author="stranger"),
+        ]
+        with patch("ocr_bench.dataset.logger") as mock_logger:
+            discover_pr_configs("alice/ds", api=api)
+        warn_events = [call.args[0] for call in mock_logger.warning.call_args_list]
+        assert "pr_author_org_members_failed" not in warn_events
+
 
 # ---------------------------------------------------------------------------
 # discover_configs (main branch)
@@ -474,11 +625,41 @@ class TestDiscoverConfigs:
         result = discover_configs("repo/id")
         assert result == []
 
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            RepositoryNotFoundError(
+                "not found", response=SimpleNamespace(status_code=404, headers={}, request=None)
+            ),
+            DataFilesNotFoundError("no data files"),
+            EmptyDatasetError("no data files on main"),
+            ValueError("no configs"),
+        ],
+    )
     @patch("ocr_bench.dataset.get_dataset_config_names")
-    def test_returns_empty_on_error(self, mock_get):
-        mock_get.side_effect = Exception("repo not found")
-        result = discover_configs("repo/id")
-        assert result == []
+    def test_returns_empty_when_repo_has_no_configs_on_main(self, mock_get, exc):
+        mock_get.side_effect = exc
+        assert discover_configs("repo/id") == []
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            HfHubHTTPError(
+                "503 service unavailable",
+                response=SimpleNamespace(status_code=503, headers={}, request=None),
+            ),
+            GatedRepoError(
+                "gated",
+                response=SimpleNamespace(status_code=403, headers={}, request=None),
+            ),
+            OSError("network unreachable"),
+        ],
+    )
+    @patch("ocr_bench.dataset.get_dataset_config_names")
+    def test_propagates_transient_and_gated_errors(self, mock_get, exc):
+        mock_get.side_effect = exc
+        with pytest.raises(type(exc)):
+            discover_configs("repo/id")
 
     @patch("ocr_bench.dataset.get_dataset_config_names")
     def test_returns_all_when_no_default(self, mock_get):
@@ -664,6 +845,29 @@ class TestLoadConfigDataset:
         with pytest.raises(DatasetError, match="No config names"):
             load_config_dataset("repo/id", [])
 
+    @patch("ocr_bench.dataset.load_dataset")
+    def test_zero_row_config_raises(self, mock_load):
+        empty = Dataset.from_dict({"image": [None], "markdown": ["x"]}).select([])
+        mock_load.return_value = empty
+        with pytest.raises(DatasetError, match="has no rows"):
+            load_config_dataset("repo/id", ["cfg_a"])
+
+    @patch("ocr_bench.dataset.load_dataset")
+    def test_deduplicates_config_names(self, mock_load):
+        ds_a = Dataset.from_dict({"image": [None], "markdown": ["a"]})
+        mock_load.return_value = ds_a
+        ds, ocr_cols = load_config_dataset("repo/id", ["cfg_a", "cfg_a"])
+        assert mock_load.call_count == 1
+        assert list(ocr_cols) == ["cfg_a"]
+        assert ds["cfg_a"] == ["a"]
+
+    @patch("ocr_bench.dataset.load_dataset")
+    def test_column_name_collision_raises(self, mock_load):
+        ds_a = Dataset.from_dict({"id": ["p0"], "markdown": ["a"]})
+        mock_load.return_value = ds_a
+        with pytest.raises(DatasetError, match="collides with an existing column"):
+            load_config_dataset("repo/id", ["id"])
+
 
 # ---------------------------------------------------------------------------
 # Cross-config alignment (issue #5)
@@ -739,9 +943,34 @@ class TestCheckConfigAlignmentByImage:
         ]
         assert check_config_alignment(loaded).status == "unverified"
 
-    def test_duplicate_pages_do_not_block_verification(self):
+    def test_duplicate_images_stay_unverified(self):
+        # Identical image hashes on two rows cannot rule out a swap between them.
         loaded = [self._lc("a", _image_ds([1, 1, 2])), self._lc("b", _image_ds([1, 1, 2]))]
-        assert check_config_alignment(loaded).status == "ok"
+        assert check_config_alignment(loaded).status == "unverified"
+
+    def test_reordered_duplicate_images_still_caught_as_misaligned(self):
+        loaded = [self._lc("a", _image_ds([1, 1, 2])), self._lc("b", _image_ds([1, 2, 1]))]
+        result = check_config_alignment(loaded)
+        assert result.status == "misaligned"
+        assert result.index == 1
+
+    def test_empty_image_configs_stay_unverified(self):
+        empty = _image_ds([1]).select([])
+        loaded = [self._lc("a", empty), self._lc("b", empty)]
+        assert check_config_alignment(loaded).status == "unverified"
+
+    def test_non_default_image_column_name_is_verified(self):
+        a = _image_ds([1, 2, 3]).rename_column("image", "page_image")
+        b = _image_ds([1, 2, 3]).rename_column("image", "page_image")
+        result = check_config_alignment([self._lc("a", a), self._lc("b", b)])
+        assert result.status == "ok"
+        assert result.shared_keys == ["page_image"]
+
+        b_swapped = _image_ds([1, 3, 2]).rename_column("image", "page_image")
+        mismatch = check_config_alignment([self._lc("a", a), self._lc("b", b_swapped)])
+        assert mismatch.status == "misaligned"
+        assert mismatch.column == "page_image"
+        assert mismatch.index == 1
 
 
 class TestCheckConfigAlignment:
@@ -794,6 +1023,15 @@ class TestCheckConfigAlignment:
             self._lc("a", _config_ds("m-a", ["a1", "a2"], id=[None, None])),
             self._lc("b", _config_ds("m-b", ["b2", "b1"], id=[None, None])),
         ]
+        assert check_config_alignment(loaded).status == "unverified"
+
+    def test_nan_in_composite_key_does_not_falsely_make_rows_unique(self):
+        # Two rows with ("b123", NaN) are identical, not unique.
+        ds = _config_ds(
+            "m-a", ["a1", "a2"], b_number=["b123", "b123"], page_index=[float("nan"), float("nan")]
+        )
+        assert not alignment_keys_identify_rows(ds, ["b_number", "page_index"])
+        loaded = [self._lc("a", ds), self._lc("b", ds)]
         assert check_config_alignment(loaded).status == "unverified"
 
     def test_combined_keys_can_identify_rows(self):
@@ -989,7 +1227,7 @@ def test_discover_pr_configs_reports_ignored_duplicates():
 
     def disc(num, title):
         d = MagicMock()
-        d.num, d.title, d.is_pull_request, d.status = num, title, True, "open"
+        d.num, d.title, d.is_pull_request, d.status, d.author = num, title, True, "open", "repo"
         return d
 
     api = MagicMock()
@@ -1009,7 +1247,7 @@ class TestDiscoverPrConfigsAgainstMain:
     @staticmethod
     def _disc(num, title):
         d = MagicMock()
-        d.num, d.title, d.is_pull_request, d.status = num, title, True, "open"
+        d.num, d.title, d.is_pull_request, d.status, d.author = num, title, True, "open", "repo"
         return d
 
     @staticmethod
