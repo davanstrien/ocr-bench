@@ -718,16 +718,31 @@ def _warn_text_cap(
         # The screen's flags are leads: a flagged output can still be a complete
         # transcription (for example the one long output on a page where the
         # other models stopped early), so do not say that a higher cap cannot help.
-        console.print(
-            f"  --max-ocr-text-len {max_ocr_text_len} fits every output that the "
-            "`audit --screen` checks do not flag. Every output over the cap is flagged "
-            "(for example as a loop, or as over 5x the others' length). Inspect them "
-            "before you choose a cap: `ocr-bench audit --screen --json` lists the "
-            "flagged rows."
-        )
+        if screen.unflagged_over_cap == 0:
+            console.print(
+                f"  --max-ocr-text-len {max_ocr_text_len} fits every output that the "
+                "`audit --screen` checks do not flag. Every output over the cap is flagged "
+                "(for example as a loop, or as over 5x the others' length). Inspect them "
+                "before you choose a cap: `ocr-bench audit --screen --json` lists the "
+                "flagged rows."
+            )
+        else:
+            console.print(
+                f"  --max-ocr-text-len {max_ocr_text_len} fits at least 95% of outputs "
+                f"that the `audit --screen` checks do not flag ({screen.unflagged_over_cap} "
+                f"longer, up to {screen.longest_unflagged} characters). The rest over the "
+                "cap are flagged (for example as a loop, or as over 5x the others' length). "
+                "Inspect them before you choose a cap: `ocr-bench audit --screen --json` "
+                "lists the flagged rows."
+            )
         return
+    coverage = (
+        "fits every output"
+        if suggested >= screen.longest_unflagged
+        else "fits at least 95% of outputs"
+    )
     console.print(
-        f"  --max-ocr-text-len {suggested} fits every output that the `audit --screen` "
+        f"  --max-ocr-text-len {suggested} {coverage} that the `audit --screen` "
         "checks do not flag. A higher cap makes each judge call longer. To use it, pass "
         f"it to `ocr-bench judge`; a results repo judged with another cap needs "
         f"--full-rejudge. This run keeps {max_ocr_text_len}."
