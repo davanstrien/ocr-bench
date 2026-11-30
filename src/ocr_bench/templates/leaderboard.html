@@ -4,11 +4,15 @@
 <h2 style="font-size: 1.1rem; font-weight: 600; margin-bottom: 0.25rem;">Leaderboard</h2>
 <p style="font-size: 0.8rem; color: #888; margin-top: 0;"><a href="https://huggingface.co/datasets/{{ repo_id }}" style="color: #888; text-decoration: underline;" target="_blank">{{ repo_id }}</a></p>
 
-<p style="font-size: 0.82rem; color: #999; line-height: 1.5; max-width: 48rem; margin: 0.75rem 0 1rem;">
-  Rankings are computed using <strong style="color: #bbb;">Regularized Bradley-Terry</strong> from pairwise comparisons judged by a vision-language model.
+<p style="font-size: 0.82rem; color: #666; line-height: 1.5; max-width: 48rem; margin: 0.75rem 0 1rem;">
+  Rankings are computed using <strong style="color: #333;">Regularized Bradley-Terry</strong> from pairwise comparisons judged by a vision-language model.
   The judge sees the original document image alongside two anonymised OCR outputs and picks the more faithful transcription.
-  Browse the <a href="/comparisons" style="color: #aaa;">comparisons</a> to see the evidence — and vote yourself to build a Human ELO column.
-  Human votes are stored locally for this session only and will reset when the server restarts.
+  {% if read_only %}
+  Browse the <a href="/comparisons" style="color: #444;">comparisons</a> to inspect the source documents, model outputs, and judge verdicts.
+  {% else %}
+  Browse the <a href="/comparisons" style="color: #444;">comparisons</a> to see the evidence — and vote yourself to build a Human ELO column.
+  Human votes are saved locally to your annotations file.
+  {% endif %}
 </p>
 
 <table>
@@ -66,21 +70,22 @@
   <canvas id="paramsChart"></canvas>
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
-<script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-datalabels@2"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.8/dist/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-datalabels@2.2.0/dist/chartjs-plugin-datalabels.min.js"></script>
 <script>
 (function() {
   const points = {{ chart_points | tojson }};
   const colors = ['#6fa8dc', '#93c47d', '#e06666', '#f6b26b', '#8e7cc3'];
 
-  const gridColor = 'rgba(255,255,255,0.1)';
-  const textColor = '#aaa';
+  const gridColor = 'rgba(0, 0, 0, 0.08)';
+  const textColor = '#555';
 
   const datasets = points.map((p, i) => ({
     label: p.name,
     data: [{
       x: p.params,
       y: p.elo,
+      params_label: p.params_label || (p.params + 'B'),
       elo_low: p.elo_low,
       elo_high: p.elo_high,
       win_pct: p.win_pct,
@@ -156,7 +161,7 @@
           callbacks: {
             label: ctx => {
               const d = ctx.raw;
-              let s = `${ctx.dataset.label}: ${d.x}B, ELO ${d.y}`;
+              let s = `${ctx.dataset.label}: ${d.params_label}, ELO ${d.y}`;
               if (d.elo_low != null) s += ` (${d.elo_low}\u2013${d.elo_high})`;
               s += `, ${d.win_pct}% wins`;
               return s;

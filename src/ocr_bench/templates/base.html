@@ -19,9 +19,13 @@
 
   <script>
     document.addEventListener("keydown", function(e) {
-      // Ignore when focus is in input/select/textarea
-      var tag = document.activeElement.tagName.toLowerCase();
-      if (tag === "input" || tag === "select" || tag === "textarea") return;
+      // Never hijack browser/OS shortcuts (Cmd/Ctrl/Alt + A/B/T/R/arrows)
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      // Ignore when focus is in an editable control (guard activeElement being null)
+      var active = document.activeElement;
+      var tag = active && active.tagName ? active.tagName.toLowerCase() : "";
+      if (tag === "input" || tag === "select" || tag === "textarea" || (active && active.isContentEditable)) return;
 
       if (e.key === "ArrowLeft") {
         var prev = document.querySelector("[data-nav='prev']");
