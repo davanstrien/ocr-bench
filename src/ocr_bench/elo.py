@@ -19,15 +19,21 @@ VALID_WINNERS: frozenset[str] = frozenset({"A", "B", "tie"})
 # Weak L2 Gaussian prior on log-strengths (lambda = 0.05, sigma ~= 4.47 in
 # natural log-odds, ~777 Elo SD). Makes the objective strictly convex with a
 # unique zero-centered minimum so 100%-win/loss models and bootstrap replicates
-# stay finite without poisoning unrelated models' CIs, while barely shifting
-# well-identified ratings (<1 Elo on typical boards).
+# stay finite without poisoning unrelated models' CIs, while shifting ratings by
+# <1 Elo on boards of 50+ pages (with modest shrinkage on smaller lopsided boards).
 BT_PRIOR_STRENGTH: float = 0.05
 _ELO_SCALE: float = 400.0 / math.log(10.0)
 
-# Swap judge references like "Output A"/"Output B" or "Model A"/"Model B" when
-# canonicalising swapped reasons. Deliberately requires uppercase A/B and a
-# preceding label noun so English articles ("output a clean line") are untouched.
-_REASON_AB_RE = re.compile(r"\b((?i:output|model|option|ocr|transcription)\s+)([AB])\b")
+# Swap "Output A"/"Output B" references (and paired phrasing like
+# "Output A and B" / "Outputs A vs B") when canonicalising swapped reasons.
+# Scoped to "output(s)" + uppercase A/B so prose ("output a clean line",
+# "outputs A instead of 4") and font names ("OCR A typeface") stay untouched.
+_REASON_OUTPUT_RE = re.compile(
+    r"\b(?:"
+    r"((?i:outputs?)\s+)([AB])(\s+(?:and|or|vs\.?|versus|&)\s+)([AB])"
+    r"|((?i:output)\s+)([AB])"
+    r")\b"
+)
 
 Winner = Literal["A", "B", "tie"]
 ShownFirst = Literal["A", "B", ""]
@@ -133,12 +139,22 @@ def _unswap_winner(winner: Winner, swapped: bool) -> Winner:
     return winner
 
 
+def _flip_ab(letter: str) -> str:
+    return "B" if letter == "A" else "A"
+
+
 def _swap_reason_ab(reason: str) -> str:
-    """Flip A/B label references in a judge reason when display order was swapped."""
-    return _REASON_AB_RE.sub(
-        lambda m: f"{m.group(1)}{'B' if m.group(2) == 'A' else 'A'}",
-        reason,
-    )
+    """Flip Output A/B references in a judge reason when display order was swapped."""
+
+    def _replace(match: re.Match[str]) -> str:
+        if match.group(1) is not None:
+            return (
+                f"{match.group(1)}{_flip_ab(match.group(2))}"
+                f"{match.group(3)}{_flip_ab(match.group(4))}"
+            )
+        return f"{match.group(5)}{_flip_ab(match.group(6))}"
+
+    return _REASON_OUTPUT_RE.sub(_replace, reason)
 
 
 def rankable_together(models: list[str], comparisons: list[ComparisonResult]) -> bool:
@@ -155,7 +171,9 @@ def rankable_together(models: list[str], comparisons: list[ComparisonResult]) ->
     beat: dict[str, set[str]] = {model: set() for model in models}
     beaten_by: dict[str, set[str]] = {model: set() for model in models}
     for c in comparisons:
-        if c.model_a not in beat or c.model_b not in beat or c.model_a == c.model_b:
+        if c.model_a == c.model_b:
+            raise ValueError(f"Self-comparison for model {c.model_a!r}")
+        if c.model_a not in beat or c.model_b not in beat:
             continue
         winner = _unswap_winner(c.winner, c.swapped)
         if winner in ("A", "tie"):

@@ -156,8 +156,8 @@ MIN_DISTINCT_ALNUM = 4
 
 N_BOOTSTRAP = 1000
 METHOD = (
-    "Bradley-Terry MLE; page-level bootstrap (1000 resamples, seed 42) for the 95% CIs "
-    "and, from paired rating differences, the rank ranges"
+    "Regularized Bradley-Terry (L2 prior); page-level bootstrap (1000 resamples, seed 42) "
+    "for the 95% CIs and, from paired rating differences, the rank ranges"
 )
 # Ratings are rounded to integers, so a refit can differ by one at a .5 boundary.
 ELO_TOLERANCE = 1
@@ -431,8 +431,9 @@ def check_board_matches(board: Leaderboard, leaderboard: list[dict], results_rep
         ):
             raise ShareError(
                 f"The leaderboard of {results_repo} does not match its comparisons "
-                f"({model}). A judge run probably stopped after a checkpoint. Run judge "
-                "again to completion, then share."
+                f"({model}). A judge run may have stopped after a checkpoint, or the "
+                "board was fit with an older ocr-bench rating version. Run judge "
+                "again to refit the leaderboard, then share."
             )
 
 
@@ -1253,9 +1254,9 @@ def plan_share(
         raise ShareError(
             "The comparisons cannot rank every leaderboard model against every other: "
             "two groups of models were never compared, or one model won (or lost) "
-            "every comparison. Bradley-Terry gives no finite rating then, so share "
-            "publishes no board. Judge the missing pairs, or leave such a model out "
-            "with judge --configs."
+            "every comparison. The data alone does not identify those ratings "
+            "(they would depend on the prior), so share publishes no board. Judge "
+            "the missing pairs, or leave such a model out with judge --configs."
         )
 
     board = compute_elo(comparisons, models, n_bootstrap=N_BOOTSTRAP)

@@ -816,17 +816,17 @@ class TestStabilityAndValidation:
             == "Output B is cleaner than Output A; output B kept a header."
         )
         assert (
-            _swap_reason_ab("Model A misses a line; Model B and Transcription B agree.")
-            == "Model B misses a line; Model A and Transcription A agree."
+            _swap_reason_ab("Output A and B both miss the header; Outputs A vs B tie.")
+            == "Output B and A both miss the header; Outputs B vs A tie."
         )
-        assert (
-            _swap_reason_ab("OCR A beats Option B, while outputting a clean line.")
-            == "OCR B beats Option A, while outputting a clean line."
-        )
-        # Indefinite article "a" after "output" is not a label.
+        # Prose articles, verbs, and font names like OCR A must stay untouched.
         assert _swap_reason_ab("Both output a clean transcription.") == (
             "Both output a clean transcription."
         )
+        assert _swap_reason_ab("The model outputs A instead of 4.") == (
+            "The model outputs A instead of 4."
+        )
+        assert _swap_reason_ab("Uses the OCR A typeface.") == "Uses the OCR A typeface."
 
     def test_compute_elo_swaps_reason_in_comparison_log(self):
         results = [
@@ -835,13 +835,15 @@ class TestStabilityAndValidation:
                 model_a="alpha",
                 model_b="beta",
                 winner="A",
-                reason="Model A captures all headers, unlike Output B.",
+                reason="Output A captures all headers, unlike Output B.",
                 swapped=True,
             ),
         ]
         board = compute_elo(results, ["alpha", "beta"], n_bootstrap=0)
         assert board.comparison_log[0]["winner"] == "B"
-        assert board.comparison_log[0]["reason"] == "Model B captures all headers, unlike Output A."
+        assert (
+            board.comparison_log[0]["reason"] == "Output B captures all headers, unlike Output A."
+        )
 
 
 class TestRankableTogether:
@@ -881,3 +883,7 @@ class TestRankableTogether:
     def test_fewer_than_two_models_returns_false(self):
         assert rankable_together([], []) is False
         assert rankable_together(["only"], []) is False
+
+    def test_self_comparison_raises(self):
+        with pytest.raises(ValueError, match="Self-comparison"):
+            rankable_together(["a", "b"], [ComparisonResult(0, "a", "a", "A")])
