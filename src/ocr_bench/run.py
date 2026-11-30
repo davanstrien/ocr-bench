@@ -35,6 +35,11 @@ class ModelConfig:
     env: dict[str, str] | None = None
 
 
+# Pinned revision of uv-scripts/ocr recipes. Bump this single constant when
+# upgrading recipes so runs do not silently drift with floating `main`.
+UV_SCRIPTS_OCR_REV = "bfc76153d052fe8740ccd06691e48651e250a635"
+_UV_SCRIPTS_OCR_BASE = f"https://huggingface.co/datasets/uv-scripts/ocr/raw/{UV_SCRIPTS_OCR_REV}"
+
 # Image-mode invocation for models needing prebuilt CUDA kernels (Qwen3.5 /
 # flashinfer). The default uv-script image has no ``nvcc`` so flashinfer's JIT
 # compile fails at vLLM warmup; the vllm/vllm-openai image ships them prebuilt.
@@ -47,63 +52,63 @@ _VLLM_OPENAI_ENV = {"PYTHONPATH": "/usr/local/lib/python3.12/dist-packages"}
 
 MODEL_REGISTRY: dict[str, ModelConfig] = {
     "falcon-ocr": ModelConfig(
-        script="https://huggingface.co/datasets/uv-scripts/ocr/raw/main/falcon-ocr.py",
+        script=f"{_UV_SCRIPTS_OCR_BASE}/falcon-ocr.py",
         model_id="tiiuae/Falcon-OCR",
         size="0.3B",
         default_flavor="l4x1",
     ),
     "glm-ocr": ModelConfig(
-        script="https://huggingface.co/datasets/uv-scripts/ocr/raw/main/glm-ocr.py",
+        script=f"{_UV_SCRIPTS_OCR_BASE}/glm-ocr.py",
         model_id="zai-org/GLM-OCR",
         size="0.9B",
         default_flavor="l4x1",
     ),
     "deepseek-ocr": ModelConfig(
-        script="https://huggingface.co/datasets/uv-scripts/ocr/raw/main/deepseek-ocr-vllm.py",
+        script=f"{_UV_SCRIPTS_OCR_BASE}/deepseek-ocr-vllm.py",
         model_id="deepseek-ai/DeepSeek-OCR",
         size="4B",
         default_flavor="l4x1",
         default_args=["--prompt-mode", "free"],
     ),
     "lighton-ocr-2": ModelConfig(
-        script="https://huggingface.co/datasets/uv-scripts/ocr/raw/main/lighton-ocr2.py",
+        script=f"{_UV_SCRIPTS_OCR_BASE}/lighton-ocr2.py",
         model_id="lightonai/LightOnOCR-2-1B",
         size="1B",
         default_flavor="a100-large",
     ),
     "ovis-ocr2": ModelConfig(
-        script="https://huggingface.co/datasets/uv-scripts/ocr/raw/main/ovis-ocr2.py",
+        script=f"{_UV_SCRIPTS_OCR_BASE}/ovis-ocr2.py",
         model_id="ATH-MaaS/OvisOCR2",
         size="0.9B",
         default_flavor="l4x1",
     ),
     "dots-ocr": ModelConfig(
-        script="https://huggingface.co/datasets/uv-scripts/ocr/raw/main/dots-ocr.py",
+        script=f"{_UV_SCRIPTS_OCR_BASE}/dots-ocr.py",
         model_id="rednote-hilab/dots.ocr",
         size="1.7B",
         default_flavor="l4x1",
     ),
     "firered-ocr": ModelConfig(
-        script="https://huggingface.co/datasets/uv-scripts/ocr/raw/main/firered-ocr.py",
+        script=f"{_UV_SCRIPTS_OCR_BASE}/firered-ocr.py",
         model_id="FireRedTeam/FireRed-OCR",
         size="2.1B",
         default_flavor="l4x1",
     ),
     "qianfan-ocr": ModelConfig(
-        script="https://huggingface.co/datasets/uv-scripts/ocr/raw/main/qianfan-ocr.py",
+        script=f"{_UV_SCRIPTS_OCR_BASE}/qianfan-ocr.py",
         model_id="baidu/Qianfan-OCR",
         size="4.7B",
         default_flavor="l4x1",
     ),
     "dots-mocr": ModelConfig(
-        script="https://huggingface.co/datasets/uv-scripts/ocr/raw/main/dots-mocr.py",
+        script=f"{_UV_SCRIPTS_OCR_BASE}/dots-mocr.py",
         model_id="rednote-hilab/dots.mocr",
         size="3B",
         default_flavor="l4x1",
     ),
     # Image-mode models (Qwen3.5 / flashinfer) — need the vllm/vllm-openai image.
     "nuextract3": ModelConfig(
-        script="https://huggingface.co/datasets/uv-scripts/ocr/raw/main/nuextract3.py",
+        script=f"{_UV_SCRIPTS_OCR_BASE}/nuextract3.py",
         model_id="numind/NuExtract3",
         size="4B",
         default_flavor="a100-large",
@@ -112,7 +117,7 @@ MODEL_REGISTRY: dict[str, ModelConfig] = {
         env=_VLLM_OPENAI_ENV,
     ),
     "paddleocr-vl-1.6": ModelConfig(
-        script="https://huggingface.co/datasets/uv-scripts/ocr/raw/main/paddleocr-vl-1.6.py",
+        script=f"{_UV_SCRIPTS_OCR_BASE}/paddleocr-vl-1.6.py",
         model_id="PaddlePaddle/PaddleOCR-VL-1.6",
         size="0.9B",
         default_flavor="a100-large",
@@ -121,7 +126,7 @@ MODEL_REGISTRY: dict[str, ModelConfig] = {
         env=_VLLM_OPENAI_ENV,
     ),
     "deepseek-ocr-2": ModelConfig(
-        script="https://huggingface.co/datasets/uv-scripts/ocr/raw/main/deepseek-ocr2-vllm.py",
+        script=f"{_UV_SCRIPTS_OCR_BASE}/deepseek-ocr2-vllm.py",
         model_id="deepseek-ai/DeepSeek-OCR-2",
         size="3.4B",
         default_flavor="l4x1",
@@ -135,7 +140,7 @@ MODEL_REGISTRY: dict[str, ModelConfig] = {
         env=_VLLM_OPENAI_ENV,
     ),
     "unlimited-ocr": ModelConfig(
-        script="https://huggingface.co/datasets/uv-scripts/ocr/raw/main/unlimited-ocr-vllm.py",
+        script=f"{_UV_SCRIPTS_OCR_BASE}/unlimited-ocr-vllm.py",
         model_id="baidu/Unlimited-OCR",
         size="3.3B",
         default_flavor="l4x1",
@@ -148,20 +153,20 @@ MODEL_REGISTRY: dict[str, ModelConfig] = {
         env=_VLLM_OPENAI_ENV,
     ),
     "olmocr-2": ModelConfig(
-        script="https://huggingface.co/datasets/uv-scripts/ocr/raw/main/olmocr2-vllm.py",
+        script=f"{_UV_SCRIPTS_OCR_BASE}/olmocr2-vllm.py",
         model_id="allenai/olmOCR-2-7B-1025-FP8",
         size="8.3B",
         default_flavor="l4x1",
     ),
     # Classical (non-VLM) baselines
     "tesseract": ModelConfig(
-        script="https://huggingface.co/datasets/uv-scripts/ocr/raw/main/tesseract-ocr.py",
+        script=f"{_UV_SCRIPTS_OCR_BASE}/tesseract-ocr.py",
         model_id="tesseract-5",
         size="n/a",
         default_flavor="cpu-upgrade",
     ),
     "pp-ocrv6": ModelConfig(
-        script="https://huggingface.co/datasets/uv-scripts/ocr/raw/main/pp-ocrv6.py",
+        script=f"{_UV_SCRIPTS_OCR_BASE}/pp-ocrv6.py",
         model_id="PaddlePaddle/PP-OCRv6_medium",
         size="34.5M",
         default_flavor="t4-small",
@@ -211,7 +216,10 @@ def parse_hf_jobs_header(script_text: str) -> dict[str, Any]:
         return {}
     lines = blocks[0].group("content").splitlines(keepends=True)
     toml_text = "".join(line[2:] if line.startswith("# ") else line[1:] for line in lines)
-    table = tomllib.loads(toml_text).get("tool", {}).get("hf-jobs", {})
+    tool = tomllib.loads(toml_text).get("tool")
+    if not isinstance(tool, dict):
+        return {}
+    table = tool.get("hf-jobs")
     return table if isinstance(table, dict) else {}
 
 
@@ -259,13 +267,27 @@ def launch_settings(
         if config.env:
             settings["env"] = dict(config.env)
         return settings
-    header = header or {}
-    if header.get("image"):
-        settings["image"] = header["image"]
-    python = config.python or header.get("python")
+    header = header if isinstance(header, dict) else {}
+    image = header.get("image")
+    if isinstance(image, str) and image:
+        settings["image"] = image
+    header_python = header.get("python")
+    python = config.python or (
+        header_python if isinstance(header_python, str) and header_python else None
+    )
     if python:
         settings["python"] = python
-    env = {**dict(header.get("env") or {}), **(config.env or {})}
+    raw_header_env = header.get("env")
+    if isinstance(raw_header_env, dict):
+        header_env = {str(k): str(v) for k, v in raw_header_env.items()}
+    else:
+        if raw_header_env is not None:
+            logger.warning(
+                "invalid_hf_jobs_header_env",
+                env_type=type(raw_header_env).__name__,
+            )
+        header_env = {}
+    env = {**header_env, **(config.env or {})}
     if env:
         settings["env"] = env
     return settings
@@ -308,11 +330,20 @@ def build_script_args(
         args += ["--max-samples", str(max_samples)]
     if shuffle:
         args.append("--shuffle")
-    if seed != 42:
-        args += ["--seed", str(seed)]
+    args += ["--seed", str(seed)]
     if extra_args:
         args += extra_args
     return args
+
+
+def _resolve_api_token(api: HfApi) -> str | None:
+    """Resolve the HF token from ``api.token`` without leaking an ambient token on opt-out."""
+    api_token = getattr(api, "token", None)
+    if api_token is False:
+        return None
+    if isinstance(api_token, str) and api_token:
+        return api_token
+    return get_token()
 
 
 def launch_ocr_jobs(
@@ -326,17 +357,27 @@ def launch_ocr_jobs(
     seed: int = 42,
     flavor_override: str | None = None,
     timeout: str = "4h",
+    private: bool = False,
+    allow_public: bool = False,
+    ensure_visibility: bool = True,
     api: HfApi | None = None,
 ) -> list[JobRun]:
     """Launch HF Jobs for each model. Returns list of JobRun tracking objects."""
+    if private and allow_public:
+        raise ValueError("private and allow_public cannot both be True.")
+
     if api is None:
         api = HfApi()
 
-    token = get_token()
+    token = _resolve_api_token(api)
     if not token:
         raise RuntimeError("No HF token found. Log in with `hf auth login` or set HF_TOKEN.")
 
-    selected = models or DEFAULT_MODELS
+    raw_selected = models or DEFAULT_MODELS
+    selected = list(dict.fromkeys(raw_selected))
+    if len(selected) < len(raw_selected):
+        logger.warning("duplicate_models_ignored", requested=raw_selected, selected=selected)
+
     for slug in selected:
         if slug not in MODEL_REGISTRY:
             raise ValueError(
@@ -349,6 +390,17 @@ def launch_ocr_jobs(
     for slug in selected:
         settings_by_slug[slug] = resolve_launch_settings(
             MODEL_REGISTRY[slug], flavor_override=flavor_override
+        )
+
+    if ensure_visibility:
+        from ocr_bench.publish import ensure_dataset_repo
+
+        ensure_dataset_repo(
+            output_repo,
+            private=private,
+            allow_public=allow_public,
+            source_repo=input_dataset,
+            api=api,
         )
 
     jobs: list[JobRun] = []
@@ -386,16 +438,28 @@ def launch_ocr_jobs(
     return jobs
 
 
-_TERMINAL_STAGES = frozenset({"COMPLETED", "ERROR", "CANCELED", "DELETED"})
+_TERMINAL_STAGES = frozenset(
+    {
+        "COMPLETED",
+        "ERROR",
+        "FAILED",
+        "CANCELED",
+        "CANCELLED",
+        "DELETED",
+        "STOPPED",
+        "TIMED_OUT",
+        "TIMEOUT",
+    }
+)
 
 
 def failed_jobs(jobs: list[JobRun]) -> list[JobRun]:
     """Return the jobs that did not finish in the COMPLETED state.
 
     ``poll_jobs`` records the terminal stage lowercased ("completed", "error",
-    "canceled", "deleted"); anything other than "completed" is a failure. A
-    still-"running" job (one that was never polled) also counts as not
-    completed.
+    "failed", "canceled", "cancelled", "deleted", "stopped", "timed_out",
+    "timeout"); anything other than "completed" is a failure. A still-"running"
+    job (one that was never polled) also counts as not completed.
     """
     return [j for j in jobs if j.status != "completed"]
 
@@ -404,20 +468,50 @@ def poll_jobs(
     jobs: list[JobRun],
     *,
     interval: int = 30,
+    max_consecutive_errors: int = 5,
     api: HfApi | None = None,
 ) -> list[JobRun]:
-    """Poll until all jobs complete or fail. Updates status in-place and returns the list."""
+    """Poll until all jobs complete or fail. Updates status in-place and returns the list.
+
+    Retries transient ``api.inspect_job`` errors with exponential backoff up to
+    ``max_consecutive_errors`` consecutive failures per job before raising.
+    """
+    if max_consecutive_errors < 1:
+        raise ValueError("max_consecutive_errors must be at least 1.")
     if api is None:
         api = HfApi()
 
     pending = {j.job_id: j for j in jobs if j.status == "running"}
+    consecutive_errors: dict[str, int] = {job_id: 0 for job_id in pending}
 
     while pending:
-        time.sleep(interval)
+        max_err = max((consecutive_errors.get(job_id, 0) for job_id in pending), default=0)
+        sleep_seconds = (
+            min(interval * (2 ** min(max_err, 4)), max(interval, 300)) if max_err else interval
+        )
+        time.sleep(sleep_seconds)
         still_running: dict[str, JobRun] = {}
         for job_id, job_run in pending.items():
-            info = api.inspect_job(job_id=job_id)
-            stage = info.status.stage
+            try:
+                info = api.inspect_job(job_id=job_id)
+            except Exception as exc:
+                attempts = consecutive_errors.get(job_id, 0) + 1
+                consecutive_errors[job_id] = attempts
+                if attempts >= max_consecutive_errors:
+                    raise
+                logger.warning(
+                    "inspect_job_failed",
+                    model=job_run.model_slug,
+                    job_id=job_id,
+                    attempt=attempts,
+                    max_attempts=max_consecutive_errors,
+                    error=str(exc),
+                )
+                still_running[job_id] = job_run
+                continue
+
+            consecutive_errors[job_id] = 0
+            stage = str(info.status.stage).strip().upper()
             if stage in _TERMINAL_STAGES:
                 job_run.status = stage.lower()
                 logger.info("job_finished", model=job_run.model_slug, status=job_run.status)

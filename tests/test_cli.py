@@ -456,6 +456,7 @@ def _screen_report() -> ScreenReport:
         models=models,
         rows=10,
         max_ocr_text_len=2500,
+        unflagged_p95=3100,
         longest_unflagged=3100,
         unflagged_outputs=19,
         unflagged_over_cap=4,

@@ -37,6 +37,7 @@ import re
 import statistics
 import zlib
 from dataclasses import asdict, dataclass, field
+from decimal import Decimal
 
 from rapidfuzz.distance import Levenshtein
 from rapidfuzz.process import cdist
@@ -60,10 +61,11 @@ CHAR_RUN = re.compile(r"(\S)\1{" + str(CHAR_RUN_LENGTH - 1) + ",}")
 # tables, the longest such run in a real transcription was 23 numbers. Counting
 # loops had runs of 100 or more.
 COUNTING_RUN = 50
-NUMBER = re.compile(r"\d+")
+NUMBER = re.compile(r"\d+(?:\.\d+)?")
 # A digit string longer than this is not read as a number. It ends a counting
-# run (and int() refuses digit strings over 4,300 characters).
+# run (and int()/Decimal() refuse or slow down on giant digit strings).
 MAX_NUMBER_DIGITS = 9
+_HORIZONTAL_SPACE = re.compile(r"[ \t]+")
 
 LONG_RATIO = 5.0
 # Floor for the others' median in the length ratio, so that a page where the
@@ -102,11 +104,13 @@ THRESHOLDS = {
 
 def visible_chars(text: str) -> int:
     """Count the characters that are not whitespace."""
-    return sum(1 for ch in text if not ch.isspace())
+    return len("".join(text.split()))
 
 
 def _compression_ratio(text: str) -> float:
-    data = text.encode()
+    # Collapse horizontal padding so legitimate fixed-width Markdown tables do
+    # not compress like repetitive text loops.
+    data = _HORIZONTAL_SPACE.sub(" ", text).encode()
     if not data:
         return 1.0
     return len(zlib.compress(data, 9)) / len(data)
@@ -118,39 +122,45 @@ def _gap_text(text: str) -> str:
 
 
 def longest_counting_run(text: str) -> int:
-    """Return the length of the longest run of numbers that count up by one with the same gap.
+    """Return the length of the longest monotonic constant-step number run with the same gap.
 
-    The numbers are the digit strings in ``text``, read from left to right, so
-    ``1.10`` is the number 1 then the number 10. In a run, each number is one
-    more than the number before it, and the text between each number and the
-    next (the gap) is the same, after whitespace is collapsed. So the lines
-    ``- 7``, ``- 8``, ``- 9`` and the text ``7. 8. 9.`` are runs of 3, but
-    ``7. Abbott``, ``8. Baker``, ``9. Carter`` is not: its gaps differ. A
-    digit string longer than MAX_NUMBER_DIGITS ends the run.
+    Numbers are integer or decimal tokens (``\\d+(?:\\.\\d+)?``) read from left
+    to right. In a run, consecutive numbers change by the same non-zero step
+    (for example ``+1``, ``+10``, ``+0.5``, or ``-1``) and the text between each
+    number and the next (the gap) is the same after whitespace is collapsed. So
+    ``- 7\\n- 8\\n- 9``, ``1.0\\n2.0\\n3.0``, ``- 10\\n- 20\\n- 30``, and
+    ``1000\\n999\\n998`` are runs of 3, while ``7. Abbott\\n8. Baker\\n9. Carter``
+    has different gaps. A number with more than MAX_NUMBER_DIGITS digits ends the
+    run.
     """
     longest = 0
     run = 0
+    step: Decimal | None = None
     gap: str | None = None  # the gap of the current run, once it has two numbers
-    previous: int | None = None
+    previous: Decimal | None = None
     previous_end = 0
     for match in NUMBER.finditer(text):
-        digits = match.group()
-        if len(digits) > MAX_NUMBER_DIGITS:
+        token = match.group()
+        if len(token) > MAX_NUMBER_DIGITS + (1 if "." in token else 0):
             run = 0
+            step = None
             gap = None
             previous = None
             continue
-        number = int(digits)
+        number = Decimal(token)
         this_gap = _gap_text(text[previous_end : match.start()])
-        if previous is not None and number == previous + 1:
-            if run >= 2 and this_gap == gap:
+        diff = number - previous if previous is not None else None
+        if diff is not None and diff != 0:
+            if run >= 2 and diff == step and this_gap == gap:
                 run += 1
             else:
-                # Counts up, but the gap is new: a run starts at the number before.
+                # Constant step or gap changed: a new run starts at the number before.
                 run = 2
+                step = diff
                 gap = this_gap
         else:
             run = 1
+            step = None
             gap = None
         previous = number
         previous_end = match.end()
@@ -184,7 +194,7 @@ def loop_kind(text: str) -> str | None:
 
 def _peer_text(text: str) -> str:
     """Text for the peer similarity: case-folded, whitespace collapsed, capped."""
-    return " ".join(text.casefold().split())[:PEER_MAX_CHARS]
+    return " ".join(text[: PEER_MAX_CHARS * 2].casefold().split())[:PEER_MAX_CHARS]
 
 
 @dataclass
@@ -269,10 +279,10 @@ class ScreenReport:
 
     @property
     def suggested_max_ocr_text_len(self) -> int | None:
-        """A cap that fits every unflagged output, or None if the current cap does."""
-        if self.longest_unflagged <= self.max_ocr_text_len:
+        """A cap that fits 95% of unflagged outputs, or None if the current cap does."""
+        if self.unflagged_p95 <= self.max_ocr_text_len:
             return None
-        return math.ceil(self.longest_unflagged / CAP_STEP) * CAP_STEP
+        return math.ceil(self.unflagged_p95 / CAP_STEP) * CAP_STEP
 
     def to_dict(self) -> dict:
         return {
@@ -348,7 +358,9 @@ def screen_outputs(
         text_page = False
         if checked:
             near_empty = sum(1 for name in page_names if visible[name] < NEAR_EMPTY_CHARS)
-            with_text = sum(1 for name in page_names if visible[name] >= TEXT_PAGE_CHARS)
+            with_text = sum(
+                1 for name in page_names if loops[name] is None and visible[name] >= TEXT_PAGE_CHARS
+            )
             blank_page = near_empty * 2 > len(page_names)
             text_page = with_text * 2 > len(page_names)
 
@@ -357,7 +369,7 @@ def screen_outputs(
         peer_names = [name for name in page_names if loops[name] is None]
         if len(peer_names) >= MIN_MODELS:
             docs = [_peer_text(page[name]) for name in peer_names]
-            matrix = cdist(docs, docs, scorer=Levenshtein.normalized_similarity, workers=-1)
+            matrix = cdist(docs, docs, scorer=Levenshtein.normalized_similarity, workers=1)
             for i, name in enumerate(peer_names):
                 scores = [float(matrix[i][j]) for j in range(len(peer_names)) if j != i]
                 similarity[name] = statistics.median(scores)
@@ -379,12 +391,14 @@ def screen_outputs(
             others_median: float | None = None
             if checked:
                 result.checked_pages += 1
-                others_median = statistics.median(
-                    visible[other] for other in page_names if other != name
-                )
-                if visible[name] > LONG_RATIO * max(others_median, LONG_MIN_PEER_CHARS):
-                    checks.append("long")
-                    result.long_rows.append(row)
+                other_non_loop = [
+                    visible[other] for other in page_names if other != name and loops[other] is None
+                ]
+                if other_non_loop:
+                    others_median = statistics.median(other_non_loop)
+                    if visible[name] > LONG_RATIO * max(others_median, LONG_MIN_PEER_CHARS):
+                        checks.append("long")
+                        result.long_rows.append(row)
                 if blank_page:
                     result.blank_pages += 1
                     if visible[name] >= TEXT_ON_BLANK_CHARS:

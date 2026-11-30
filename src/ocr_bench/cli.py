@@ -2005,6 +2005,8 @@ def cmd_run(args: argparse.Namespace) -> list[JobRun]:
         seed=args.seed,
         flavor_override=args.flavor,
         timeout=args.timeout,
+        private=args.private,
+        allow_public=args.public,
     )
 
     console.print(f"\n[green]{len(jobs)} jobs launched.[/green]")
