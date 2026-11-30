@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from datasets import Dataset
 from datasets import Image as HFImage
+from datasets.data_files import EmptyDatasetError
 from datasets.exceptions import DataFilesNotFoundError
 from huggingface_hub.errors import GatedRepoError, HfHubHTTPError, RepositoryNotFoundError
 from PIL import Image
@@ -572,6 +573,38 @@ class TestDiscoverPrConfigs:
         assert names == ["cfg_b"]
         assert revisions == {"cfg_b": "refs/pr/2"}
 
+    def test_logs_warning_when_author_lookups_fail_non_404(self):
+        api = MagicMock()
+        api.whoami.side_effect = RuntimeError("token expired")
+        api.list_organization_members.side_effect = HfHubHTTPError(
+            "503 unavailable",
+            response=SimpleNamespace(status_code=503, headers={}, request=None),
+        )
+        api.get_repo_discussions.return_value = [
+            self._make_disc(1, "Teammate [cfg_a]", author="teammate"),
+        ]
+        with patch("ocr_bench.dataset.logger") as mock_logger:
+            names, _ = discover_pr_configs("org/ds", api=api)
+        assert names == []
+        warn_events = [call.args[0] for call in mock_logger.warning.call_args_list]
+        assert "pr_author_whoami_failed" in warn_events
+        assert "pr_author_org_members_failed" in warn_events
+
+    def test_user_namespace_404_on_org_members_does_not_warn(self):
+        api = MagicMock()
+        api.whoami.return_value = {"name": "other-user"}
+        api.list_organization_members.side_effect = HfHubHTTPError(
+            "404 not an org",
+            response=SimpleNamespace(status_code=404, headers={}, request=None),
+        )
+        api.get_repo_discussions.return_value = [
+            self._make_disc(1, "Stranger [cfg_a]", author="stranger"),
+        ]
+        with patch("ocr_bench.dataset.logger") as mock_logger:
+            discover_pr_configs("alice/ds", api=api)
+        warn_events = [call.args[0] for call in mock_logger.warning.call_args_list]
+        assert "pr_author_org_members_failed" not in warn_events
+
 
 # ---------------------------------------------------------------------------
 # discover_configs (main branch)
@@ -599,6 +632,7 @@ class TestDiscoverConfigs:
                 "not found", response=SimpleNamespace(status_code=404, headers={}, request=None)
             ),
             DataFilesNotFoundError("no data files"),
+            EmptyDatasetError("no data files on main"),
             ValueError("no configs"),
         ],
     )

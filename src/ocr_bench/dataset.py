@@ -13,6 +13,7 @@ from typing import Any, Literal
 
 import structlog
 from datasets import Dataset, Image, Value, get_dataset_config_names, load_dataset
+from datasets.data_files import EmptyDatasetError
 from datasets.exceptions import DataFilesNotFoundError, DatasetNotFoundError
 from huggingface_hub import HfApi
 from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
@@ -527,16 +528,25 @@ def discover_pr_configs(
                     name = who.get("name")
                     if isinstance(name, str) and name:
                         extra.add(name)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("pr_author_whoami_failed", repo_id=repo_id, error=str(exc))
             if owner:
                 try:
                     for member in api.list_organization_members(owner):
                         username = getattr(member, "username", None)
                         if isinstance(username, str) and username:
                             extra.add(username)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    status = getattr(getattr(exc, "response", None), "status_code", None)
+                    if status == 404:
+                        logger.debug("pr_author_owner_not_org", repo_id=repo_id, owner=owner)
+                    else:
+                        logger.warning(
+                            "pr_author_org_members_failed",
+                            repo_id=repo_id,
+                            owner=owner,
+                            error=str(exc),
+                        )
             resolved_extra_authors = extra
         return author in resolved_extra_authors
 
@@ -610,6 +620,7 @@ def discover_configs(repo_id: str) -> list[str]:
         RepositoryNotFoundError,
         DataFilesNotFoundError,
         DatasetNotFoundError,
+        EmptyDatasetError,
         ValueError,
     ) as exc:
         logger.info("no_configs_on_main", repo=repo_id, reason=str(exc))

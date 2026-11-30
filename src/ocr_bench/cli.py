@@ -2516,12 +2516,26 @@ def _print_screen(screen: ScreenReport) -> None:
     )
     suggested = screen.suggested_max_ocr_text_len
     if suggested is None:
-        console.print(f"Text cap: --max-ocr-text-len {screen.max_ocr_text_len} fits all of them.")
+        if screen.unflagged_over_cap == 0:
+            console.print(
+                f"Text cap: --max-ocr-text-len {screen.max_ocr_text_len} fits all of them."
+            )
+        else:
+            console.print(
+                f"Text cap: --max-ocr-text-len {screen.max_ocr_text_len} fits at least 95% of "
+                f"them ({screen.unflagged_over_cap} longer, up to {screen.longest_unflagged} "
+                "characters)."
+            )
     else:
+        coverage = (
+            "fits them all"
+            if suggested >= screen.longest_unflagged
+            else "fits at least 95% of them"
+        )
         console.print(
             f"[yellow]Text cap:[/yellow] --max-ocr-text-len {screen.max_ocr_text_len} "
             f"truncates {screen.unflagged_over_cap} of them. --max-ocr-text-len "
-            f"{suggested} fits them all; a higher cap makes each judge call longer."
+            f"{suggested} {coverage}; a higher cap makes each judge call longer."
         )
 
 
