@@ -104,16 +104,21 @@ _DEFAULT_PROMPT = """\
 You are an expert OCR quality evaluator. You are given a document image and \
 TWO OCR outputs (A and B) extracted from that same image.
 
-Compare them and decide which extraction is better overall.
+Inspect the image directly to verify both outputs against what is actually printed \
+or written on the page. Do not assume that more fluent, cleaner, or modernized text \
+is better — check numbers, spellings, abbreviations, and completeness against the \
+image before deciding which extraction is better overall.
 
 Evaluation criteria (in priority order):
 
-1. Faithfulness: The output must ONLY contain text actually visible in the document. \
+1. Faithfulness: The output must ONLY contain text actually visible in the document, \
+preserving visible words, spellings, abbreviations, and numbers as printed or written. \
 Hallucinating text that is not in the image (garbled strings, repeated tokens, \
-nonsensical output) is the most serious error. Added commentary or notes \
-(e.g. "it appears the text says...") is also an error, but less severe than \
-hallucination. If a page is blank or has minimal text, saying so is acceptable — \
-fabricating content is always worse.
+nonsensical output) is the most serious error. Silently rewriting, modernizing, or \
+altering visible words, abbreviations, or numbers is also a faithfulness error. Added \
+commentary or notes (e.g. "it appears the text says...") is also an error, but less \
+severe than hallucination. If a page is blank or has minimal text, saying so is \
+acceptable — fabricating content is always worse.
 
 2. Completeness: ALL visible text must be captured — headers, footers, marginalia, \
 stamps, handwritten notes. Missing any section of text is a significant penalty.
@@ -132,33 +137,39 @@ If both outputs capture the same text with similar accuracy, respond with "tie".
 Only pick a winner when there is a clear quality difference.
 
 Output A:
----
+<output_a>
 {ocr_text_a}
----
+</output_a>
 
 Output B:
----
+<output_b>
 {ocr_text_b}
----
+</output_b>
 
 Respond with JSON only (no markdown fences, no extra text):
-{{"winner": "A", "reason": "brief explanation"}}
-Use "A", "B", or "tie" for the winner field."""
+{{"reason": "brief image-grounded explanation", "winner": "A"}}
+In "reason", cite concrete visual differences verified against the image before \
+stating the verdict. Use "A", "B", or "tie" for the winner field."""
 
 _TABLE_FIDELITY_PROMPT = """\
 You are an expert OCR quality evaluator. You are given a document image and \
 TWO OCR outputs (A and B) extracted from that same image.
 
-Compare them and decide which extraction is better overall.
+Inspect the image directly to verify both outputs against what is actually printed \
+or written on the page. Do not assume that more fluent, cleaner, or modernized text \
+is better — check numbers, spellings, abbreviations, and completeness against the \
+image before deciding which extraction is better overall.
 
 Evaluation criteria (in priority order):
 
-1. Faithfulness: The output must ONLY contain text actually visible in the document. \
+1. Faithfulness: The output must ONLY contain text actually visible in the document, \
+preserving visible words, spellings, abbreviations, and numbers as printed or written. \
 Hallucinating text that is not in the image (garbled strings, repeated tokens, \
-nonsensical output) is the most serious error. Added commentary or notes \
-(e.g. "it appears the text says...") is also an error, but less severe than \
-hallucination. If a page is blank or has minimal text, saying so is acceptable — \
-fabricating content is always worse.
+nonsensical output) is the most serious error. Silently rewriting, modernizing, or \
+altering visible words, abbreviations, or numbers is also a faithfulness error. Added \
+commentary or notes (e.g. "it appears the text says...") is also an error, but less \
+severe than hallucination. If a page is blank or has minimal text, saying so is \
+acceptable — fabricating content is always worse.
 
 2. Completeness: ALL visible text must be captured — headers, footers, marginalia, \
 stamps, handwritten notes. Missing any section of text is a significant penalty.
@@ -185,18 +196,19 @@ same table structure — with similar accuracy, respond with "tie". Only pick a 
 winner when there is a clear quality difference.
 
 Output A:
----
+<output_a>
 {ocr_text_a}
----
+</output_a>
 
 Output B:
----
+<output_b>
 {ocr_text_b}
----
+</output_b>
 
 Respond with JSON only (no markdown fences, no extra text):
-{{"winner": "A", "reason": "brief explanation"}}
-Use "A", "B", or "tie" for the winner field."""
+{{"reason": "brief image-grounded explanation", "winner": "A"}}
+In "reason", cite concrete visual differences verified against the image before \
+stating the verdict. Use "A", "B", or "tie" for the winner field."""
 
 # "body-text" is the default prompt with criterion 2 changed: the main text,
 # headings, footnotes and captions must be complete, and page furniture
@@ -263,17 +275,17 @@ def validate_prompt_template(template: str) -> None:
 JUDGE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "winner": {"type": "string", "enum": ["A", "B", "tie"]},
         "reason": {"type": "string"},
+        "winner": {"type": "string", "enum": ["A", "B", "tie"]},
     },
-    "required": ["winner", "reason"],
+    "required": ["reason", "winner"],
 }
 
 # Max characters of OCR text to include per output in the prompt.
-MAX_OCR_TEXT_LENGTH = 2500
+MAX_OCR_TEXT_LENGTH = 8000
 
 # Max image dimension (longer side) before resizing.
-MAX_IMAGE_DIM = 1024
+MAX_IMAGE_DIM = 1536
 
 # Default minimum stripped-text length for a pair to be worth judging. A pair
 # where BOTH outputs fall below this is skipped — neither model produced
@@ -624,6 +636,18 @@ def _truncation_note(label: str) -> str:
 # (byte-stable) prompt constant.
 _JSON_INSTRUCTION_ANCHOR = "Respond with JSON only (no markdown fences"
 
+# Escape literal closing delimiter tags inside OCR text so hostile or unusual
+# document content cannot break out of the <output_a> / <output_b> blocks.
+_XML_CLOSING_DELIM_RE = re.compile(r"</\s*output_[ab](?:\s[^>]*)?>", re.IGNORECASE)
+
+
+def _escape_xml_delimiters(text: str) -> str:
+    """Escape literal ``</output_a>`` / ``</output_b>`` closing tags inside OCR text."""
+    return _XML_CLOSING_DELIM_RE.sub(
+        lambda m: m.group(0).replace("<", "&lt;").replace(">", "&gt;"),
+        text,
+    )
+
 
 def _apply_cap(text: str, max_len: int) -> tuple[str, bool]:
     """Truncate ``text`` to ``max_len`` chars. Returns (text, truncated).
@@ -779,8 +803,11 @@ def build_prompt(
 
     ``prompt_template`` supplies the judge rubric. When ``normalize`` is true,
     HTML is flattened before the character cap so markup verbosity cannot consume
-    the content budget. Truncation is disclosed in harness voice outside the OCR
-    output text. Returned truncation flags always refer to the original A/B order.
+    the content budget. Any literal ``</output_a>`` / ``</output_b>`` closing tags
+    inside OCR text are escaped before substitution so document text cannot break
+    out of the XML output blocks. Truncation is disclosed in harness voice outside
+    the OCR output text. Returned truncation flags always refer to the original
+    A/B order.
     """
     norm_a = normalize_for_judge(text_a) if normalize else text_a
     norm_b = normalize_for_judge(text_b) if normalize else text_b
@@ -809,7 +836,10 @@ def build_prompt(
             # appending still keeps the harness note outside both OCR values.
             template = f"{template.rstrip()}\n\n{note_block.rstrip()}"
 
-    prompt = template.format(ocr_text_a=a, ocr_text_b=b)
+    prompt = template.format(
+        ocr_text_a=_escape_xml_delimiters(a),
+        ocr_text_b=_escape_xml_delimiters(b),
+    )
     return prompt, swapped, trunc_a, trunc_b
 
 

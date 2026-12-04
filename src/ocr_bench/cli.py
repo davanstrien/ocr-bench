@@ -244,7 +244,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=MAX_IMAGE_DIM,
         help=(
             "Longer-side pixel cap for the judge image "
-            f"(default: {MAX_IMAGE_DIM}). Dense broadsheets may need 1536-2048."
+            f"(default: {MAX_IMAGE_DIM}). Dense broadsheets may need 2048."
         ),
     )
     judge.add_argument(

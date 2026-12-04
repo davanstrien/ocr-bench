@@ -45,8 +45,8 @@ class TestBuildParser:
         assert args.seed == 42
         assert args.save_results is None
         assert args.min_chars == 20
-        assert args.max_ocr_text_len == 2500
-        assert args.judge_image_dim == 1024
+        assert args.max_ocr_text_len == 8000
+        assert args.judge_image_dim == 1536
         assert args.judge_text_mode == "normalized"
 
     @pytest.mark.parametrize(
@@ -266,7 +266,7 @@ class TestAuditParser:
         assert args.dataset == "user/data"
         assert args.split == "train"
         assert args.judge_text_mode == "normalized"
-        assert args.max_ocr_text_len == 2500
+        assert args.max_ocr_text_len == 8000
         assert args.configs is None
         assert args.from_prs is False
         assert args.screen is False

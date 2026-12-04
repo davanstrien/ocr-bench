@@ -9,6 +9,15 @@ current behaviour.
 
 ## [Unreleased]
 
+### Behaviour changes
+
+- **Hardened judge prompt & XML output delimiters across all criteria profiles (`default`, `table-fidelity`, `body-text`):**
+  - Replaced `---` output fences with `<output_a>` / `<output_b>` XML tags so Markdown horizontal rules inside OCR outputs cannot collide with prompt boundaries, and escaped embedded closing tags (`</output_a>` / `</output_b>`, case-insensitively) before prompt formatting.
+  - Added explicit image-verification framing to the prompt header and Faithfulness criterion (verify numbers, spellings, abbreviations, and completeness directly against the image; silently rewriting or modernizing visible text is a faithfulness error).
+  - Ordered `"reason"` before `"winner"` in both the prompt JSON instruction and `JUDGE_SCHEMA`, instructing the judge to cite concrete visual differences verified against the image before stating the verdict.
+- **Raised default judge caps:** `--max-ocr-text-len` (`MAX_OCR_TEXT_LENGTH`) now defaults to `8000` characters (up from `2500`), and `--judge-image-dim` (`MAX_IMAGE_DIM`) now defaults to `1536` px on the longer side (up from `1024`).
+- **`PREPROCESSING_VERSION = 3` (breaks resume from `0.0.9` and earlier results repos):** the hardened prompt framing, XML delimiter escaping, and new cap defaults bump `preprocessing_version` in the resume provenance hash, so results repos judged with `0.0.9` or earlier fail closed on resume and need `--full-rejudge` or a new results repo.
+
 ## [0.0.9] - 2026-12-04
 
 ### Behaviour changes

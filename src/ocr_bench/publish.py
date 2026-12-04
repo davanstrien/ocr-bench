@@ -21,11 +21,11 @@ from ocr_bench.run import MODEL_REGISTRY
 
 logger = structlog.get_logger()
 
-# Bumped whenever text normalization, min-char filtering, or auto-tie rules
-# change in a way that alters what the judge sees or which pairs are auto-tied.
-# Recorded in metadata and included in evaluation_provenance_hash so boards
-# judged under different preprocessing rules fail closed on resume.
-PREPROCESSING_VERSION = 2
+# Bumped whenever text normalization, delimiter escaping, min-char filtering, or
+# auto-tie rules change in a way that alters what the judge sees or which pairs
+# are auto-tied. Recorded in metadata and included in evaluation_provenance_hash
+# so boards judged under different preprocessing rules fail closed on resume.
+PREPROCESSING_VERSION = 3
 
 
 @dataclass

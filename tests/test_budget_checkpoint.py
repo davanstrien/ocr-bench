@@ -133,8 +133,8 @@ def _run_judge(
                 "criteria": "default",
                 "prompt_hash": prompt_hash(CRITERIA_PROFILES["default"]),
                 "judge_text_mode": "normalized",
-                "max_ocr_text_len": 2500,
-                "judge_image_dim": 1024,
+                "max_ocr_text_len": 8000,
+                "judge_image_dim": 1536,
             }
         ]
     if existing_meta_override is not None:
@@ -507,8 +507,8 @@ class TestBalancedRerun:
             "criteria": "default",
             "prompt_hash": prompt_hash(CRITERIA_PROFILES["default"]),
             "judge_text_mode": "normalized",
-            "max_ocr_text_len": 2500,
-            "judge_image_dim": 1024,
+            "max_ocr_text_len": 8000,
+            "judge_image_dim": 1536,
             "budget_exhausted": budget_exhausted,
         }
         judge, _, _ = _run_judge(
@@ -830,8 +830,8 @@ class TestBudget:
                 "judge_spec_hashes": '["wrong"]',
                 "prompt_hash": "wrong",
                 "judge_text_mode": "normalized",
-                "max_ocr_text_len": 2500,
-                "judge_image_dim": 1024,
+                "max_ocr_text_len": 8000,
+                "judge_image_dim": 1536,
                 "min_chars": 20,
                 "seed": 42,
                 "max_samples": 3,
@@ -1043,15 +1043,15 @@ class TestTextCapWarning:
         assert "Text cap" not in capsys.readouterr().out
 
     def test_flagged_long_output_does_not_claim_a_higher_cap_cannot_help(self, capsys):
-        # One complete 3,000-character transcription next to two 400-character
+        # One complete 9,000-character transcription next to two 1,000-character
         # partial ones: the screen flags the complete one as >5x length, so it
         # suggests no cap. That flag is a lead, not proof that the text is wrong.
-        ds, ocr = _prose_ds(5, {"a": 3000, "b": 400, "c": 400})
+        ds, ocr = _prose_ds(5, {"a": 9000, "b": 1000, "c": 1000})
         _run_judge(["--no-adaptive", "--checkpoint-every", "0"], ds, ocr)
         out = " ".join(capsys.readouterr().out.split())
-        assert "--max-ocr-text-len 2500 truncates 5 of 15 outputs (33%)" in out
+        assert "--max-ocr-text-len 8000 truncates 5 of 15 outputs (33%)" in out
         assert "Over half are truncated for: model-a (100%)" in out
-        assert "--max-ocr-text-len 2500 fits every output that the `audit --screen` checks" in out
+        assert "--max-ocr-text-len 8000 fits every output that the `audit --screen` checks" in out
         assert "Every output over the cap is flagged" in out
         assert "`ocr-bench audit --screen --json` lists the flagged rows" in out
         assert "would not help" not in out

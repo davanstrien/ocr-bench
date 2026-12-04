@@ -214,14 +214,17 @@ class TestEvaluationProvenanceHash:
             "min_chars": 20,
         }
 
-    def test_hash_pins_preprocessing_v2_and_differs_from_0_0_6(self):
-        # Bumped to preprocessing_version=2 when HTML normalization, min_chars,
-        # and auto-tie rules changed so older boards fail closed on resume
-        # instead of silently mixing incompatible verdicts. Reporting fields
-        # such as EvalMetadata.model_coverage must never enter this hash.
+    def test_hash_pins_preprocessing_v3_and_differs_from_v1_and_v2(self):
+        # Bumped to preprocessing_version=3 when XML delimiter escaping, the
+        # hardened image-verification prompts, and new default caps landed so
+        # older boards fail closed on resume instead of silently mixing
+        # incompatible verdicts. Reporting fields such as
+        # EvalMetadata.model_coverage must never enter this hash.
+        assert PREPROCESSING_VERSION == 3
         h = evaluation_provenance_hash(**self._kwargs())
         assert h != "c33ed457a7e36655aa0a1fef07311ffe27146e5df90be22ebc3d9525e1e7cdb8"
-        assert h == "a3d359890d31a6cf1522d553ce3bf819705ec3931d5d51668ae71a5f0cb244f6"
+        assert h != "a3d359890d31a6cf1522d553ce3bf819705ec3931d5d51668ae71a5f0cb244f6"
+        assert h == "1912dd673007c94868675e3dff7a30f71fa2e39d8cd8af5462aef6953265ba7f"
 
     def test_is_stable_across_mapping_order(self):
         kwargs = self._kwargs()
@@ -398,8 +401,8 @@ class TestEvaluationProvenanceHash:
             valid_comparisons=0,
         )
         row = build_metadata_row(meta)
-        assert row["max_ocr_text_len"] == 2500
-        assert row["judge_image_dim"] == 1024
+        assert row["max_ocr_text_len"] == 8000
+        assert row["judge_image_dim"] == 1536
         assert row["judge_text_mode"] == "normalized"
 
     def test_judge_text_mode_recorded(self):
@@ -1232,8 +1235,8 @@ class TestBuildReadme:
         meta = self._make_metadata()
         readme = _build_readme("user/results", rows, board, meta)
         assert "**Judge text mode**: normalized" in readme
-        assert "**OCR text cap**: 2500 characters per output" in readme
-        assert "**Judge image cap**: 1024px" in readme
+        assert "**OCR text cap**: 8000 characters per output" in readme
+        assert "**Judge image cap**: 1536px" in readme
 
     def _board_two_models(self) -> Leaderboard:
         return Leaderboard(
