@@ -1540,6 +1540,12 @@ def cmd_judge(args: argparse.Namespace) -> None:
     ]
     is_jury = len(judges) > 1
     judge_names = [judge.name for judge in judges]
+    if len(set(judge_names)) != len(judge_names):
+        repeated = sorted({name for name in judge_names if judge_names.count(name) > 1})
+        raise DatasetError(
+            f"Duplicate judge model name(s) in jury: {', '.join(repeated)}. "
+            "Each judge in a jury must have a distinct model name."
+        )
     judge_spec_hashes = hash_judge_specs(model_specs)
     requested_max_samples = len(judged_sample)
     source_fingerprint = ""

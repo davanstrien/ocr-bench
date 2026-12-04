@@ -1618,3 +1618,48 @@ class TestBothOrdersCliFlags:
 
         cli.cmd_bench(build_parser().parse_args(["bench", "in/ds", "out/ds", "--no-publish"]))
         assert seen_judge_args[-1].both_orders is True
+
+    def test_duplicate_judge_model_name_in_jury_raises_before_judging(self, monkeypatch):
+        from PIL import Image
+
+        from ocr_bench.backends import JudgeBackend
+        from ocr_bench.dataset import DatasetError
+
+        called = False
+
+        class _NamedJudge(JudgeBackend):
+            name = "org/same-judge"
+
+            def _call_single(self, comp: Comparison) -> dict[str, str]:
+                nonlocal called
+                called = True
+                return {"winner": "A", "reason": "ok", "finish_reason": "stop"}
+
+        ds = [
+            {
+                "image": Image.new("RGB", (16, 16)),
+                "col_a": "Transcription output A long enough to be judged.",
+                "col_b": "Transcription output B different text long enough.",
+            }
+        ]
+        ocr_columns = {"col_a": "ModelA", "col_b": "ModelB"}
+        monkeypatch.setattr(cli, "load_flat_dataset", lambda *a, **k: (ds, ocr_columns))
+        monkeypatch.setattr(cli, "parse_judge_spec", lambda *a, **k: _NamedJudge())
+
+        args = build_parser().parse_args(
+            [
+                "judge",
+                "user/ds",
+                "--columns",
+                "col_a",
+                "col_b",
+                "--model",
+                "org/same-judge",
+                "--model",
+                "org/same-judge",
+                "--no-publish",
+            ]
+        )
+        with pytest.raises(DatasetError, match="Duplicate judge model name\\(s\\) in jury"):
+            cli.cmd_judge(args)
+        assert not called
