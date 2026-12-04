@@ -42,7 +42,7 @@ Decide this first.
 | The judge model             | each page image and two transcriptions                     | depends on the judge you choose    |
 | The board repo (`share`)    | ratings, settings and a fingerprint of the page set        | private until you publish it       |
 
-The default judge is `novita:Qwen/Qwen3.8-27B` through [HF Inference Providers](https://huggingface.co/docs/inference-providers/index), so Novita processes the page images.
+The default judge is `Qwen/Qwen3.8-27B` through [HF Inference Providers](https://huggingface.co/docs/inference-providers/index), routed automatically across third-party providers configured for your account, so an external provider processes the page images.
 
 **If you need to control where your pages are sent, pass `--model` with an endpoint that meets your privacy needs.** It can be a [Hugging Face Inference Endpoint](https://huggingface.co/docs/inference-endpoints) URL, or a model you serve yourself on a Job ([Serve Models on Jobs](https://huggingface.co/docs/hub/jobs-serving)), passed as `--model https://<job-id>--8000.hf.jobs/v1/:<org>/<model>`; ocr-bench sends your HF token to both. Only the default judge has been checked against ground truth, so look at some of another judge's verdicts in `view` before you trust its board. It can also be an OpenAI-compatible server that needs no API key (`https://host/v1/:org/model`).
 

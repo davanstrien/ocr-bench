@@ -197,12 +197,14 @@ class InferenceProviderJudge(JudgeBackend):
         self.provider = provider
         self.max_tokens = max_tokens
         self.concurrency = concurrency
-        # Only pass Novita/Qwen thinking toggle by default; arbitrary providers
-        # may reject unknown extra_body keys with HTTP 400.
+        # Disable thinking by default for Qwen models on HF Inference Providers.
+        # Non-Qwen providers may reject unknown extra_body keys with HTTP 400.
         if extra_body is not None:
             self.extra_body: dict[str, Any] | None = extra_body
         elif provider == "novita" and "qwen" in model.lower():
             self.extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
+        elif "qwen" in model.lower():
+            self.extra_body = {"reasoning_effort": "none"}
         else:
             self.extra_body = None
         self.client = InferenceClient(model=model, provider=provider, timeout=DEFAULT_TIMEOUT)  # ty: ignore[invalid-argument-type]
@@ -284,9 +286,10 @@ class OpenAICompatibleJudge(JudgeBackend):
 # Spec parsing
 # ---------------------------------------------------------------------------
 
-# Pinned to the provider the default was evaluated on: the same model can
-# behave differently across providers.
-DEFAULT_JUDGE = "novita:Qwen/Qwen3.8-27B"
+# Routed through HF Inference Providers without pinning a single provider so
+# provider churn does not break the default. Pass ``provider:org/model`` or an
+# HF Jobs / Endpoint URL to pin a specific backend.
+DEFAULT_JUDGE = "Qwen/Qwen3.8-27B"
 
 
 def default_judge_spec() -> str:
