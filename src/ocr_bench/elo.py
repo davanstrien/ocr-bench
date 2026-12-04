@@ -284,20 +284,22 @@ def compute_order_bias_diagnostics(
 def _page_win_matrix(
     page_results: list[ComparisonResult],
 ) -> tuple[dict[tuple[str, str], float], set[str]]:
-    """Aggregate all vote rows on one page into pair-weighted fractional wins.
+    """Aggregate all vote rows on one page into order-balanced, pair-weighted wins.
 
     Every distinct unordered ``(model_a, model_b)`` pair present on this page
-    has total weight ``1.0``, distributed equally (``1 / K``) across its ``K``
-    vote rows (e.g. ``0.5`` per presentation order in both-order mode, or
-    ``1 / (2 * J)`` per vote in a ``J``-judge both-order jury). Because the
-    Bradley-Terry log-likelihood is linear in the sufficient statistics
-    ``(w_ij, w_ji)``, weighting each vote by ``1 / K`` is mathematically
-    identical to a single weight-1.0 observation with fractional outcome equal
-    to the mean vote score — so both-order judging and juries never inflate
-    effective sample size or artificially shrink bootstrap CIs.
+    has total weight ``1.0``. Votes are averaged within each presentation order
+    (``shown_first``) first, then averaged equally across the observed orders
+    (``0.5`` per order in both-order mode). That way uneven judge failures or
+    budget cuts across the two orders never re-introduce position bias (for
+    example, 3 jury votes for A in order 1 and 1 surviving vote for B in order
+    2 score ``0.5 / 0.5``, not ``0.75 / 0.25``). Because the Bradley-Terry
+    log-likelihood is linear in the sufficient statistics ``(w_ij, w_ji)``,
+    weighting each pair to total ``1.0`` ensures both-order judging and juries
+    never inflate effective sample size or artificially shrink bootstrap CIs.
     """
-    pair_score_sum: dict[tuple[str, str], float] = defaultdict(float)
-    pair_vote_count: dict[tuple[str, str], int] = defaultdict(int)
+    pair_order_scores: dict[tuple[str, str], dict[str, list[float]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
     models_seen: set[str] = set()
 
     for r in page_results:
@@ -314,12 +316,19 @@ def _page_win_matrix(
             winning_model = r.model_a if winner == "A" else r.model_b
             score_lo = 1.0 if winning_model == lo else 0.0
 
-        pair_score_sum[(lo, hi)] += score_lo
-        pair_vote_count[(lo, hi)] += 1
+        if r.shown_first == "A":
+            order_key = r.model_a
+        elif r.shown_first == "B":
+            order_key = r.model_b
+        else:
+            order_key = ""
+
+        pair_order_scores[(lo, hi)][order_key].append(score_lo)
 
     win_counts: dict[tuple[str, str], float] = defaultdict(float)
-    for (lo, hi), count in pair_vote_count.items():
-        mean_lo = pair_score_sum[(lo, hi)] / count
+    for (lo, hi), by_order in pair_order_scores.items():
+        order_means = [sum(scores) / len(scores) for scores in by_order.values()]
+        mean_lo = sum(order_means) / len(order_means)
         win_counts[(lo, hi)] += mean_lo
         win_counts[(hi, lo)] += 1.0 - mean_lo
 

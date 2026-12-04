@@ -883,7 +883,11 @@ def _build_readme(
                 "- **Order-bias diagnostics**: "
                 + "; ".join(
                     [
-                        f"{metadata.both_order_pairs} both-order pairs",
+                        (
+                            f"{metadata.both_order_pairs} both-order judge-pair evaluations"
+                            if len(metadata.judge_models) > 1
+                            else f"{metadata.both_order_pairs} both-order pairs"
+                        ),
                         *(
                             [f"consistency {metadata.order_consistency:.1%}"]
                             if metadata.order_consistency is not None

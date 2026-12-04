@@ -116,6 +116,7 @@ SETTINGS_KEYS = (
     "seed",
     "max_samples",
     "comparisons",
+    "unique_pairs",
     "auto_tied",
     "both_orders",
     "both_order_pairs",
@@ -848,8 +849,9 @@ def build_card(settings: dict, overall_rows: list[dict], slice_rows: list[dict])
         judge_line += f", reasoning effort `{_md(str(settings['reasoning_effort']))}`"
     order_lines: list[str] = []
     if settings["both_order_pairs"]:
+        pair_label = "judge-pair evaluations" if len(settings["judge_models"]) > 1 else "pairs"
         order_parts = [
-            f"{settings['both_order_pairs']:,} pairs judged in both A/B orders "
+            f"{settings['both_order_pairs']:,} {pair_label} judged in both A/B orders "
             "(half-weighted per order)"
         ]
         if settings["order_consistency"] is not None:
@@ -871,6 +873,18 @@ def build_card(settings: dict, overall_rows: list[dict], slice_rows: list[dict])
         )
     else:
         sample = f"{settings['pages']} pages with at least one comparison"
+    unique_pairs = settings["unique_pairs"]
+    if settings["comparisons"] != unique_pairs:
+        comparisons_line = (
+            f"- **Comparisons**: {unique_pairs:,} model-pair evaluations "
+            f"({settings['comparisons']:,} vote rows; {settings['auto_tied']} auto-tied "
+            "with identical text)"
+        )
+    else:
+        comparisons_line = (
+            f"- **Comparisons**: {settings['comparisons']:,}; {settings['auto_tied']} of them had "
+            "identical text and were tied without a judge call"
+        )
     lines += [
         "",
         "## How this board was made",
@@ -878,8 +892,7 @@ def build_card(settings: dict, overall_rows: list[dict], slice_rows: list[dict])
         judge_line,
         *order_lines,
         f"- **Pages**: {sample}",
-        f"- **Comparisons**: {settings['comparisons']:,}; {settings['auto_tied']} of them had "
-        "identical text and were tied without a judge call",
+        comparisons_line,
         _pair_pages_line(settings),
         "- **Ratings**: a Bradley-Terry fit on an Elo-like scale; 95% intervals and rank "
         "ranges from resampling pages",
@@ -1360,6 +1373,12 @@ def plan_share(
         "seed": metadata.get("seed"),
         "max_samples": metadata.get("max_samples"),
         "comparisons": len(comparisons),
+        "unique_pairs": len(
+            {
+                (c.sample_idx, min(c.model_a, c.model_b), max(c.model_a, c.model_b))
+                for c in comparisons
+            }
+        ),
         "auto_tied": sum(1 for c in comparisons if c.agreement == "auto"),
         "both_orders": both_orders,
         "both_order_pairs": order_diag.both_order_pairs,

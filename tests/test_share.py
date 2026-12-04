@@ -1792,10 +1792,17 @@ class TestBothOrdersAndJuryShare:
         assert 0.5 < settings["first_shown_win_rate"] < 0.7
         assert settings["auto_tied"] == 1
         assert settings["comparisons"] == 118 * 2 + 1
+        assert settings["unique_pairs"] == 60
 
         readme = plan.files["README.md"].decode()
         assert "**Order-bias check**:" in readme
-        assert "118 pairs judged in both A/B orders (half-weighted per order)" in readme
+        assert (
+            "118 judge-pair evaluations judged in both A/B orders (half-weighted per order)"
+            in readme
+        )
+        assert (
+            "60 model-pair evaluations (237 vote rows; 1 auto-tied with identical text)" in readme
+        )
         assert "order consistency" in readme
         assert "hard flip rate" in readme
         assert "first-shown win rate" in readme
