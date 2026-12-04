@@ -20,6 +20,7 @@ from ocr_bench import __version__
 from ocr_bench.backends import (
     DEFAULT_JUDGE,
     DEFAULT_MAX_TOKENS,
+    REASONING_EFFORT_CHOICES,
     FatalJudgeError,
     aggregate_jury_votes,
     default_judge_spec,
@@ -153,6 +154,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         dest="models",
         help=f"Judge model spec (repeatable for jury). Default: {DEFAULT_JUDGE}",
+    )
+    judge.add_argument(
+        "--reasoning-effort",
+        choices=list(REASONING_EFFORT_CHOICES),
+        default=None,
+        help=(
+            "Reasoning effort passed to the judge backend (default: backend default — "
+            "disables thinking for Qwen on HF Inference Providers and HF Inference "
+            "Endpoints)."
+        ),
     )
     # --criteria and --criteria-file are mutually exclusive, enforced in
     # _resolve_criteria (NOT an argparse mutually-exclusive group: on Python
@@ -447,6 +458,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         dest="judge_models",
         help=f"Judge model spec (repeatable for a jury). Default: {DEFAULT_JUDGE}",
+    )
+    bench.add_argument(
+        "--reasoning-effort",
+        choices=list(REASONING_EFFORT_CHOICES),
+        default=None,
+        help="Reasoning effort passed to the judge backend (see `judge --help`).",
     )
     # Mutual exclusion enforced in _resolve_criteria (see the judge parser note).
     bench.add_argument(
@@ -1370,7 +1387,12 @@ def cmd_judge(args: argparse.Namespace) -> None:
 
     model_specs = args.models or [default_judge_spec()]
     judges = [
-        parse_judge_spec(spec, max_tokens=args.max_tokens, concurrency=args.concurrency)
+        parse_judge_spec(
+            spec,
+            max_tokens=args.max_tokens,
+            concurrency=args.concurrency,
+            reasoning_effort=args.reasoning_effort,
+        )
         for spec in model_specs
     ]
     is_jury = len(judges) > 1
@@ -1406,6 +1428,7 @@ def cmd_judge(args: argparse.Namespace) -> None:
                 judge_image_dim=args.judge_image_dim,
                 max_tokens=args.max_tokens,
                 min_chars=args.min_chars,
+                reasoning_effort=args.reasoning_effort,
             )
 
     # Create or check the results repo after the source has loaded (a bad
@@ -1534,6 +1557,7 @@ def cmd_judge(args: argparse.Namespace) -> None:
                         and latest_meta.get("judge_image_dim") == args.judge_image_dim
                         and latest_meta.get("min_chars") == args.min_chars
                         and latest_meta.get("preprocessing_version") == PREPROCESSING_VERSION
+                        and latest_meta.get("reasoning_effort") == args.reasoning_effort
                         and latest_meta.get("seed") == args.seed
                         and latest_meta.get("max_samples") == requested_max_samples
                     )
@@ -1590,20 +1614,36 @@ def cmd_judge(args: argparse.Namespace) -> None:
     console.print(f"Judge criteria: [bold]{criteria}[/bold] (prompt {criteria_prompt_hash})")
     logger.info("judge_criteria", criteria=criteria, prompt_hash=criteria_prompt_hash)
 
+    truncated_judge_calls = 0
+    per_model_judge_failures: dict[str, int] = {}
+
     def _judge_batch(batch_comps: list[Comparison]) -> list[ComparisonResult]:
         """Run judge(s) on a batch, returning ComparisonResults.
 
         Auto-tie comparisons never reach a judge; their verdict is merged back
         in :func:`_merge_auto_ties` so ELO sees them as ordinary ties.
         """
+        nonlocal truncated_judge_calls
         judgeable = [c for c in batch_comps if c.auto_result is None]
         if judgeable:
             all_judge_outputs: list[list[dict]] = [judge.judge(judgeable) for judge in judges]
+            for judge_outputs in all_judge_outputs:
+                for out in judge_outputs:
+                    if out.get("finish_reason") == "length":
+                        truncated_judge_calls += 1
             if is_jury:
                 judge_names = [j.name for j in judges]
                 aggregated = aggregate_jury_votes(all_judge_outputs, judge_names)
             else:
                 aggregated = all_judge_outputs[0]
+            for comp, agg in zip(judgeable, aggregated, strict=True):
+                if not agg or agg.get("agreement") == "0/0" or not agg.get("winner"):
+                    per_model_judge_failures[comp.model_a] = (
+                        per_model_judge_failures.get(comp.model_a, 0) + 1
+                    )
+                    per_model_judge_failures[comp.model_b] = (
+                        per_model_judge_failures.get(comp.model_b, 0) + 1
+                    )
         else:
             aggregated = []
         merged = _merge_auto_ties(batch_comps, aggregated)
@@ -1806,6 +1846,37 @@ def cmd_judge(args: argparse.Namespace) -> None:
     if n_auto_total:
         console.print(f"[dim]{n_auto_total} identical outputs auto-tied (no judge call)[/dim]")
 
+    if truncated_judge_calls > 0:
+        console.print(
+            f"[yellow]⚠ {truncated_judge_calls} judge call(s) were truncated at "
+            f"--max-tokens {args.max_tokens} (finish_reason='length').[/yellow] "
+            "Consider raising --max-tokens or adjusting --reasoning-effort."
+        )
+        logger.warning(
+            "judge_calls_truncated",
+            truncated_calls=truncated_judge_calls,
+            max_tokens=args.max_tokens,
+        )
+    failed_judge_comparisons = total_comparisons - judged_valid
+    if failed_judge_comparisons > 0:
+        breakdown = ", ".join(
+            f"{model}: {count}"
+            for model, count in sorted(
+                per_model_judge_failures.items(), key=lambda kv: (-kv[1], kv[0])
+            )
+        )
+        detail = f" (by model: {breakdown})" if breakdown else ""
+        console.print(
+            f"[yellow]⚠ {failed_judge_comparisons}/{total_comparisons} comparison(s) "
+            f"returned no valid judge verdict{detail}.[/yellow]"
+        )
+        logger.warning(
+            "judge_comparisons_failed",
+            failed_comparisons=failed_judge_comparisons,
+            total_comparisons=total_comparisons,
+            failures_by_model=dict(per_model_judge_failures),
+        )
+
     # If we attempted judge calls and not a single one returned a valid verdict,
     # fail loudly instead of publishing an all-1500 auto-tie-only or stale board.
     if total_comparisons > 0 and judged_valid == 0:
@@ -1878,6 +1949,9 @@ def cmd_judge(args: argparse.Namespace) -> None:
             judge_text_mode=args.judge_text_mode,
             min_chars=args.min_chars,
             adaptive=adaptive,
+            reasoning_effort=args.reasoning_effort,
+            judge_failures_by_model=dict(per_model_judge_failures),
+            judge_truncated_calls=truncated_judge_calls,
             ocr_bench_version=__version__,
         )
         publish_results(
@@ -2314,6 +2388,8 @@ def cmd_bench(args: argparse.Namespace) -> None:
     ]
     for model in args.judge_models or []:
         judge_argv += ["--model", model]
+    if args.reasoning_effort is not None:
+        judge_argv += ["--reasoning-effort", args.reasoning_effort]
     # Forward whichever criteria flag was set (at most one — already validated
     # above). Neither → the judge phase uses its own default.
     if args.criteria_file:

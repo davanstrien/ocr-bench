@@ -247,6 +247,7 @@ class TestEvaluationProvenanceHash:
             ("judge_image_dim", 512),
             ("max_tokens", 2048),
             ("preprocessing_version", 1),
+            ("reasoning_effort", "low"),
         ],
     )
     def test_changes_when_guarded_input_changes(self, field, changed):
@@ -254,6 +255,15 @@ class TestEvaluationProvenanceHash:
         original = evaluation_provenance_hash(**kwargs)
         kwargs[field] = changed
         assert evaluation_provenance_hash(**kwargs) != original
+
+    def test_reasoning_effort_none_preserves_pinned_hash_and_values_distinguish(self):
+        kwargs = self._kwargs()
+        base = evaluation_provenance_hash(**kwargs)
+        assert evaluation_provenance_hash(**kwargs, reasoning_effort=None) == base
+        low = evaluation_provenance_hash(**kwargs, reasoning_effort="low")
+        high = evaluation_provenance_hash(**kwargs, reasoning_effort="high")
+        none_explicit = evaluation_provenance_hash(**kwargs, reasoning_effort="none")
+        assert len({base, low, high, none_explicit}) == 4
 
     def test_metadata_row_records_preprocessing_version(self):
         meta = EvalMetadata(
@@ -498,6 +508,45 @@ class TestEvaluationProvenanceHash:
             failed_models=["model-x"],
         )
         assert json.loads(build_metadata_row(meta)["failed_models"]) == ["model-x"]
+
+    def test_reasoning_effort_and_judge_failure_fields_default_and_recorded(self):
+        default_meta = EvalMetadata(
+            source_dataset="repo/data",
+            judge_models=["j"],
+            seed=42,
+            max_samples=10,
+            total_comparisons=5,
+            valid_comparisons=5,
+        )
+        default_row = build_metadata_row(default_meta)
+        assert default_row["reasoning_effort"] is None
+        assert default_row["judge_failures_by_model"] == "{}"
+        assert default_row["judge_truncated_calls"] == 0
+
+        meta = EvalMetadata(
+            source_dataset="repo/data",
+            judge_models=["j"],
+            seed=42,
+            max_samples=10,
+            total_comparisons=5,
+            valid_comparisons=3,
+            reasoning_effort="low",
+            judge_failures_by_model={"model-a": 2, "model-b": 2},
+            judge_truncated_calls=3,
+        )
+        row = build_metadata_row(meta)
+        assert row["reasoning_effort"] == "low"
+        assert json.loads(row["judge_failures_by_model"]) == {"model-a": 2, "model-b": 2}
+        assert row["judge_truncated_calls"] == 3
+
+        # Aligning with a legacy metadata row backfills None cleanly.
+        legacy = {"source_dataset": "repo/data", "judge_models": '["j"]'}
+        aligned = _align_metadata_rows([legacy, row])
+        assert aligned[0]["reasoning_effort"] is None
+        assert aligned[0]["judge_failures_by_model"] is None
+        assert aligned[0]["judge_truncated_calls"] is None
+        assert aligned[1]["reasoning_effort"] == "low"
+        assert aligned[1]["judge_truncated_calls"] == 3
 
 
 class TestAlignMetadataRows:
@@ -1234,6 +1283,17 @@ class TestBuildReadme:
         assert "**Judge text mode**: normalized" in readme
         assert "**OCR text cap**: 2500 characters per output" in readme
         assert "**Judge image cap**: 1024px" in readme
+        assert "Judge reasoning effort" not in readme
+
+    def test_surfaces_reasoning_effort_when_set(self):
+        from ocr_bench.publish import _build_readme
+
+        board = _make_board()
+        rows = build_leaderboard_rows(board)
+        meta = self._make_metadata()
+        meta.reasoning_effort = "low"
+        readme = _build_readme("user/results", rows, board, meta)
+        assert "- **Judge reasoning effort**: `low`" in readme
 
     def _board_two_models(self) -> Leaderboard:
         return Leaderboard(

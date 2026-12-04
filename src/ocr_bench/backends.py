@@ -6,6 +6,7 @@ import abc
 import hashlib
 import os
 from collections import Counter
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from itertools import zip_longest
 from typing import Any
@@ -95,6 +96,24 @@ def _is_fatal(exc: BaseException) -> bool:
     return _http_status(exc) in _FATAL_HTTP_STATUSES
 
 
+# Valid values for --reasoning-effort passed to judge backends.
+REASONING_EFFORT_CHOICES: tuple[str, ...] = ("none", "low", "high", "xhigh")
+
+# OpenAI-standard structured output format enforcing JUDGE_SCHEMA. Supported by
+# vLLM (HF Jobs / self-hosted), OpenAI, and most HF Inference Providers. When an
+# endpoint rejects json_schema with HTTP 400/422, the backend falls back to
+# _JSON_OBJECT_RESPONSE_FORMAT and caches that decision on the instance.
+_JSON_SCHEMA_RESPONSE_FORMAT: dict[str, Any] = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "ocr_judge_verdict",
+        "schema": JUDGE_SCHEMA,
+        "strict": True,
+    },
+}
+_JSON_OBJECT_RESPONSE_FORMAT: dict[str, Any] = {"type": "json_object"}
+
+
 def _extract_content(response: Any) -> str:
     """Safely extract stripped text content from a chat-completion response."""
     choices = getattr(response, "choices", None) or []
@@ -105,11 +124,133 @@ def _extract_content(response: Any) -> str:
     return content.strip() if isinstance(content, str) else ""
 
 
+def _extract_finish_reason(response: Any) -> str:
+    """Safely extract ``finish_reason`` from a chat-completion response."""
+    choices = getattr(response, "choices", None) or []
+    if not choices:
+        return ""
+    reason = getattr(choices[0], "finish_reason", None)
+    return reason if isinstance(reason, str) else ""
+
+
+def _parse_with_one_retry(
+    *,
+    backend_name: str,
+    max_tokens: int,
+    comp: Comparison,
+    request_fn: Callable[[], Any],
+) -> dict[str, str]:
+    """Run ``request_fn`` and parse the verdict, retrying once on empty/unparseable output.
+
+    Transport/transient retries live inside ``request_fn`` (via stamina); this
+    adds at most one additional attempt when the model returns HTTP 200 with
+    empty or unparseable text. Logs a structured warning whenever
+    ``finish_reason == "length"`` (e.g. thinking consumed ``max_tokens``).
+
+    Returns a verdict dict with ``winner``, ``reason``, and ``finish_reason``
+    on success. On final parse failure returns ``{"finish_reason": "length"}``
+    if truncation occurred so callers can count truncated calls, or ``{}``
+    otherwise.
+    """
+    saw_truncated = False
+    for attempt in range(2):
+        response = request_fn()
+        finish_reason = _extract_finish_reason(response)
+        if finish_reason == "length":
+            saw_truncated = True
+            logger.warning(
+                "judge_response_truncated",
+                backend=backend_name,
+                sample=comp.sample_idx,
+                finish_reason=finish_reason,
+                max_tokens=max_tokens,
+                attempt=attempt + 1,
+            )
+        raw = _extract_content(response)
+        if not raw:
+            logger.warning(
+                "empty_response",
+                backend=backend_name,
+                sample=comp.sample_idx,
+                finish_reason=finish_reason,
+                attempt=attempt + 1,
+            )
+            result: dict[str, str] = {}
+        else:
+            result = parse_judge_output(raw)
+            if not result:
+                logger.warning(
+                    "empty_parse",
+                    backend=backend_name,
+                    sample=comp.sample_idx,
+                    finish_reason=finish_reason,
+                    attempt=attempt + 1,
+                )
+        if result:
+            result["finish_reason"] = finish_reason
+            return result
+        if attempt == 0:
+            logger.info(
+                "judge_parse_retry",
+                backend=backend_name,
+                sample=comp.sample_idx,
+                finish_reason=finish_reason,
+            )
+    return {"finish_reason": "length"} if saw_truncated else {}
+
+
 class JudgeBackend(abc.ABC):
     """Base class for judge backends."""
 
     name: str
     concurrency: int = 1
+    _use_json_schema: bool = True
+
+    def _send_with_schema_fallback(
+        self,
+        send_fn: Callable[..., Any],
+        kwargs: dict[str, Any],
+        *,
+        using_json_schema: bool,
+    ) -> Any:
+        """Send a completion request, falling back from ``json_schema`` to ``json_object``.
+
+        If the endpoint rejects ``json_schema`` with HTTP 400/422 and accepts
+        ``json_object``, cache the fallback on this backend instance so
+        subsequent calls go straight to ``json_object``. If ``json_object``
+        also fails with 400/422 (e.g. per-page context length or content
+        filter), leave ``_use_json_schema`` intact and re-raise.
+        """
+        try:
+            return send_fn(**kwargs)
+        except Exception as exc:
+            if using_json_schema and _http_status(exc) in (400, 422):
+                fallback_kwargs: dict[str, Any] = {
+                    **kwargs,
+                    "response_format": _JSON_OBJECT_RESPONSE_FORMAT,
+                }
+                try:
+                    response = send_fn(**fallback_kwargs)
+                except Exception as fallback_exc:
+                    if _http_status(fallback_exc) in (400, 422):
+                        raise
+                    self._use_json_schema = False
+                    logger.warning(
+                        "json_schema_fallback",
+                        backend=self.name,
+                        status=_http_status(exc),
+                        error=str(exc),
+                    )
+                    raise
+                self._use_json_schema = False
+                logger.warning(
+                    "json_schema_fallback",
+                    backend=self.name,
+                    status=_http_status(exc),
+                    error=str(exc),
+                )
+                return response
+            raise
 
     @abc.abstractmethod
     def _call_single(self, comp: Comparison) -> dict[str, str]:
@@ -191,16 +332,26 @@ class InferenceProviderJudge(JudgeBackend):
         max_tokens: int = DEFAULT_MAX_TOKENS,
         concurrency: int = 1,
         extra_body: dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
     ):
         self.name = f"{provider + ':' if provider else ''}{model}"
         self.model = model
         self.provider = provider
         self.max_tokens = max_tokens
         self.concurrency = concurrency
+        self.reasoning_effort = reasoning_effort
+        self._use_json_schema = True
         # Disable thinking by default for Qwen models on HF Inference Providers.
         # Non-Qwen providers may reject unknown extra_body keys with HTTP 400.
+        # When reasoning_effort is explicitly requested, honor it directly
+        # instead of overriding with enable_thinking: False.
         if extra_body is not None:
-            self.extra_body: dict[str, Any] | None = extra_body
+            merged = dict(extra_body)
+            if reasoning_effort is not None:
+                merged["reasoning_effort"] = reasoning_effort
+            self.extra_body: dict[str, Any] | None = merged
+        elif reasoning_effort is not None:
+            self.extra_body = {"reasoning_effort": reasoning_effort}
         elif provider == "novita" and "qwen" in model.lower():
             self.extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
         elif "qwen" in model.lower():
@@ -210,24 +361,31 @@ class InferenceProviderJudge(JudgeBackend):
         self.client = InferenceClient(model=model, provider=provider, timeout=DEFAULT_TIMEOUT)  # ty: ignore[invalid-argument-type]
 
     @stamina.retry(on=_is_retryable, attempts=_RETRY_ATTEMPTS, timeout=None)
-    def _call_single(self, comp: Comparison) -> dict[str, str]:
+    def _request_completion(self, comp: Comparison) -> Any:
+        using_json_schema = self._use_json_schema
         kwargs: dict[str, Any] = {
             "messages": comp.messages,
             "max_tokens": self.max_tokens,
             "temperature": 0.0,
-            "response_format": {"type": "json_object"},
+            "response_format": (
+                _JSON_SCHEMA_RESPONSE_FORMAT if using_json_schema else _JSON_OBJECT_RESPONSE_FORMAT
+            ),
         }
         if self.extra_body is not None:
             kwargs["extra_body"] = self.extra_body
-        response = self.client.chat_completion(**kwargs)
-        raw = _extract_content(response)
-        if not raw:
-            logger.warning("empty_response", backend=self.name, sample=comp.sample_idx)
-            return {}
-        result = parse_judge_output(raw)
-        if not result:
-            logger.warning("empty_parse", backend=self.name, sample=comp.sample_idx)
-        return result
+        return self._send_with_schema_fallback(
+            self.client.chat_completion,
+            kwargs,
+            using_json_schema=using_json_schema,
+        )
+
+    def _call_single(self, comp: Comparison) -> dict[str, str]:
+        return _parse_with_one_retry(
+            backend_name=self.name,
+            max_tokens=self.max_tokens,
+            comp=comp,
+            request_fn=lambda: self._request_completion(comp),
+        )
 
 
 class OpenAICompatibleJudge(JudgeBackend):
@@ -242,6 +400,7 @@ class OpenAICompatibleJudge(JudgeBackend):
         extra_body: dict[str, Any] | None = None,
         temperature: float = 0.0,
         concurrency: int = 1,
+        reasoning_effort: str | None = None,
     ):
         # The name is published in results metadata, and a URL can be private.
         url_digest = hashlib.sha256(base_url.encode()).hexdigest()[:12]
@@ -249,7 +408,14 @@ class OpenAICompatibleJudge(JudgeBackend):
         self.model = model
         self.max_tokens = max_tokens
         self.temperature = temperature
-        self.extra_body = extra_body
+        self.reasoning_effort = reasoning_effort
+        self._use_json_schema = True
+        if reasoning_effort is not None:
+            merged = dict(extra_body) if extra_body is not None else {}
+            merged["reasoning_effort"] = reasoning_effort
+            self.extra_body: dict[str, Any] | None = merged
+        else:
+            self.extra_body = dict(extra_body) if extra_body is not None else None
         self.concurrency = concurrency
         # Disable OpenAI SDK retries so stamina owns the retry budget cleanly.
         self.client = OpenAI(
@@ -260,26 +426,34 @@ class OpenAICompatibleJudge(JudgeBackend):
         )
 
     @stamina.retry(on=_is_retryable, attempts=_RETRY_ATTEMPTS, timeout=None)
-    def _call_single(self, comp: Comparison) -> dict[str, str]:
+    def _request_completion(self, comp: Comparison) -> Any:
+        has_guided_json = bool(self.extra_body and "guided_json" in self.extra_body)
+        using_json_schema = not has_guided_json and self._use_json_schema
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": comp.messages,
             "max_tokens": self.max_tokens,
             "temperature": self.temperature,
         }
-        if not (self.extra_body and "guided_json" in self.extra_body):
-            kwargs["response_format"] = {"type": "json_object"}
+        if not has_guided_json:
+            kwargs["response_format"] = (
+                _JSON_SCHEMA_RESPONSE_FORMAT if using_json_schema else _JSON_OBJECT_RESPONSE_FORMAT
+            )
         if self.extra_body is not None:
             kwargs["extra_body"] = self.extra_body
-        response = self.client.chat.completions.create(**kwargs)
-        raw = _extract_content(response)
-        if not raw:
-            logger.warning("empty_response", backend=self.name, sample=comp.sample_idx)
-            return {}
-        result = parse_judge_output(raw)
-        if not result:
-            logger.warning("empty_parse", backend=self.name, sample=comp.sample_idx)
-        return result
+        return self._send_with_schema_fallback(
+            self.client.chat.completions.create,
+            kwargs,
+            using_json_schema=using_json_schema,
+        )
+
+    def _call_single(self, comp: Comparison) -> dict[str, str]:
+        return _parse_with_one_retry(
+            backend_name=self.name,
+            max_tokens=self.max_tokens,
+            comp=comp,
+            request_fn=lambda: self._request_completion(comp),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -301,6 +475,7 @@ def parse_judge_spec(
     spec: str,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     concurrency: int = 1,
+    reasoning_effort: str | None = None,
 ) -> JudgeBackend:
     """Parse a judge specification string into a backend.
 
@@ -334,17 +509,23 @@ def parse_judge_spec(
             base_url = url_part.rstrip("/")
             if not base_url.endswith("/v1"):
                 base_url += "/v1"
+            ie_extra_body = (
+                {"chat_template_kwargs": {"enable_thinking": False}}
+                if reasoning_effort is None
+                else None
+            )
             return OpenAICompatibleJudge(
                 base_url=base_url,
                 model=model_name,
                 api_key=get_token() or "not-needed",
                 max_tokens=max_tokens,
                 temperature=0.0,
-                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+                extra_body=ie_extra_body,
                 concurrency=concurrency,
+                reasoning_effort=reasoning_effort,
             )
         if is_https and hostname.endswith(".hf.jobs"):
-            # Jobs serving runs vLLM, so enforce the structured JSON schema.
+            # Jobs serving uses OpenAI-standard response_format: json_schema by default.
             from huggingface_hub import get_token
 
             base_url = url_part.rstrip("/")
@@ -355,8 +536,8 @@ def parse_judge_spec(
                 model=model_name,
                 api_key=get_token() or "not-needed",
                 max_tokens=max_tokens,
-                extra_body={"guided_json": JUDGE_SCHEMA},
                 concurrency=concurrency,
+                reasoning_effort=reasoning_effort,
             )
         return OpenAICompatibleJudge(
             base_url=url_part,
@@ -364,6 +545,7 @@ def parse_judge_spec(
             api_key=os.environ.get("OPENAI_API_KEY") or "not-needed",
             max_tokens=max_tokens,
             concurrency=concurrency,
+            reasoning_effort=reasoning_effort,
         )
 
     if ":" in spec:
@@ -377,9 +559,15 @@ def parse_judge_spec(
                 provider=provider,
                 max_tokens=max_tokens,
                 concurrency=concurrency,
+                reasoning_effort=reasoning_effort,
             )
 
-    return InferenceProviderJudge(model=spec, max_tokens=max_tokens, concurrency=concurrency)
+    return InferenceProviderJudge(
+        model=spec,
+        max_tokens=max_tokens,
+        concurrency=concurrency,
+        reasoning_effort=reasoning_effort,
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -8,6 +8,8 @@ import pytest
 import requests
 
 from ocr_bench.backends import (
+    _JSON_OBJECT_RESPONSE_FORMAT,
+    _JSON_SCHEMA_RESPONSE_FORMAT,
     DEFAULT_TIMEOUT,
     FatalJudgeError,
     InferenceProviderJudge,
@@ -156,6 +158,14 @@ class TestParseJudgeSpec:
     @patch("huggingface_hub.get_token", return_value="hf_test_token")
     @pytest.mark.parametrize("suffix", ["", "/v1", "/v1/:judge"])
     def test_hf_jobs_auth_and_model(self, mock_get_token, mock_openai, suffix):
+        mock_client = MagicMock()
+        mock_openai.return_value = mock_client
+        resp = MagicMock()
+        resp.choices = [MagicMock()]
+        resp.choices[0].message.content = '{"winner": "A", "reason": "ok"}'
+        resp.choices[0].finish_reason = "stop"
+        mock_client.chat.completions.create.return_value = resp
+
         backend = parse_judge_spec("https://abc--8000.hf.jobs" + suffix)
         mock_openai.assert_called_once_with(
             base_url="https://abc--8000.hf.jobs/v1",
@@ -164,7 +174,37 @@ class TestParseJudgeSpec:
             timeout=DEFAULT_TIMEOUT,
         )
         assert backend.model == ("judge" if suffix.endswith(":judge") else "default")
-        assert backend.extra_body == {"guided_json": JUDGE_SCHEMA}
+        assert backend.extra_body is None
+
+        backend.judge([_make_comparison()])
+        call_kwargs = mock_client.chat.completions.create.call_args.kwargs
+        assert call_kwargs["response_format"] == _JSON_SCHEMA_RESPONSE_FORMAT
+        assert call_kwargs["response_format"]["json_schema"]["schema"]["additionalProperties"] is (
+            False
+        )
+        assert "extra_body" not in call_kwargs
+
+    @patch("ocr_bench.backends.OpenAI")
+    @patch("ocr_bench.backends.InferenceClient")
+    @patch("huggingface_hub.get_token", return_value="hf_test_token")
+    @pytest.mark.parametrize(
+        "spec",
+        [
+            "Qwen/Qwen3.8-27B",
+            "novita:Qwen/Qwen3.8-27B",
+            "together:meta-llama/Llama-4",
+            "https://abc.endpoints.huggingface.cloud",
+            "https://abc--8000.hf.jobs/v1/:judge",
+            "https://api.openai.com/v1",
+        ],
+    )
+    def test_reasoning_effort_overrides_thinking_defaults_across_backends(
+        self, mock_get_token, mock_hf_client, mock_openai, spec
+    ):
+        backend = parse_judge_spec(spec, reasoning_effort="low")
+        assert backend.extra_body == {"reasoning_effort": "low"}
+        assert "chat_template_kwargs" not in backend.extra_body
+        assert "guided_json" not in backend.extra_body
 
     @patch("ocr_bench.backends.OpenAI")
     @patch("huggingface_hub.get_token", return_value="hf_test_token")
@@ -402,6 +442,17 @@ class TestAggregateJuryVotes:
         assert agg[1]["winner"] == "A"
         assert agg[1]["agreement"] == "1/2"
 
+    def test_truncated_failure_dict_ignored_as_non_vote(self):
+        results = [
+            [{"finish_reason": "length"}],
+            [{"winner": "B", "reason": "ok", "finish_reason": "stop"}],
+        ]
+        agg = aggregate_jury_votes(results, ["j1", "j2"])
+        assert agg == [{"winner": "B", "reason": "j2: ok", "agreement": "1/2"}]
+
+        all_truncated = [[{"finish_reason": "length"}], [{"finish_reason": "length"}]]
+        assert aggregate_jury_votes(all_truncated, ["j1", "j2"]) == [{}]
+
 
 # ---------------------------------------------------------------------------
 # InferenceProviderJudge
@@ -456,16 +507,151 @@ class TestInferenceProviderJudge:
         none_resp = MagicMock()
         none_resp.choices = [MagicMock()]
         none_resp.choices[0].message.content = None
+        none_resp.choices[0].finish_reason = "stop"
 
         empty_resp = MagicMock()
         empty_resp.choices = []
 
-        mock_client.chat_completion.side_effect = [none_resp, empty_resp]
+        # Each comparison retries parse once before returning {}.
+        mock_client.chat_completion.side_effect = [none_resp, none_resp, empty_resp, empty_resp]
 
         judge = InferenceProviderJudge(model="test-model")
         judge.client = mock_client
         results = judge.judge([_make_comparison(0), _make_comparison(1)])
         assert results == [{}, {}]
+        assert mock_client.chat_completion.call_count == 4
+
+    @patch("ocr_bench.backends.InferenceClient")
+    def test_uses_json_schema_by_default(self, mock_client_cls):
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+        resp = MagicMock()
+        resp.choices = [MagicMock()]
+        resp.choices[0].message.content = '{"winner": "A", "reason": "ok"}'
+        resp.choices[0].finish_reason = "stop"
+        mock_client.chat_completion.return_value = resp
+
+        judge = InferenceProviderJudge(model="test-model")
+        judge.client = mock_client
+        results = judge.judge([_make_comparison()])
+        assert results == [{"winner": "A", "reason": "ok", "finish_reason": "stop"}]
+        assert (
+            mock_client.chat_completion.call_args.kwargs["response_format"]
+            == _JSON_SCHEMA_RESPONSE_FORMAT
+        )
+        assert JUDGE_SCHEMA["additionalProperties"] is False
+
+    @patch("ocr_bench.backends.InferenceClient")
+    @pytest.mark.parametrize("status_code", [400, 422])
+    def test_json_schema_rejected_falls_back_and_caches(self, mock_client_cls, status_code):
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+
+        ok_resp = MagicMock()
+        ok_resp.choices = [MagicMock()]
+        ok_resp.choices[0].message.content = '{"winner": "A", "reason": "ok"}'
+        ok_resp.choices[0].finish_reason = "stop"
+
+        mock_client.chat_completion.side_effect = [
+            _StatusError(status_code),  # comp 0 with json_schema
+            ok_resp,  # comp 0 fallback with json_object
+            ok_resp,  # comp 1 goes straight to json_object
+        ]
+
+        judge = InferenceProviderJudge(model="test-model")
+        judge.client = mock_client
+        results = judge.judge([_make_comparison(0), _make_comparison(1)])
+        assert [r["winner"] for r in results] == ["A", "A"]
+        assert mock_client.chat_completion.call_count == 3
+        formats = [
+            call.kwargs["response_format"] for call in mock_client.chat_completion.call_args_list
+        ]
+        assert formats == [
+            _JSON_SCHEMA_RESPONSE_FORMAT,
+            _JSON_OBJECT_RESPONSE_FORMAT,
+            _JSON_OBJECT_RESPONSE_FORMAT,
+        ]
+
+    @patch("ocr_bench.backends.InferenceClient")
+    def test_per_page_400_does_not_disable_json_schema(self, mock_client_cls):
+        """If both json_schema and json_object fail with 400, keep json_schema enabled."""
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+
+        ok_resp = MagicMock()
+        ok_resp.choices = [MagicMock()]
+        ok_resp.choices[0].message.content = '{"winner": "B", "reason": "ok"}'
+        ok_resp.choices[0].finish_reason = "stop"
+
+        mock_client.chat_completion.side_effect = [
+            _StatusError(400),  # comp 0 json_schema -> 400 (oversized page)
+            _StatusError(400),  # comp 0 json_object -> 400 (still oversized)
+            ok_resp,  # comp 1 should still try json_schema
+        ]
+
+        judge = InferenceProviderJudge(model="test-model")
+        judge.client = mock_client
+        results = judge.judge([_make_comparison(0), _make_comparison(1)])
+        assert results[0] == {}
+        assert results[1]["winner"] == "B"
+        formats = [
+            call.kwargs["response_format"] for call in mock_client.chat_completion.call_args_list
+        ]
+        assert formats == [
+            _JSON_SCHEMA_RESPONSE_FORMAT,
+            _JSON_OBJECT_RESPONSE_FORMAT,
+            _JSON_SCHEMA_RESPONSE_FORMAT,
+        ]
+
+    @patch("ocr_bench.backends.InferenceClient")
+    def test_parse_retry_succeeds_on_second_attempt(self, mock_client_cls):
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+
+        bad_resp = MagicMock()
+        bad_resp.choices = [MagicMock()]
+        bad_resp.choices[0].message.content = "not valid json"
+        bad_resp.choices[0].finish_reason = "stop"
+
+        good_resp = MagicMock()
+        good_resp.choices = [MagicMock()]
+        good_resp.choices[0].message.content = '{"winner": "B", "reason": "cleaner"}'
+        good_resp.choices[0].finish_reason = "stop"
+
+        mock_client.chat_completion.side_effect = [bad_resp, good_resp]
+
+        judge = InferenceProviderJudge(model="test-model")
+        judge.client = mock_client
+        results = judge.judge([_make_comparison()])
+        assert results == [{"winner": "B", "reason": "cleaner", "finish_reason": "stop"}]
+        assert mock_client.chat_completion.call_count == 2
+
+    @patch("ocr_bench.backends.InferenceClient")
+    def test_parse_retry_gives_up_after_second_failure_and_tracks_length(self, mock_client_cls):
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+
+        trunc_resp = MagicMock()
+        trunc_resp.choices = [MagicMock()]
+        trunc_resp.choices[0].message.content = "<think>long reasoning cut off"
+        trunc_resp.choices[0].finish_reason = "length"
+
+        mock_client.chat_completion.side_effect = [trunc_resp, trunc_resp]
+
+        judge = InferenceProviderJudge(model="test-model", max_tokens=512)
+        judge.client = mock_client
+        with patch("ocr_bench.backends.logger") as mock_logger:
+            results = judge.judge([_make_comparison()])
+        assert mock_client.chat_completion.call_count == 2
+        assert results == [{"finish_reason": "length"}]
+        trunc_warnings = [
+            call
+            for call in mock_logger.warning.call_args_list
+            if call.args and call.args[0] == "judge_response_truncated"
+        ]
+        assert len(trunc_warnings) == 2
+        assert trunc_warnings[0].kwargs["finish_reason"] == "length"
+        assert trunc_warnings[0].kwargs["max_tokens"] == 512
 
     @patch("ocr_bench.backends.InferenceClient")
     def test_thinking_toggle_sent_only_for_qwen_by_default(self, mock_client_cls):
@@ -521,22 +707,82 @@ class TestOpenAICompatibleJudge:
         assert results[0]["winner"] == "B"
 
     @patch("ocr_bench.backends.OpenAI")
-    def test_uses_standard_json_object_without_vendor_extra_body_by_default(self, mock_openai_cls):
+    def test_uses_json_schema_without_vendor_extra_body_by_default(self, mock_openai_cls):
         mock_client = MagicMock()
         mock_openai_cls.return_value = mock_client
 
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = '{"winner": "tie", "reason": "equal"}'
+        mock_response.choices[0].finish_reason = "stop"
         mock_client.chat.completions.create.return_value = mock_response
 
         judge = OpenAICompatibleJudge(base_url="http://localhost:8000/v1")
         judge.client = mock_client
 
-        judge.judge([_make_comparison()])
+        results = judge.judge([_make_comparison()])
+        assert results == [{"winner": "tie", "reason": "equal", "finish_reason": "stop"}]
         call_kwargs = mock_client.chat.completions.create.call_args.kwargs
-        assert call_kwargs["response_format"] == {"type": "json_object"}
+        assert call_kwargs["response_format"] == _JSON_SCHEMA_RESPONSE_FORMAT
         assert "extra_body" not in call_kwargs
+
+    @patch("ocr_bench.backends.OpenAI")
+    @pytest.mark.parametrize("status_code", [400, 422])
+    def test_json_schema_rejected_falls_back_and_caches(self, mock_openai_cls, status_code):
+        mock_client = MagicMock()
+        mock_openai_cls.return_value = mock_client
+
+        ok_resp = MagicMock()
+        ok_resp.choices = [MagicMock()]
+        ok_resp.choices[0].message.content = '{"winner": "A", "reason": "ok"}'
+        ok_resp.choices[0].finish_reason = "stop"
+
+        mock_client.chat.completions.create.side_effect = [
+            _StatusError(status_code),
+            ok_resp,
+            ok_resp,
+        ]
+
+        judge = OpenAICompatibleJudge(base_url="http://localhost:8000/v1")
+        judge.client = mock_client
+        results = judge.judge([_make_comparison(0), _make_comparison(1)])
+        assert [r["winner"] for r in results] == ["A", "A"]
+        assert mock_client.chat.completions.create.call_count == 3
+        formats = [
+            call.kwargs["response_format"]
+            for call in mock_client.chat.completions.create.call_args_list
+        ]
+        assert formats == [
+            _JSON_SCHEMA_RESPONSE_FORMAT,
+            _JSON_OBJECT_RESPONSE_FORMAT,
+            _JSON_OBJECT_RESPONSE_FORMAT,
+        ]
+
+    @patch("ocr_bench.backends.OpenAI")
+    def test_parse_retry_and_finish_reason_length(self, mock_openai_cls):
+        mock_client = MagicMock()
+        mock_openai_cls.return_value = mock_client
+
+        bad_resp = MagicMock()
+        bad_resp.choices = [MagicMock()]
+        bad_resp.choices[0].message.content = "unparseable"
+        bad_resp.choices[0].finish_reason = "length"
+
+        good_resp = MagicMock()
+        good_resp.choices = [MagicMock()]
+        good_resp.choices[0].message.content = '{"winner": "A", "reason": "ok"}'
+        good_resp.choices[0].finish_reason = "stop"
+
+        mock_client.chat.completions.create.side_effect = [bad_resp, good_resp]
+
+        judge = OpenAICompatibleJudge(base_url="http://localhost:8000/v1", reasoning_effort="high")
+        judge.client = mock_client
+        results = judge.judge([_make_comparison()])
+        assert results == [{"winner": "A", "reason": "ok", "finish_reason": "stop"}]
+        assert mock_client.chat.completions.create.call_count == 2
+        assert mock_client.chat.completions.create.call_args.kwargs["extra_body"] == {
+            "reasoning_effort": "high"
+        }
 
     @patch("ocr_bench.backends.OpenAI")
     def test_explicit_extra_body_is_forwarded(self, mock_openai_cls):
@@ -545,6 +791,7 @@ class TestOpenAICompatibleJudge:
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = '{"winner": "A", "reason": "ok"}'
+        mock_response.choices[0].finish_reason = "stop"
         mock_client.chat.completions.create.return_value = mock_response
 
         judge = OpenAICompatibleJudge(
@@ -565,4 +812,4 @@ class TestOpenAICompatibleJudge:
         ie_judge.judge([_make_comparison()])
         ie_kwargs = mock_client.chat.completions.create.call_args.kwargs
         assert ie_kwargs["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
-        assert ie_kwargs["response_format"] == {"type": "json_object"}
+        assert ie_kwargs["response_format"] == _JSON_SCHEMA_RESPONSE_FORMAT

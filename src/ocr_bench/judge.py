@@ -267,6 +267,7 @@ JUDGE_SCHEMA: dict[str, Any] = {
         "reason": {"type": "string"},
     },
     "required": ["winner", "reason"],
+    "additionalProperties": False,
 }
 
 # Max characters of OCR text to include per output in the prompt.
