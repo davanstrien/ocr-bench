@@ -636,14 +636,14 @@ def _truncation_note(label: str) -> str:
 # (byte-stable) prompt constant.
 _JSON_INSTRUCTION_ANCHOR = "Respond with JSON only (no markdown fences"
 
-# Escape literal closing delimiter tags inside OCR text so hostile or unusual
-# document content cannot break out of the <output_a> / <output_b> blocks.
-_XML_CLOSING_DELIM_RE = re.compile(r"</\s*output_[ab](?:\s[^>]*)?>", re.IGNORECASE)
+# Escape literal opening/closing delimiter tags inside OCR text so hostile or
+# unusual document content cannot break out of or spoof <output_a>/<output_b>.
+_XML_DELIM_RE = re.compile(r"<\s*/?\s*output_[ab](?:[\s/][^>]*)?>", re.IGNORECASE)
 
 
 def _escape_xml_delimiters(text: str) -> str:
-    """Escape literal ``</output_a>`` / ``</output_b>`` closing tags inside OCR text."""
-    return _XML_CLOSING_DELIM_RE.sub(
+    """Escape literal ``<output_a>`` / ``</output_a>`` / ``<output_b>`` / ``</output_b>`` tags."""
+    return _XML_DELIM_RE.sub(
         lambda m: m.group(0).replace("<", "&lt;").replace(">", "&gt;"),
         text,
     )
