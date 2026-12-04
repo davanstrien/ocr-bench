@@ -11,9 +11,9 @@ current behaviour.
 
 ### New
 
-- **Structured JSON Schema output (`response_format: json_schema`):** `InferenceProviderJudge` and `OpenAICompatibleJudge` (including `.hf.jobs` endpoints, replacing legacy `extra_body={"guided_json": ...}`) now enforce `JUDGE_SCHEMA` (with `additionalProperties: False`) via OpenAI-standard `response_format: json_schema`, with cached per-backend fallback to `{"type": "json_object"}` if an endpoint rejects `json_schema` with HTTP 400/422.
-- **`--reasoning-effort` flag:** added `--reasoning-effort {none,low,high,xhigh}` to `judge` and `bench`, threaded into all judge backends (without overriding it with `enable_thinking: False`), recorded in `metadata` and the results card, and included in `evaluation_provenance_hash` when set.
-- **Parse retry, `finish_reason` tracking, and per-model failure breakdown:** judge backends now retry once on empty or unparseable responses (distinct from transport retries), log structured warnings when `finish_reason == "length"`, and report truncated judge calls and per-model failed comparison counts in `judge` CLI output and `metadata` (`judge_truncated_calls`, `judge_failures_by_model`).
+- **Structured JSON Schema output (`response_format: json_schema`):** `InferenceProviderJudge` and `OpenAICompatibleJudge` (including `.hf.jobs` endpoints, replacing legacy `extra_body={"guided_json": ...}`) now enforce `JUDGE_SCHEMA` (with `additionalProperties: False`) via OpenAI-standard `response_format: json_schema` using a fresh per-call payload dict, with cached per-backend fallback to `{"type": "json_object"}` only once a fallback request succeeds after an HTTP 400/422 rejection.
+- **`--reasoning-effort` flag:** added `--reasoning-effort {none,low,medium,high,xhigh}` to `judge` and `bench`, threaded into all judge backends (preserving `enable_thinking: False` when explicitly set to `none` on thinking-default backends), recorded in `metadata`, the results card, and `share` (`board.json` and shared card), and included in `evaluation_provenance_hash` when set.
+- **Parse retry, `finish_reason` tracking, and per-model failure breakdown:** judge backends now retry once on empty or unparseable responses (skipping the retry when `finish_reason == "length"` so truncated calls are neither duplicated nor undercounted), log structured warnings when `finish_reason == "length"`, and report truncated judge calls and per-model failed comparison counts in `judge` CLI output and `metadata` (`judge_truncated_calls`, `judge_failures_by_model`).
 
 ## [0.0.9] - 2026-12-04
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import abc
+import copy
 import hashlib
 import os
 from collections import Counter
@@ -97,7 +98,7 @@ def _is_fatal(exc: BaseException) -> bool:
 
 
 # Valid values for --reasoning-effort passed to judge backends.
-REASONING_EFFORT_CHOICES: tuple[str, ...] = ("none", "low", "high", "xhigh")
+REASONING_EFFORT_CHOICES: tuple[str, ...] = ("none", "low", "medium", "high", "xhigh")
 
 # OpenAI-standard structured output format enforcing JUDGE_SCHEMA. Supported by
 # vLLM (HF Jobs / self-hosted), OpenAI, and most HF Inference Providers. When an
@@ -112,6 +113,15 @@ _JSON_SCHEMA_RESPONSE_FORMAT: dict[str, Any] = {
     },
 }
 _JSON_OBJECT_RESPONSE_FORMAT: dict[str, Any] = {"type": "json_object"}
+
+
+def _fresh_response_format(using_json_schema: bool) -> dict[str, Any]:
+    """Return a fresh response_format dict so provider SDKs cannot mutate shared state."""
+    return (
+        copy.deepcopy(_JSON_SCHEMA_RESPONSE_FORMAT)
+        if using_json_schema
+        else dict(_JSON_OBJECT_RESPONSE_FORMAT)
+    )
 
 
 def _extract_content(response: Any) -> str:
@@ -152,12 +162,10 @@ def _parse_with_one_retry(
     if truncation occurred so callers can count truncated calls, or ``{}``
     otherwise.
     """
-    saw_truncated = False
     for attempt in range(2):
         response = request_fn()
         finish_reason = _extract_finish_reason(response)
         if finish_reason == "length":
-            saw_truncated = True
             logger.warning(
                 "judge_response_truncated",
                 backend=backend_name,
@@ -189,6 +197,10 @@ def _parse_with_one_retry(
         if result:
             result["finish_reason"] = finish_reason
             return result
+        # Do not retry length-truncated outputs: at temperature 0 a second call
+        # will almost certainly hit the same max_tokens ceiling and double spend.
+        if finish_reason == "length":
+            return {"finish_reason": "length"}
         if attempt == 0:
             logger.info(
                 "judge_parse_retry",
@@ -196,7 +208,7 @@ def _parse_with_one_retry(
                 sample=comp.sample_idx,
                 finish_reason=finish_reason,
             )
-    return {"finish_reason": "length"} if saw_truncated else {}
+    return {}
 
 
 class JudgeBackend(abc.ABC):
@@ -227,21 +239,12 @@ class JudgeBackend(abc.ABC):
             if using_json_schema and _http_status(exc) in (400, 422):
                 fallback_kwargs: dict[str, Any] = {
                     **kwargs,
-                    "response_format": _JSON_OBJECT_RESPONSE_FORMAT,
+                    "response_format": _fresh_response_format(False),
                 }
-                try:
-                    response = send_fn(**fallback_kwargs)
-                except Exception as fallback_exc:
-                    if _http_status(fallback_exc) in (400, 422):
-                        raise
-                    self._use_json_schema = False
-                    logger.warning(
-                        "json_schema_fallback",
-                        backend=self.name,
-                        status=_http_status(exc),
-                        error=str(exc),
-                    )
-                    raise
+                # Only cache _use_json_schema = False when json_object actually
+                # succeeds: a transient 429/503 or per-page 400 on fallback does
+                # not prove json_schema is unsupported.
+                response = send_fn(**fallback_kwargs)
                 self._use_json_schema = False
                 logger.warning(
                     "json_schema_fallback",
@@ -351,7 +354,10 @@ class InferenceProviderJudge(JudgeBackend):
                 merged["reasoning_effort"] = reasoning_effort
             self.extra_body: dict[str, Any] | None = merged
         elif reasoning_effort is not None:
-            self.extra_body = {"reasoning_effort": reasoning_effort}
+            body: dict[str, Any] = {"reasoning_effort": reasoning_effort}
+            if reasoning_effort == "none" and provider == "novita" and "qwen" in model.lower():
+                body["chat_template_kwargs"] = {"enable_thinking": False}
+            self.extra_body = body
         elif provider == "novita" and "qwen" in model.lower():
             self.extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
         elif "qwen" in model.lower():
@@ -367,9 +373,7 @@ class InferenceProviderJudge(JudgeBackend):
             "messages": comp.messages,
             "max_tokens": self.max_tokens,
             "temperature": 0.0,
-            "response_format": (
-                _JSON_SCHEMA_RESPONSE_FORMAT if using_json_schema else _JSON_OBJECT_RESPONSE_FORMAT
-            ),
+            "response_format": _fresh_response_format(using_json_schema),
         }
         if self.extra_body is not None:
             kwargs["extra_body"] = self.extra_body
@@ -436,9 +440,7 @@ class OpenAICompatibleJudge(JudgeBackend):
             "temperature": self.temperature,
         }
         if not has_guided_json:
-            kwargs["response_format"] = (
-                _JSON_SCHEMA_RESPONSE_FORMAT if using_json_schema else _JSON_OBJECT_RESPONSE_FORMAT
-            )
+            kwargs["response_format"] = _fresh_response_format(using_json_schema)
         if self.extra_body is not None:
             kwargs["extra_body"] = self.extra_body
         return self._send_with_schema_fallback(
@@ -511,7 +513,7 @@ def parse_judge_spec(
                 base_url += "/v1"
             ie_extra_body = (
                 {"chat_template_kwargs": {"enable_thinking": False}}
-                if reasoning_effort is None
+                if reasoning_effort in (None, "none")
                 else None
             )
             return OpenAICompatibleJudge(

@@ -207,6 +207,25 @@ class TestParseJudgeSpec:
         assert "guided_json" not in backend.extra_body
 
     @patch("ocr_bench.backends.OpenAI")
+    @patch("ocr_bench.backends.InferenceClient")
+    @patch("huggingface_hub.get_token", return_value="hf_test_token")
+    @pytest.mark.parametrize(
+        "spec",
+        [
+            "novita:Qwen/Qwen3.8-27B",
+            "https://abc.endpoints.huggingface.cloud",
+        ],
+    )
+    def test_reasoning_effort_none_preserves_enable_thinking_false(
+        self, mock_get_token, mock_hf_client, mock_openai, spec
+    ):
+        backend = parse_judge_spec(spec, reasoning_effort="none")
+        assert backend.extra_body == {
+            "reasoning_effort": "none",
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+
+    @patch("ocr_bench.backends.OpenAI")
     @patch("huggingface_hub.get_token", return_value="hf_test_token")
     @pytest.mark.parametrize(
         "url",
@@ -627,7 +646,8 @@ class TestInferenceProviderJudge:
         assert mock_client.chat_completion.call_count == 2
 
     @patch("ocr_bench.backends.InferenceClient")
-    def test_parse_retry_gives_up_after_second_failure_and_tracks_length(self, mock_client_cls):
+    def test_length_truncated_output_skips_retry_and_reports_length(self, mock_client_cls):
+        """A finish_reason='length' failure is not retried (avoids doubling cutoff spend)."""
         mock_client = MagicMock()
         mock_client_cls.return_value = mock_client
 
@@ -636,22 +656,82 @@ class TestInferenceProviderJudge:
         trunc_resp.choices[0].message.content = "<think>long reasoning cut off"
         trunc_resp.choices[0].finish_reason = "length"
 
-        mock_client.chat_completion.side_effect = [trunc_resp, trunc_resp]
+        mock_client.chat_completion.return_value = trunc_resp
 
         judge = InferenceProviderJudge(model="test-model", max_tokens=512)
         judge.client = mock_client
         with patch("ocr_bench.backends.logger") as mock_logger:
             results = judge.judge([_make_comparison()])
-        assert mock_client.chat_completion.call_count == 2
+        assert mock_client.chat_completion.call_count == 1
         assert results == [{"finish_reason": "length"}]
         trunc_warnings = [
             call
             for call in mock_logger.warning.call_args_list
             if call.args and call.args[0] == "judge_response_truncated"
         ]
-        assert len(trunc_warnings) == 2
+        assert len(trunc_warnings) == 1
         assert trunc_warnings[0].kwargs["finish_reason"] == "length"
         assert trunc_warnings[0].kwargs["max_tokens"] == 512
+
+    @patch("ocr_bench.backends.InferenceClient")
+    def test_fallback_transient_error_does_not_disable_json_schema(self, mock_client_cls):
+        """A 400 on json_schema followed by 503 on fallback does not disable json_schema."""
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+
+        ok_resp = MagicMock()
+        ok_resp.choices = [MagicMock()]
+        ok_resp.choices[0].message.content = '{"winner": "A", "reason": "ok"}'
+        ok_resp.choices[0].finish_reason = "stop"
+
+        mock_client.chat_completion.side_effect = [
+            _StatusError(400),  # attempt 1: json_schema -> 400
+            _StatusError(503),  # attempt 1 fallback: json_object -> transient 503
+            ok_resp,  # stamina retry: json_schema still enabled and succeeds
+        ]
+
+        judge = InferenceProviderJudge(model="test-model")
+        judge.client = mock_client
+        with patch("stamina.instrumentation"):
+            results = judge.judge([_make_comparison()])
+        assert results == [{"winner": "A", "reason": "ok", "finish_reason": "stop"}]
+        assert judge._use_json_schema is True
+        formats = [
+            call.kwargs["response_format"] for call in mock_client.chat_completion.call_args_list
+        ]
+        assert formats == [
+            _JSON_SCHEMA_RESPONSE_FORMAT,
+            _JSON_OBJECT_RESPONSE_FORMAT,
+            _JSON_SCHEMA_RESPONSE_FORMAT,
+        ]
+
+    @patch("ocr_bench.backends.InferenceClient")
+    def test_response_format_dict_is_isolated_per_call(self, mock_client_cls):
+        """In-place mutation of response_format by a provider SDK cannot poison later calls."""
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+
+        ok_resp = MagicMock()
+        ok_resp.choices = [MagicMock()]
+        ok_resp.choices[0].message.content = '{"winner": "A", "reason": "ok"}'
+        ok_resp.choices[0].finish_reason = "stop"
+
+        seen_strict: list[bool] = []
+
+        def mutating_call(**kwargs):
+            rf = kwargs["response_format"]
+            seen_strict.append(rf["json_schema"]["strict"])
+            rf["json_schema"]["strict"] = False  # simulate provider in-place mutation
+            return ok_resp
+
+        mock_client.chat_completion.side_effect = mutating_call
+
+        judge = InferenceProviderJudge(model="test-model")
+        judge.client = mock_client
+        results = judge.judge([_make_comparison(0), _make_comparison(1)])
+        assert [r["winner"] for r in results] == ["A", "A"]
+        assert seen_strict == [True, True]
+        assert _JSON_SCHEMA_RESPONSE_FORMAT["json_schema"]["strict"] is True
 
     @patch("ocr_bench.backends.InferenceClient")
     def test_thinking_toggle_sent_only_for_qwen_by_default(self, mock_client_cls):
@@ -759,14 +839,14 @@ class TestOpenAICompatibleJudge:
         ]
 
     @patch("ocr_bench.backends.OpenAI")
-    def test_parse_retry_and_finish_reason_length(self, mock_openai_cls):
+    def test_parse_retry_on_stop_unparseable_and_reasoning_effort(self, mock_openai_cls):
         mock_client = MagicMock()
         mock_openai_cls.return_value = mock_client
 
         bad_resp = MagicMock()
         bad_resp.choices = [MagicMock()]
         bad_resp.choices[0].message.content = "unparseable"
-        bad_resp.choices[0].finish_reason = "length"
+        bad_resp.choices[0].finish_reason = "stop"
 
         good_resp = MagicMock()
         good_resp.choices = [MagicMock()]

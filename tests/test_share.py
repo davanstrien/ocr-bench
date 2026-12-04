@@ -1679,3 +1679,22 @@ class TestRankRangeAndCoverage:
         evaluation = _evaluation(_results(range(20)))
         evaluation.metadata["ocr_bench_version"] = recorded
         assert _plan(evaluation).settings["judged_with_version"] == ""
+
+    def test_reasoning_effort_is_published_in_board_json_and_card(self):
+        ev_none = _evaluation(_results(range(20)))
+        ev_none.metadata["reasoning_effort"] = "none"
+        ev_high = _evaluation(_results(range(20)))
+        ev_high.metadata["reasoning_effort"] = "high"
+
+        plan_none = _plan(ev_none)
+        plan_high = _plan(ev_high)
+        assert plan_none.settings["reasoning_effort"] == "none"
+        assert plan_high.settings["reasoning_effort"] == "high"
+        assert plan_none.files["board.json"] != plan_high.files["board.json"]
+        assert "reasoning effort `high`" in plan_high.files["README.md"].decode()
+        assert "reasoning effort `none`" in plan_none.files["README.md"].decode()
+
+        ev_unset = _evaluation(_results(range(20)))
+        plan_unset = _plan(ev_unset)
+        assert plan_unset.settings["reasoning_effort"] is None
+        assert "reasoning effort" not in plan_unset.files["README.md"].decode()

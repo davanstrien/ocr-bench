@@ -50,7 +50,7 @@ class TestBuildParser:
         assert args.judge_text_mode == "normalized"
         assert args.reasoning_effort is None
 
-    @pytest.mark.parametrize("effort", ["none", "low", "high", "xhigh"])
+    @pytest.mark.parametrize("effort", ["none", "low", "medium", "high", "xhigh"])
     def test_judge_reasoning_effort_choices(self, effort):
         parser = build_parser()
         args = parser.parse_args(["judge", "user/dataset", "--reasoning-effort", effort])
@@ -59,7 +59,7 @@ class TestBuildParser:
     def test_judge_reasoning_effort_rejects_unknown(self):
         parser = build_parser()
         with pytest.raises(SystemExit):
-            parser.parse_args(["judge", "user/dataset", "--reasoning-effort", "medium"])
+            parser.parse_args(["judge", "user/dataset", "--reasoning-effort", "invalid"])
 
     @pytest.mark.parametrize(
         "flag", ["--max-ocr-text-len", "--judge-image-dim", "--max-samples", "--max-tokens"]
