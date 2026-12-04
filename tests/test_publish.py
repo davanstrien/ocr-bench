@@ -248,6 +248,7 @@ class TestEvaluationProvenanceHash:
             ("max_tokens", 2048),
             ("preprocessing_version", 1),
             ("reasoning_effort", "low"),
+            ("both_orders", True),
         ],
     )
     def test_changes_when_guarded_input_changes(self, field, changed):
@@ -1340,3 +1341,81 @@ class TestBuildReadme:
         readme = _build_readme("user/results", rows, board, self._metadata_with_failed({}))
         assert "## ⚠ Failed outputs" not in readme
         assert "⚠" not in readme
+
+    def test_surfaces_both_orders_and_order_bias_diagnostics(self):
+        from ocr_bench.publish import _build_readme, _parquet_bytes
+
+        board = _make_board()
+        rows = build_leaderboard_rows(board)
+        meta = EvalMetadata(
+            source_dataset="user/data",
+            judge_models=["org/judge"],
+            seed=42,
+            max_samples=10,
+            total_comparisons=20,
+            valid_comparisons=20,
+            both_orders=True,
+            both_order_pairs=10,
+            order_consistency=0.8,
+            hard_flip_rate=0.1,
+            first_shown_win_rate=0.55,
+        )
+        readme = _build_readme("user/results", rows, board, meta)
+        assert "- **Presentation order**: both A/B orders (half-weighted)" in readme
+        assert "10 both-order pairs" in readme
+        assert "consistency 80.0%" in readme
+        assert "hard flip rate 10.0%" in readme
+        assert "first-shown win rate 55.0%" in readme
+
+        # Metadata row round-trips cleanly alongside a legacy row lacking the new columns.
+        new_row = build_metadata_row(meta)
+        legacy_row = {
+            k: v
+            for k, v in new_row.items()
+            if k
+            not in {
+                "both_orders",
+                "both_order_pairs",
+                "order_consistency",
+                "hard_flip_rate",
+                "first_shown_win_rate",
+            }
+        }
+        aligned = _align_metadata_rows([legacy_row, new_row])
+        assert aligned[0]["both_orders"] is None
+        assert aligned[1]["both_orders"] is True
+        assert aligned[1]["order_consistency"] == pytest.approx(0.8)
+        assert len(_parquet_bytes(aligned)) > 0
+
+    def test_load_existing_comparisons_reads_and_defaults_judge_model_and_finish_reason(self):
+        rows = [
+            {
+                "sample_idx": 0,
+                "model_a": "a",
+                "model_b": "b",
+                "winner": "A",
+                "reason": "better",
+                "agreement": "1/1",
+                "shown_first": "A",
+                "judge_model": "org/judge-1",
+                "finish_reason": "stop",
+                "provenance_hash": "h",
+            },
+            {
+                # Legacy row without judge_model / finish_reason columns.
+                "sample_idx": 1,
+                "model_a": "a",
+                "model_b": "b",
+                "winner": "B",
+                "reason": "clearer",
+                "agreement": "1/1",
+                "shown_first": "B",
+                "provenance_hash": "h",
+            },
+        ]
+        with patch("ocr_bench.publish.load_dataset", return_value=rows):
+            loaded = load_existing_comparisons("user/results")
+        assert loaded[0].judge_model == "org/judge-1"
+        assert loaded[0].finish_reason == "stop"
+        assert loaded[1].judge_model == ""
+        assert loaded[1].finish_reason == ""

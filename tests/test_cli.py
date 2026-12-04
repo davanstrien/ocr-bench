@@ -1496,14 +1496,15 @@ class TestCmdJudgeHardeningTelemetry:
         assert len(published) == 1
         meta = published[0]
         assert meta.reasoning_effort == "low"
-        # 2 pages * 3 pairs = 6 comparisons; 4 involve ModelC and fail truncated.
-        assert meta.judge_truncated_calls == 4
-        assert meta.judge_failures_by_model == {"ModelA": 2, "ModelB": 2, "ModelC": 4}
+        # 2 pages * 3 pairs * 2 presentation orders = 12 comparisons;
+        # 8 involve ModelC and fail truncated.
+        assert meta.judge_truncated_calls == 8
+        assert meta.judge_failures_by_model == {"ModelA": 4, "ModelB": 4, "ModelC": 8}
 
         out = " ".join(capsys.readouterr().out.split())
-        assert "4 judge call(s) were truncated" in out
-        assert "4/6 comparison(s) returned no valid judge verdict" in out
-        assert "ModelC: 4" in out
+        assert "8 judge call(s) were truncated" in out
+        assert "8/12 comparison(s) returned no valid judge verdict" in out
+        assert "ModelC: 8" in out
 
     def test_truncation_warning_printed_before_all_failed_abort(self, monkeypatch, capsys):
         from ocr_bench.backends import JudgeBackend
@@ -1526,9 +1527,9 @@ class TestCmdJudgeHardeningTelemetry:
             cli.cmd_judge(args)
         assert exc_info.value.code == 1
         out = " ".join(capsys.readouterr().out.split())
-        assert "1 judge call(s) were truncated" in out
-        assert "ModelA: 1" in out
-        assert "0/1 judge calls returned a valid verdict" in out
+        assert "2 judge call(s) were truncated" in out
+        assert "ModelA: 2" in out
+        assert "0/2 judge calls returned a valid verdict" in out
 
     def test_jury_counts_truncated_call_even_when_other_judge_succeeds(self, monkeypatch):
         from ocr_bench.backends import JudgeBackend
@@ -1577,5 +1578,43 @@ class TestCmdJudgeHardeningTelemetry:
         )
         cli.cmd_judge(args)
         assert len(published) == 1
-        assert published[0].judge_truncated_calls == 2
-        assert published[0].judge_failures_by_model == {}
+        # 2 pages * 1 pair * 2 orders = 4 calls to j1 (all truncated) + 4 calls to j2 (all valid).
+        assert published[0].judge_truncated_calls == 4
+        assert published[0].judge_failures_by_model == {"ModelA": 4, "ModelB": 4}
+
+
+class TestBothOrdersCliFlags:
+    def test_judge_and_bench_default_to_both_orders(self):
+        parser = build_parser()
+        assert parser.parse_args(["judge", "user/ds"]).both_orders is True
+        assert parser.parse_args(["judge", "user/ds", "--both-orders"]).both_orders is True
+        assert parser.parse_args(["judge", "user/ds", "--single-order"]).both_orders is False
+
+        assert parser.parse_args(["bench", "in/ds", "out/ds"]).both_orders is True
+        assert parser.parse_args(["bench", "in/ds", "out/ds", "--both-orders"]).both_orders is True
+        assert (
+            parser.parse_args(["bench", "in/ds", "out/ds", "--single-order"]).both_orders is False
+        )
+
+    @pytest.mark.parametrize("cmd", [["judge", "user/ds"], ["bench", "in/ds", "out/ds"]])
+    def test_both_orders_and_single_order_are_mutually_exclusive(self, cmd):
+        with pytest.raises(SystemExit):
+            build_parser().parse_args([*cmd, "--both-orders", "--single-order"])
+
+    def test_bench_forwards_single_order_to_cmd_judge(self, monkeypatch):
+        seen_judge_args: list = []
+
+        monkeypatch.setattr(cli, "_prepare_destination", lambda *a, **k: None)
+        monkeypatch.setattr(cli, "cmd_run", lambda _args: [])
+        monkeypatch.setattr(cli, "cmd_judge", lambda args: seen_judge_args.append(args))
+        monkeypatch.setattr(cli, "cmd_view", lambda _args: None)
+
+        cli.cmd_bench(
+            build_parser().parse_args(
+                ["bench", "in/ds", "out/ds", "--single-order", "--no-publish"]
+            )
+        )
+        assert seen_judge_args[-1].both_orders is False
+
+        cli.cmd_bench(build_parser().parse_args(["bench", "in/ds", "out/ds", "--no-publish"]))
+        assert seen_judge_args[-1].both_orders is True

@@ -854,10 +854,11 @@ class TestBuildComparisons:
         ocr_columns = {"ocr_model_a": "ModelA", "ocr_model_b": "ModelB"}
         # min_chars=0 isolates this from the blank-pair filter (toy text is short)
         comps = build_comparisons(ds, ocr_columns, min_chars=0)
-        assert len(comps) == 1
-        comp = comps[0]
-        assert comp.text_a == "text from model A"
-        assert comp.text_b == "text from model B"
+        assert len(comps) == 2  # both presentation orders by default
+        assert [c.swapped for c in comps] == [False, True]
+        for comp in comps:
+            assert comp.text_a == "text from model A"
+            assert comp.text_b == "text from model B"
 
     def test_defaults_to_default_criteria(self):
         ds = self._make_dataset()
@@ -918,9 +919,8 @@ class TestBuildComparisons:
             },
         ]
         comps = build_comparisons(ds, {"ocr_a": "A", "ocr_b": "B"})
-        assert len(comps) == 1
-        assert comps[0].text_a == ""
-        assert comps[0].auto_result is None
+        assert len(comps) == 2
+        assert all(c.text_a == "" and c.auto_result is None for c in comps)
 
     def test_nan_column_in_a_dataset_is_read_as_empty(self):
         """Column access on an HF Dataset applies the same rule (a float NaN column)."""
@@ -934,8 +934,11 @@ class TestBuildComparisons:
             }
         )
         comps = build_comparisons(ds, {"ocr_a": "A", "ocr_b": "B"})
-        # Row 0: "" against real text is judged. Row 1: both under min_chars.
-        assert [(c.sample_idx, c.text_a) for c in comps] == [(0, "")]
+        # Row 0: "" against real text is judged (both orders). Row 1: both under min_chars.
+        assert [(c.sample_idx, c.text_a, c.swapped) for c in comps] == [
+            (0, "", False),
+            (0, "", True),
+        ]
 
     def test_sentinel_excludes_only_affected_pairs(self):
         """With 3 models where one is a sentinel, only the pair between the two
@@ -963,7 +966,8 @@ class TestBuildComparisons:
             for i in range(10)
         ]
         comps = build_comparisons(ds, {"col_a": "A", "col_b": "B"}, max_samples=3, min_chars=0)
-        assert len(comps) == 3
+        assert len(comps) == 6  # 3 sampled pages x 2 presentation orders
+        assert len({c.sample_idx for c in comps}) == 3
 
     def test_skip_samples_excludes_judged_pair_sample(self):
         """skip_samples excludes the exact (pair, sample) already judged."""
@@ -983,7 +987,7 @@ class TestBuildComparisons:
         )
         pair_set = {(c.model_a, c.model_b) for c in comps}
         assert ("ModelA", "ModelB") not in pair_set
-        assert len(comps) == 2  # ModelA-ModelC, ModelB-ModelC
+        assert len(comps) == 4  # (ModelA-ModelC, ModelB-ModelC) x 2 orders
 
     def test_skip_samples_symmetric(self):
         """Skipping (A, B) sample 0 should also skip (B, A) sample 0."""
@@ -1034,7 +1038,7 @@ class TestBuildComparisons:
         ]
         ocr_columns = {"col_a": "A", "col_b": "B", "col_c": "C"}
         comps = build_comparisons(ds, ocr_columns, skip_samples=None, min_chars=0)
-        assert len(comps) == 3  # All C(3,2) pairs
+        assert len(comps) == 6  # All C(3,2) pairs x 2 orders
 
     def test_skip_all_pairs_skips_image_encoding(self):
         """When all pairs for a row are skipped, image_to_base64 is not called."""
@@ -1146,14 +1150,13 @@ class TestBlankPairFiltering:
         # Empty vs full page is a real signal (the full-text model should win),
         # so it must NOT be filtered — only both-below-threshold is skipped.
         comps = build_comparisons(self._ds("", self.LONG_A), {"col_a": "A", "col_b": "B"})
-        assert len(comps) == 1
-        assert comps[0].auto_result is None
+        assert len(comps) == 2
+        assert all(c.auto_result is None for c in comps)
 
     def test_both_long_distinct_kept_for_judging(self):
         comps = build_comparisons(self._ds(self.LONG_A, self.LONG_B), {"col_a": "A", "col_b": "B"})
-        assert len(comps) == 1
-        assert comps[0].auto_result is None
-        assert comps[0].messages  # image + prompt built
+        assert len(comps) == 2
+        assert all(c.auto_result is None and c.messages for c in comps)
 
     def test_custom_min_chars_threshold(self):
         # "hello world" (11 chars) survives a threshold of 5 but not the default.
@@ -1218,8 +1221,8 @@ class TestAutoTie:
         comps = build_comparisons(ds, {"col_a": "A", "col_b": "B", "col_c": "C"})
         autos = [c for c in comps if c.auto_result is not None]
         judged = [c for c in comps if c.auto_result is None]
-        assert len(autos) == 1  # A vs B identical
-        assert len(judged) == 2  # A vs C, B vs C
+        assert len(autos) == 1  # A vs B identical — never doubled in both-order mode
+        assert len(judged) == 4  # (A vs C, B vs C) x 2 presentation orders
         assert all(c.messages for c in judged)
 
 
@@ -1301,6 +1304,7 @@ class TestDisplayOrder:
 
     def _in_batches(self, dataset, order, **kwargs):
         """Build the grid as the adaptive loop does: one call per five pages, same seed."""
+        kwargs.setdefault("both_orders", False)
         comparisons = []
         for start in range(0, len(order), 5):
             comparisons += build_comparisons(
@@ -1334,20 +1338,26 @@ class TestDisplayOrder:
     def test_batches_show_each_comparison_as_one_pass_does(self):
         dataset = self._dataset(40)
         order = judging_order(sample_indices(40, None, 42), 42)
-        one_pass = build_comparisons(dataset, self.COLUMNS, indices=order, seed=42)
+        one_pass = build_comparisons(
+            dataset, self.COLUMNS, indices=order, seed=42, both_orders=False
+        )
         assert self._order(self._in_batches(dataset, order)) == self._order(one_pass)
 
     def test_resume_keeps_the_order_of_the_comparisons_still_to_judge(self):
         dataset = self._dataset(20)
         order = list(range(20))
-        full = self._order(build_comparisons(dataset, self.COLUMNS, indices=order, seed=42))
+        full = self._order(
+            build_comparisons(dataset, self.COLUMNS, indices=order, seed=42, both_orders=False)
+        )
         # Pages 0-9 of one pair and every page of another are already judged.
         skip = {
             ("model-0", "model-1"): set(range(10)),
             ("model-3", "model-2"): set(range(20)),
         }
         resumed = self._order(
-            build_comparisons(dataset, self.COLUMNS, indices=order, seed=42, skip_samples=skip)
+            build_comparisons(
+                dataset, self.COLUMNS, indices=order, seed=42, skip_samples=skip, both_orders=False
+            )
         )
         assert len(resumed) == len(full) - 30
         assert all(full[key] == swapped for key, swapped in resumed.items())
@@ -1355,12 +1365,12 @@ class TestDisplayOrder:
     def test_skipped_pairs_do_not_shift_the_order_of_the_others(self):
         # An empty pair, an error output and an auto-tie are not sent to a judge.
         dataset = self._dataset(10)
-        full = self._order(build_comparisons(dataset, self.COLUMNS, seed=42))
+        full = self._order(build_comparisons(dataset, self.COLUMNS, seed=42, both_orders=False))
         dataset[0]["col_0"] = ""
         dataset[0]["col_1"] = ""
         dataset[1]["col_2"] = "[OCR ERROR]"
         dataset[2]["col_3"] = dataset[2]["col_4"]
-        comparisons = build_comparisons(dataset, self.COLUMNS, seed=42)
+        comparisons = build_comparisons(dataset, self.COLUMNS, seed=42, both_orders=False)
         judged = self._order(c for c in comparisons if c.auto_result is None)
         # (page 0: models 0 and 1) + (page 1: model 2 with 8 others) + (page 2: models 3 and 4)
         assert len(judged) == len(full) - 1 - 8 - 1
@@ -1375,7 +1385,7 @@ class TestDisplayOrder:
                 (c.sample_idx, frozenset((c.model_a, c.model_b))): (
                     c.model_b if c.swapped else c.model_a
                 )
-                for c in build_comparisons(dataset, columns, seed=42)
+                for c in build_comparisons(dataset, columns, seed=42, both_orders=False)
             }
 
         assert first_shown(reversed_columns) == first_shown(self.COLUMNS)
@@ -1447,6 +1457,73 @@ class TestDisplayOrder:
             prompt = c.messages[0]["content"][1]["text"]
             first, second = (c.text_b, c.text_a) if c.swapped else (c.text_a, c.text_b)
             assert prompt.index(first) < prompt.index(second)
+
+
+class TestBothOrders:
+    """Both-order comparison building (default) and per-order resume skipping."""
+
+    LONG_A = "Transcription from model alpha with plenty of words."
+    LONG_B = "Transcription from model beta with different words."
+
+    def _ds(self, text_a: str = LONG_A, text_b: str = LONG_B):
+        return [{"image": Image.new("RGB", (60, 60)), "col_a": text_a, "col_b": text_b}]
+
+    def test_both_orders_default_emits_unswapped_then_swapped_and_encodes_image_once(self):
+        from unittest.mock import patch
+
+        with patch("ocr_bench.judge.image_to_base64", return_value="b64") as mock_img:
+            comps = build_comparisons(self._ds(), {"col_a": "Alpha", "col_b": "Beta"})
+            mock_img.assert_called_once()
+        assert len(comps) == 2
+        assert [c.swapped for c in comps] == [False, True]
+        p0 = comps[0].messages[0]["content"][1]["text"]
+        p1 = comps[1].messages[0]["content"][1]["text"]
+        assert p0.index(self.LONG_A) < p0.index(self.LONG_B)
+        assert p1.index(self.LONG_B) < p1.index(self.LONG_A)
+
+    def test_both_orders_auto_tie_remains_single_row(self):
+        comps = build_comparisons(
+            self._ds(self.LONG_A, self.LONG_A), {"col_a": "Alpha", "col_b": "Beta"}
+        )
+        assert len(comps) == 1
+        assert comps[0].auto_result is not None
+        assert comps[0].auto_result["agreement"] == "auto"
+
+    def test_skip_orders_skips_only_completed_order_symmetrically(self):
+        # Order with Alpha first already done (keyed with reversed model order).
+        comps = build_comparisons(
+            self._ds(),
+            {"col_a": "Alpha", "col_b": "Beta"},
+            skip_orders={("Beta", "Alpha", 0): {"Alpha"}},
+        )
+        assert len(comps) == 1
+        assert comps[0].swapped is True  # Beta first
+
+        # Both orders already done -> nothing built, image not encoded.
+        from unittest.mock import patch
+
+        with patch("ocr_bench.judge.image_to_base64") as mock_img:
+            comps_done = build_comparisons(
+                self._ds(),
+                {"col_a": "Alpha", "col_b": "Beta"},
+                skip_orders={("Alpha", "Beta", 0): {"Alpha", "Beta"}},
+            )
+            mock_img.assert_not_called()
+        assert comps_done == []
+
+    def test_skip_orders_empty_marker_skips_auto_tie(self):
+        comps = build_comparisons(
+            self._ds(self.LONG_A, self.LONG_A),
+            {"col_a": "Alpha", "col_b": "Beta"},
+            skip_orders={("Alpha", "Beta", 0): {""}},
+        )
+        assert comps == []
+
+    def test_single_order_flag_emits_one_comparison_per_pair(self):
+        comps = build_comparisons(
+            self._ds(), {"col_a": "Alpha", "col_b": "Beta"}, both_orders=False
+        )
+        assert len(comps) == 1
 
 
 class TestJudgeHardening:

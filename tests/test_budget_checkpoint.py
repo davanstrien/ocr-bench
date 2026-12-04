@@ -232,7 +232,7 @@ class NameOrderJudge(FakeJudge):
 class TestBalancedRerun:
     """Balanced mode checks the stopping rule on the stored comparisons first."""
 
-    FLAGS = ("--checkpoint-every", "0")
+    FLAGS = ("--checkpoint-every", "0", "--single-order")
 
     @staticmethod
     def _stored_results(m_publish) -> list[ComparisonResult]:
@@ -243,6 +243,9 @@ class TestBalancedRerun:
                 model_a=row["model_a"],
                 model_b=row["model_b"],
                 winner=row["winner"],
+                shown_first=row.get("shown_first", ""),
+                judge_model=row.get("judge_model", ""),
+                finish_reason=row.get("finish_reason", ""),
             )
             for row in m_publish.call_args.args[1].comparison_log
         ]
@@ -620,7 +623,7 @@ class TestBudget:
         order = cli.judging_order(cli.sample_indices(40, None, 42), 42)
         for page in order[1::2]:
             ds._columns["col_b"][page] = ds._columns["col_a"][page]
-        flags = ["--max-comparisons", "7", "--checkpoint-every", "0"]
+        flags = ["--single-order", "--max-comparisons", "7", "--checkpoint-every", "0"]
         if not adaptive:
             flags.insert(0, "--no-adaptive")
 
@@ -660,12 +663,17 @@ class TestBudget:
                     model_b=row["model_b"],
                     winner=row["winner"],
                     agreement=row["agreement"],
+                    shown_first=row.get("shown_first", ""),
+                    judge_model=row.get("judge_model", ""),
+                    finish_reason=row.get("finish_reason", ""),
                 )
                 for row in m_publish.call_args.args[1].comparison_log
             ]
 
         def keys(results):
-            return sorted((r.sample_idx, r.model_a, r.model_b, r.agreement) for r in results)
+            return sorted(
+                (r.sample_idx, r.model_a, r.model_b, r.agreement, r.shown_first) for r in results
+            )
 
         mode = [] if adaptive else ["--no-adaptive"]
         ds, ocr = dataset()
@@ -677,7 +685,7 @@ class TestBudget:
 
         existing: list[ComparisonResult] = []
         judge_calls = 0
-        for _ in range(20):
+        for _ in range(30):
             ds, ocr = dataset()
             judge, m_publish, _ = _run_judge(
                 [*mode, "--max-comparisons", "4", "--checkpoint-every", "0"],
@@ -695,16 +703,18 @@ class TestBudget:
 
     def test_no_budget_judges_everything(self):
         ds, ocr = make_ds(n=10)
-        judge, m_publish, _ = _run_judge(["--no-adaptive", "--checkpoint-every", "0"], ds, ocr)
+        judge, m_publish, _ = _run_judge(
+            ["--single-order", "--no-adaptive", "--checkpoint-every", "0"], ds, ocr
+        )
         assert judge.judged == 30
         assert _published_metadata(m_publish).budget_exhausted is False
 
     def test_budget_equal_to_total_pairs_is_not_exhausted(self):
-        # 5 samples x 3 pairs = 15 comparisons total; cap = 15 judges every
-        # pair without dropping anything, so budget_exhausted stays False.
+        # 5 samples x 3 pairs = 15 single-order comparisons total; cap = 15 judges
+        # every pair without dropping anything, so budget_exhausted stays False.
         ds, ocr = make_ds(n=5)
         judge, m_publish, _ = _run_judge(
-            ["--max-comparisons", "15", "--checkpoint-every", "0"], ds, ocr
+            ["--single-order", "--max-comparisons", "15", "--checkpoint-every", "0"], ds, ocr
         )
         assert judge.judged == 15
         assert _published_metadata(m_publish).budget_exhausted is False
@@ -754,7 +764,7 @@ class TestBudget:
             ds._columns["col_b"][page] = ds._columns["col_a"][page]
 
         judge, m_publish, _ = _run_judge(
-            ["--max-comparisons", "5", "--checkpoint-every", "0"],
+            ["--single-order", "--max-comparisons", "5", "--checkpoint-every", "0"],
             ds,
             ocr,
             judge=FakeJudge(winner="tie"),
@@ -777,7 +787,7 @@ class TestBudget:
                 return super().judge(comparisons)
 
         judge, _, _ = _run_judge(
-            ["--no-adaptive", "--concurrency", "8", "--checkpoint-every", "0"],
+            ["--single-order", "--no-adaptive", "--concurrency", "8", "--checkpoint-every", "0"],
             ds,
             ocr,
             judge=_RecordingJudge(),
@@ -911,7 +921,8 @@ class TestFailedModelStatus:
         assert rows["model-x"]["elo"] is None
         assert rows["model-y"]["status"] == "ranked"
         assert rows["model-y"]["failed_outputs"] == 0
-        assert rows["model-y"]["wins"] + rows["model-y"]["losses"] + rows["model-y"]["ties"] == 20
+        # 10 pages x 2 opponents x 2 presentation orders = 40 vote rows.
+        assert rows["model-y"]["wins"] + rows["model-y"]["losses"] + rows["model-y"]["ties"] == 40
         # The counts agree with the coverage report, which is per sample.
         for model, entry in metadata.model_coverage.items():
             assert entry["sentinel_pages"] == metadata.failed_outputs.get(model, 0)
@@ -935,8 +946,8 @@ class TestFailedModelStatus:
         )
 
         assert _published_metadata(m_publish).failed_models == ["model-x"]
-        # Two batches of 5 pages x 3 pairs, then the rule is met.
-        assert judge.judged == 30
+        # Two batches of 5 pages x 3 pairs x 2 presentation orders, then the rule is met.
+        assert judge.judged == 60
 
 
 def _prose_ds(n: int, lengths: dict[str, int]):
@@ -1138,10 +1149,10 @@ class TestCheckpointFullRejudge:
 
 class TestCheckpointing:
     def test_checkpoints_fire_every_k(self):
-        # 30 comparisons with --checkpoint-every 10 -> pushes at 10, 20, and 30.
+        # 30 single-order comparisons with --checkpoint-every 10 -> pushes at 10, 20, and 30.
         ds, ocr = make_ds(n=10)
         judge, m_publish, m_checkpoint = _run_judge(
-            ["--no-adaptive", "--checkpoint-every", "10"], ds, ocr
+            ["--single-order", "--no-adaptive", "--checkpoint-every", "10"], ds, ocr
         )
         assert judge.judged == 30
         assert m_checkpoint.call_count == 3
@@ -1168,7 +1179,7 @@ class TestCheckpointing:
 
         with pytest.raises(FatalJudgeError, match="HTTP 401"):
             _run_judge(
-                ["--checkpoint-every", "500"],
+                ["--single-order", "--checkpoint-every", "500"],
                 ds,
                 ocr,
                 judge=_ExpireAfterBatch1Judge(),
@@ -1187,7 +1198,7 @@ class TestCheckpointing:
         # retry on subsequent chunks (not advance last_checkpoint), and reach publish.
         ds, ocr = make_ds(n=10)
         judge, m_publish, m_checkpoint = _run_judge(
-            ["--no-adaptive", "--checkpoint-every", "10"],
+            ["--single-order", "--no-adaptive", "--checkpoint-every", "10"],
             ds,
             ocr,
             checkpoint_side_effect=RuntimeError("hub down"),
@@ -1202,7 +1213,7 @@ class TestCheckpointing:
         stale = ComparisonResult(0, "model-a", "retired-model", "B")
 
         _, m_publish, m_checkpoint = _run_judge(
-            ["--no-adaptive", "--checkpoint-every", "1"],
+            ["--single-order", "--no-adaptive", "--checkpoint-every", "1"],
             ds,
             ocr,
             existing=[current, stale],
@@ -1261,6 +1272,9 @@ class TestResume:
                 model_a=row["model_a"],
                 model_b=row["model_b"],
                 winner=row["winner"],
+                shown_first=row.get("shown_first", ""),
+                judge_model=row.get("judge_model", ""),
+                finish_reason=row.get("finish_reason", ""),
                 col_a=row["col_a"],
                 col_b=row["col_b"],
                 provenance_hash=row["provenance_hash"],
@@ -1343,7 +1357,7 @@ class TestResume:
             checkpoint_resume=True,
             config_datasets=self._configs(ds, ocr),
         )
-        assert judge.judged == 4
+        assert judge.judged == 8  # 2 samples x 2 new pairs x 2 presentation orders
         assert all("model-c" in pair for pair in judge.pairs_seen)
 
     @pytest.mark.parametrize(
@@ -1448,6 +1462,9 @@ class TestResume:
                 model_a=row["model_a"],
                 model_b=row["model_b"],
                 winner=row["winner"],
+                shown_first=row.get("shown_first", ""),
+                judge_model=row.get("judge_model", ""),
+                finish_reason=row.get("finish_reason", ""),
                 col_a=row["col_a"],
                 col_b=row["col_b"],
                 provenance_hash=row["provenance_hash"],
@@ -1463,7 +1480,8 @@ class TestResume:
             stamp_existing_provenance=False,
             checkpoint_resume=True,
         )
-        assert judge.judged == 2
+        # 4 samples x 2 orders = 8 total; 2 already checkpointed -> 6 remaining.
+        assert judge.judged == 6
 
     def test_missing_provenance_requires_full_rejudge(self, capsys):
         ds, ocr = make_ds(n=2, models=("a", "b"))
@@ -1536,6 +1554,7 @@ class TestResume:
 
         judge, m_publish, _ = _run_judge(
             [
+                "--single-order",
                 "--criteria",
                 "table-fidelity",
                 "--no-adaptive",
@@ -1561,7 +1580,7 @@ class TestResume:
             for i in range(4)
         ]
         judge, m_publish, _ = _run_judge(
-            ["--no-adaptive", "--checkpoint-every", "0"],
+            ["--single-order", "--no-adaptive", "--checkpoint-every", "0"],
             ds,
             ocr,
             existing=existing,
@@ -1582,7 +1601,10 @@ class TestResume:
             for i in range(10)
         ]
         judge, _, _ = _run_judge(
-            ["--no-adaptive", "--checkpoint-every", "0"], ds, ocr, existing=existing
+            ["--single-order", "--no-adaptive", "--checkpoint-every", "0"],
+            ds,
+            ocr,
+            existing=existing,
         )
         # Only (a,c) and (b,c) remain: 20.
         assert judge.judged == 20
@@ -1595,7 +1617,7 @@ class TestResume:
             for i in range(4)
         ]
         judge, _, _ = _run_judge(
-            ["--no-adaptive", "--full-rejudge", "--checkpoint-every", "0"],
+            ["--single-order", "--no-adaptive", "--full-rejudge", "--checkpoint-every", "0"],
             ds,
             ocr,
             existing=existing,
@@ -1693,7 +1715,7 @@ class TestDisplayOrderAcrossRuns:
         ds, ocr = make_ds(n=40, models=self.MODELS)
         judge = OrderRecordingJudge()
         _, m_publish, _ = _run_judge(
-            [*flags, "--checkpoint-every", "0"], ds, ocr, judge=judge, **kwargs
+            ["--single-order", *flags, "--checkpoint-every", "0"], ds, ocr, judge=judge, **kwargs
         )
         return judge, m_publish
 
@@ -1764,7 +1786,10 @@ class TestDisplayOrderAcrossRuns:
             for page in range(4)
         ]
         judge, m_publish, _ = _run_judge(
-            ["--no-adaptive", "--checkpoint-every", "0"], ds, ocr, existing=existing
+            ["--single-order", "--no-adaptive", "--checkpoint-every", "0"],
+            ds,
+            ocr,
+            existing=existing,
         )
         assert judge.judged == 0
         metadata = _published_metadata(m_publish)
@@ -1798,3 +1823,296 @@ class TestDisplayOrderAcrossRuns:
         )
         self._run([], existing=existing)
         assert "no recorded display order" not in " ".join(capsys.readouterr().out.split())
+
+
+class TestBothOrdersAndVoteRows:
+    """End-to-end both-order judging, diagnostics, budget resume, and one-row-per-vote juries."""
+
+    @staticmethod
+    def _stored_results(m_publish) -> list[ComparisonResult]:
+        return [
+            ComparisonResult(
+                sample_idx=row["sample_idx"],
+                model_a=row["model_a"],
+                model_b=row["model_b"],
+                winner=row["winner"],
+                reason=row["reason"],
+                agreement=row["agreement"],
+                shown_first=row["shown_first"],
+                judge_model=row["judge_model"],
+                finish_reason=row["finish_reason"],
+                col_a=row["col_a"],
+                col_b=row["col_b"],
+                provenance_hash=row["provenance_hash"],
+            )
+            for row in m_publish.call_args.args[1].comparison_log
+        ]
+
+    def test_both_orders_cancels_position_bias_and_records_diagnostics(self, capsys):
+        # FakeJudge(winner="A") ALWAYS picks Output A (whichever output is shown
+        # first). In both-order mode every pair hard-flips, cancels to a tie, and
+        # leaves both models at 1500 Elo with exact flip/bias diagnostics.
+        ds, ocr = make_ds(n=5, models=("a", "b"))
+        ds._columns["col_b"][4] = ds._columns["col_a"][4]  # 1 auto-tie on page 4
+
+        class _FinishReasonJudge(FakeJudge):
+            def judge(self, comparisons):
+                outputs = super().judge(comparisons)
+                for out in outputs:
+                    out["finish_reason"] = "stop"
+                return outputs
+
+        judge, m_publish, _ = _run_judge(
+            ["--no-adaptive", "--checkpoint-every", "0"],
+            ds,
+            ocr,
+            judge=_FinishReasonJudge(name="pos-biased-judge", winner="A"),
+        )
+        # 4 distinct pages x 2 orders = 8 judge calls; 1 auto-tie (single row).
+        assert judge.judged == 8
+        board = m_publish.call_args.args[1]
+        assert len(board.comparison_log) == 9
+        assert board.elo["model-a"] == pytest.approx(1500.0, abs=1e-6)
+        assert board.elo["model-b"] == pytest.approx(1500.0, abs=1e-6)
+
+        judged_rows = [r for r in board.comparison_log if r["agreement"] != "auto"]
+        auto_rows = [r for r in board.comparison_log if r["agreement"] == "auto"]
+        assert len(judged_rows) == 8
+        assert len(auto_rows) == 1
+        assert all(r["judge_model"] == "pos-biased-judge" for r in judged_rows)
+        assert all(r["finish_reason"] == "stop" for r in judged_rows)
+        assert auto_rows[0]["judge_model"] == ""
+        assert auto_rows[0]["finish_reason"] == ""
+        assert auto_rows[0]["shown_first"] == ""
+
+        meta = _published_metadata(m_publish)
+        assert meta.both_orders is True
+        assert meta.both_order_pairs == 4
+        assert meta.order_consistency == pytest.approx(0.0)
+        assert meta.hard_flip_rate == pytest.approx(1.0)
+        assert meta.first_shown_win_rate == pytest.approx(1.0)
+
+        out = " ".join(capsys.readouterr().out.split())
+        assert "Order bias: 4 both-order pairs" in out
+        assert "hard flip rate 100.0%" in out
+        assert "first-shown win rate 100.0%" in out
+
+    @pytest.mark.parametrize("budget", [1, 3, 5, 7])
+    def test_both_orders_odd_budget_no_dangling_auto_ties_and_resumes_cleanly(self, budget):
+        # Mix judgeable pairs and auto-ties on 8 pages with 3 models; odd budgets
+        # split both-order pairs mid-pair. Resuming must complete only the missing
+        # second order and never leak dangling trailing auto-ties.
+        def dataset():
+            ds, ocr = make_ds(n=8, models=("a", "b", "c"))
+            order = cli.judging_order(cli.sample_indices(8, None, 42), 42)
+            for page in order[1::2]:
+                ds._columns["col_b"][page] = ds._columns["col_a"][page]
+            return ds, ocr
+
+        def row_keys(results):
+            return sorted(
+                (r.sample_idx, r.model_a, r.model_b, r.shown_first, r.agreement, r.judge_model)
+                for r in results
+            )
+
+        ds, ocr = dataset()
+        _, one_run, _ = _run_judge(
+            ["--no-adaptive", "--checkpoint-every", "0"],
+            ds,
+            ocr,
+            judge=NameOrderJudge(),
+            stamp_existing_provenance=False,
+        )
+        expected = row_keys(self._stored_results(one_run))
+        # 4 pages x 3 pairs x 2 orders + 4 pages x (2 pairs x 2 orders + 1 auto-tie)
+        # = 40 judged + 4 auto-ties.
+        assert sum(1 for k in expected if k[4] == "auto") == 4
+        assert sum(1 for k in expected if k[4] != "auto") == 40
+
+        existing: list[ComparisonResult] = []
+        total_calls = 0
+        for _ in range(50):
+            ds, ocr = dataset()
+            judge, m_publish, _ = _run_judge(
+                ["--no-adaptive", "--max-comparisons", str(budget), "--checkpoint-every", "0"],
+                ds,
+                ocr,
+                existing=existing,
+                judge=NameOrderJudge(),
+                stamp_existing_provenance=False,
+                checkpoint_resume=True,
+            )
+            total_calls += judge.judged
+            existing = self._stored_results(m_publish)
+            if judge.judged == 0:
+                break
+        assert total_calls == 40
+        assert row_keys(existing) == expected
+
+    def test_both_orders_provenance_fails_closed_against_single_order_repo(self, capsys):
+        ds, ocr = make_ds(n=2, models=("a", "b"))
+        # 1) Create a single-order repo.
+        _, single_publish, _ = _run_judge(
+            ["--single-order", "--no-adaptive", "--checkpoint-every", "0"],
+            ds,
+            ocr,
+            stamp_existing_provenance=False,
+        )
+        single_rows = self._stored_results(single_publish)
+        single_meta = [build_metadata_row(_published_metadata(single_publish))]
+
+        # 2) Resuming in default both-order mode fails closed with a clear hint.
+        with pytest.raises(SystemExit) as exc:
+            _run_judge(
+                ["--no-adaptive", "--checkpoint-every", "0"],
+                ds,
+                ocr,
+                existing=single_rows,
+                existing_meta_override=single_meta,
+                stamp_existing_provenance=False,
+            )
+        assert exc.value.code == 1
+        out = " ".join(capsys.readouterr().out.split())
+        assert "resume provenance mismatch" in out
+        assert "--single-order" in out
+
+        # 3) Resuming with --single-order succeeds with 0 judge calls.
+        judge, _, _ = _run_judge(
+            ["--single-order", "--no-adaptive", "--checkpoint-every", "0"],
+            ds,
+            ocr,
+            existing=single_rows,
+            existing_meta_override=single_meta,
+            stamp_existing_provenance=False,
+        )
+        assert judge.judged == 0
+
+        # 4) Conversely, resuming a both-order repo with --single-order fails closed.
+        _, both_publish, _ = _run_judge(
+            ["--no-adaptive", "--checkpoint-every", "0"],
+            ds,
+            ocr,
+            stamp_existing_provenance=False,
+        )
+        both_rows = self._stored_results(both_publish)
+        both_meta = [build_metadata_row(_published_metadata(both_publish))]
+        with pytest.raises(SystemExit) as exc2:
+            _run_judge(
+                ["--single-order", "--no-adaptive", "--checkpoint-every", "0"],
+                ds,
+                ocr,
+                existing=both_rows,
+                existing_meta_override=both_meta,
+                stamp_existing_provenance=False,
+            )
+        assert exc2.value.code == 1
+        out2 = " ".join(capsys.readouterr().out.split())
+        assert "resume provenance mismatch" in out2
+        assert "--both-orders" in out2
+
+    def test_jury_emits_one_row_per_vote_and_resumes_only_missing_judge_vote(self):
+        ds, ocr = make_ds(n=2, models=("a", "b"))
+
+        class _JudgeOne(FakeJudge):
+            def __init__(self):
+                super().__init__(name="org/judge-1", winner="A")
+
+            def judge(self, comparisons):
+                outputs = super().judge(comparisons)
+                for comp, out in zip(comparisons, outputs, strict=True):
+                    # Always picks model-a (canonical A)
+                    out["winner"] = "B" if comp.swapped else "A"
+                    out["reason"] = "j1 prefers model-a"
+                    out["finish_reason"] = "stop"
+                return outputs
+
+        class _JudgeTwoPartialFail(FakeJudge):
+            def __init__(self, fail_swapped_on_page_1: bool):
+                super().__init__(name="org/judge-2", winner="A")
+                self.fail_swapped_on_page_1 = fail_swapped_on_page_1
+
+            def judge(self, comparisons):
+                outputs = super().judge(comparisons)
+                for comp, out in zip(comparisons, outputs, strict=True):
+                    if self.fail_swapped_on_page_1 and comp.sample_idx == 1 and comp.swapped:
+                        out.clear()
+                        continue
+                    # Disagrees on page 0 (picks model-b), agrees on page 1 (picks model-a).
+                    if comp.sample_idx == 0:
+                        out["winner"] = "A" if comp.swapped else "B"
+                    else:
+                        out["winner"] = "B" if comp.swapped else "A"
+                    out["reason"] = "j2 verdict"
+                    out["finish_reason"] = "stop"
+                return outputs
+
+        # Run 1: j2 fails on (page=1, swapped=True) -> 7 valid vote rows out of 8 calls.
+        j1_run1 = _JudgeOne()
+        j2_run1 = _JudgeTwoPartialFail(fail_swapped_on_page_1=True)
+        judges_iter = iter([j1_run1, j2_run1])
+        argv = [
+            "judge",
+            "user/ds",
+            "--columns",
+            *ocr,
+            "--model",
+            "org/judge-1",
+            "--model",
+            "org/judge-2",
+            "--save-results",
+            "user/results",
+            "--no-adaptive",
+            "--checkpoint-every",
+            "0",
+        ]
+        with (
+            patch.object(cli, "load_flat_dataset", return_value=(ds, ocr)),
+            patch.object(cli, "parse_judge_spec", side_effect=lambda *_a, **_k: next(judges_iter)),
+            patch.object(cli, "load_existing_comparisons", return_value=[]),
+            patch.object(cli, "load_existing_metadata", return_value=[]),
+            patch.object(cli, "publish_results") as m_pub1,
+            patch.object(cli, "publish_checkpoint"),
+        ):
+            cli.cmd_judge(build_parser().parse_args(argv))
+
+        assert j1_run1.judged == 4
+        assert j2_run1.judged == 4
+        run1_log = m_pub1.call_args.args[1].comparison_log
+        assert len(run1_log) == 7  # one row per valid vote
+        meta1 = _published_metadata(m_pub1)
+        assert meta1.total_comparisons == 8
+        assert meta1.valid_comparisons == 7
+        # Page 0: j1 and j2 disagreed -> agreement "1/2" on each row.
+        page0_rows = [r for r in run1_log if r["sample_idx"] == 0]
+        assert len(page0_rows) == 4
+        assert all(r["agreement"] == "1/2" for r in page0_rows)
+        # Page 1, shown_first="A": j1 and j2 agreed -> "2/2".
+        page1_a = [r for r in run1_log if r["sample_idx"] == 1 and r["shown_first"] == "A"]
+        assert len(page1_a) == 2
+        assert all(r["agreement"] == "2/2" for r in page1_a)
+
+        # Run 2 (resume): j1 must NOT be called at all; j2 must be called ONLY once
+        # for the single missing (page=1, shown_first="B") vote!
+        existing_rows = self._stored_results(m_pub1)
+        j1_run2 = _JudgeOne()
+        j2_run2 = _JudgeTwoPartialFail(fail_swapped_on_page_1=False)
+        judges_iter2 = iter([j1_run2, j2_run2])
+        with (
+            patch.object(cli, "load_flat_dataset", return_value=(ds, ocr)),
+            patch.object(cli, "parse_judge_spec", side_effect=lambda *_a, **_k: next(judges_iter2)),
+            patch.object(cli, "load_existing_comparisons", return_value=existing_rows),
+            patch.object(cli, "load_existing_metadata", return_value=[build_metadata_row(meta1)]),
+            patch.object(cli, "publish_results") as m_pub2,
+            patch.object(cli, "publish_checkpoint"),
+        ):
+            cli.cmd_judge(build_parser().parse_args(argv))
+
+        assert j1_run2.judged == 0
+        assert j2_run2.judged == 1
+        run2_log = m_pub2.call_args.args[1].comparison_log
+        assert len(run2_log) == 8
+        new_row = run2_log[-1]
+        assert new_row["sample_idx"] == 1
+        assert new_row["shown_first"] == "B"
+        assert new_row["judge_model"] == "org/judge-2"
+        assert new_row["agreement"] == "2/2"  # agreed with existing j1 vote on (page=1, B)
