@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import json
 import sys
+from collections import Counter
 from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
@@ -22,7 +23,7 @@ from ocr_bench.backends import (
     DEFAULT_MAX_TOKENS,
     REASONING_EFFORT_CHOICES,
     FatalJudgeError,
-    aggregate_jury_votes,
+    JudgeBackend,
     default_judge_spec,
     parse_judge_spec,
 )
@@ -36,10 +37,14 @@ from ocr_bench.dataset import (
     require_dataset_repo,
 )
 from ocr_bench.elo import (
+    VALID_WINNERS,
     ComparisonResult,
     Leaderboard,
     ShownFirst,
+    Winner,
+    _unswap_winner,
     compute_elo,
+    compute_order_bias_diagnostics,
     rankings_resolved,
 )
 from ocr_bench.integrity import (
@@ -61,6 +66,7 @@ from ocr_bench.judge import (
     Comparison,
     _normalize_pair,
     build_comparisons,
+    display_swapped,
     judging_order,
     prompt_hash,
     sample_indices,
@@ -205,10 +211,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=_positive_int,
         default=None,
         help=(
-            "Hard cap on total comparisons judged this run (default: no cap; "
-            "must be >= 1). Adaptive stopping bounds per-pair sampling but not "
-            "the total; this makes cost and wall-clock deterministic. On reaching "
-            "it, the run stops cleanly and publishes what it has."
+            "Hard cap on total judge API calls made this run (default: no cap; "
+            "must be >= 1). Default --both-orders uses 2 calls per non-identical "
+            "pair (and 2 * judges in a jury); pass --single-order for 1 call per "
+            "pair. Adaptive stopping bounds per-pair sampling but not the total; "
+            "this makes cost and wall-clock deterministic. On reaching it, the "
+            "run stops cleanly and publishes what it has."
         ),
     )
     judge.add_argument(
@@ -319,6 +327,28 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable adaptive stopping (default: adaptive is on)",
     )
+    judge_order_group = judge.add_mutually_exclusive_group()
+    judge_order_group.add_argument(
+        "--both-orders",
+        dest="both_orders",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help=(
+            "Judge each non-identical pair in both A/B presentation orders and "
+            "half-weight each order to cancel position bias (default)."
+        ),
+    )
+    judge_order_group.add_argument(
+        "--single-order",
+        dest="both_orders",
+        action="store_false",
+        default=argparse.SUPPRESS,
+        help=(
+            "Judge each pair once in a single seeded display order instead of both "
+            "orders (halves judge calls; does not cancel per-pair position bias)."
+        ),
+    )
+    judge.set_defaults(both_orders=True)
     judge.add_argument(
         "--concurrency",
         type=_positive_int,
@@ -497,6 +527,22 @@ def build_parser() -> argparse.ArgumentParser:
         default="normalized",
         help="OCR text prep for the judge (default: normalized; see `judge --help`).",
     )
+    bench_order_group = bench.add_mutually_exclusive_group()
+    bench_order_group.add_argument(
+        "--both-orders",
+        dest="both_orders",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Judge each non-identical pair in both A/B presentation orders (default).",
+    )
+    bench_order_group.add_argument(
+        "--single-order",
+        dest="both_orders",
+        action="store_false",
+        default=argparse.SUPPRESS,
+        help="Judge each pair once in a single seeded display order (see `judge --help`).",
+    )
+    bench.set_defaults(both_orders=True)
     bench.add_argument(
         "--concurrency",
         type=_positive_int,
@@ -813,6 +859,81 @@ def _trim_to_budget(
     return comparisons[:keep_count], True
 
 
+def _trim_work_to_budget(
+    work_items: list[tuple[Comparison, list[JudgeBackend]]],
+    judge_budget: int,
+) -> tuple[list[tuple[Comparison, list[JudgeBackend]]], bool]:
+    """Cut ``work_items`` after the last judge call that fits ``judge_budget``.
+
+    Preserves the exact invariant of :func:`_trim_to_budget` for both single-judge
+    and multi-judge jury runs: auto-ties (empty judge list) before the last kept
+    judge call are kept, and every item after the budget is filled — trailing
+    auto-ties included — is dropped.
+    """
+    total_calls = sum(len(target_judges) for _, target_judges in work_items)
+    if total_calls <= judge_budget:
+        return work_items, False
+    if judge_budget <= 0:
+        return [], True
+
+    kept: list[tuple[Comparison, list[JudgeBackend]]] = []
+    calls_kept = 0
+    keep_len = 0
+    for comp, target_judges in work_items:
+        if not target_judges:
+            kept.append((comp, target_judges))
+            continue
+        remaining = judge_budget - calls_kept
+        if remaining <= 0:
+            break
+        if len(target_judges) <= remaining:
+            kept.append((comp, target_judges))
+            calls_kept += len(target_judges)
+            keep_len = len(kept)
+        else:
+            kept.append((comp, target_judges[:remaining]))
+            calls_kept += remaining
+            keep_len = len(kept)
+            break
+    return kept[:keep_len], True
+
+
+def _chunk_work_items(
+    work_items: list[tuple[Comparison, list[JudgeBackend]]],
+    checkpoint_every: int,
+) -> list[list[tuple[Comparison, list[JudgeBackend]]]]:
+    """Split ``work_items`` into chunks bounded by ``checkpoint_every`` judge calls."""
+    if not checkpoint_every:
+        return [work_items]
+    total_calls = sum(len(target_judges) for _, target_judges in work_items)
+    if checkpoint_every >= total_calls:
+        return [work_items]
+
+    chunks: list[list[tuple[Comparison, list[JudgeBackend]]]] = []
+    current: list[tuple[Comparison, list[JudgeBackend]]] = []
+    current_calls = 0
+    for item in work_items:
+        item_calls = len(item[1])
+        if current and current_calls + item_calls > checkpoint_every:
+            chunks.append(current)
+            current = []
+            current_calls = 0
+        current.append(item)
+        current_calls += item_calls
+        if current_calls >= checkpoint_every:
+            chunks.append(current)
+            current = []
+            current_calls = 0
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _unique_pair_count(results: list[ComparisonResult]) -> int:
+    """Count distinct ``(sample_idx, canonical_pair)`` pairs across vote rows."""
+    return len({(r.sample_idx, _normalize_pair(r.model_a, r.model_b)) for r in results})
+
+
 def _shown_first(comp: Comparison) -> ShownFirst:
     """Which model's output the judge saw first: "A" (model_a), "B" (model_b), or ""."""
     if comp.auto_result is not None:
@@ -852,6 +973,8 @@ def _convert_results(
                 provenance_hash=(provenance_hashes or {}).get(
                     tuple(sorted((comp.col_a, comp.col_b))), ""
                 ),
+                judge_model=result.get("judge_model", ""),
+                finish_reason=result.get("finish_reason", ""),
             )
         )
     return results
@@ -966,6 +1089,30 @@ def _previous_judge_hint(existing_meta_rows: list[dict], requested_models: list[
     return hint + (
         "passing the same judge spec(s) as that run (`--model`, or `--judge-model` "
         "with `ocr-bench bench`) may let you continue that board."
+    )
+
+
+def _previous_order_mode_hint(existing_meta_rows: list[dict], both_orders: bool) -> str:
+    """Explain when a resume failed because single-order vs both-order mode differs."""
+    if not existing_meta_rows:
+        return ""
+    prev_meta = existing_meta_rows[-1]
+    if prev_meta.get("preprocessing_version") != PREPROCESSING_VERSION:
+        return ""
+    prev_both_orders = bool(prev_meta.get("both_orders"))
+    if prev_both_orders == both_orders:
+        return ""
+    if both_orders:
+        return (
+            "\nThe last completed run in this repo used single-order judging; "
+            "both-order judging is now the default. Pass [bold]--single-order[/bold] "
+            "to continue that board, or [bold]--full-rejudge[/bold] to re-judge in "
+            "both orders."
+        )
+    return (
+        "\nThe last completed run in this repo used both-order judging. Remove "
+        "[bold]--single-order[/bold] (or pass [bold]--both-orders[/bold]) to "
+        "continue that board, or use [bold]--full-rejudge[/bold]."
     )
 
 
@@ -1123,6 +1270,7 @@ def cmd_judge(args: argparse.Namespace) -> None:
     """Orchestrate: load → compare → judge → elo → print → publish."""
     # --- Resolve flags ---
     adaptive = not args.no_adaptive
+    both_orders = args.both_orders
     merge = args.merge
     results_repo = _resolve_results_repo(args.dataset, args.save_results, args.no_publish)
     from_prs = False  # track for metadata
@@ -1397,6 +1545,12 @@ def cmd_judge(args: argparse.Namespace) -> None:
     ]
     is_jury = len(judges) > 1
     judge_names = [judge.name for judge in judges]
+    if len(set(judge_names)) != len(judge_names):
+        repeated = sorted({name for name in judge_names if judge_names.count(name) > 1})
+        raise DatasetError(
+            f"Duplicate judge model name(s) in jury: {', '.join(repeated)}. "
+            "Each judge in a jury must have a distinct model name."
+        )
     judge_spec_hashes = hash_judge_specs(model_specs)
     requested_max_samples = len(judged_sample)
     source_fingerprint = ""
@@ -1429,6 +1583,7 @@ def cmd_judge(args: argparse.Namespace) -> None:
                 max_tokens=args.max_tokens,
                 min_chars=args.min_chars,
                 reasoning_effort=args.reasoning_effort,
+                both_orders=both_orders,
             )
 
     # Create or check the results repo after the source has loaded (a bad
@@ -1451,10 +1606,14 @@ def cmd_judge(args: argparse.Namespace) -> None:
     # but preserved on Hub. A rerun must never erase judged history.
     preserved_out_of_grid_results: list[ComparisonResult] = []
     existing_meta_rows: list[dict] = []
-    # Maps a normalized (model_a, model_b) pair to the sample indices already
-    # judged for it, so build_comparisons skips only those exact (pair, sample)
-    # combinations.
-    skip_samples: dict[tuple[str, str], set[int]] | None = None
+    # Maps (canonical_pair, sample_idx, first_model) -> {judge_name: canonical_verdict}
+    # for already-judged vote rows, so resume skips completed individual votes/orders
+    # and tops up only missing orders or missing judges in a jury.
+    existing_votes_by_order: dict[tuple[tuple[str, str], int, str], dict[str, str]] = {}
+    # Maps (p0, p1, sample_idx) -> set of completed first_model names (or "" for
+    # auto-ties) passed to build_comparisons.
+    skip_orders: dict[tuple[str, str, int], set[str]] = {}
+    all_judge_name_set = set(judge_names)
 
     if results_repo and not args.full_rejudge:
         # Resume path. Existing comparisons include any pushed by a checkpoint
@@ -1527,8 +1686,9 @@ def cmd_judge(args: argparse.Namespace) -> None:
                     f"[bold]{results_repo}[/bold] — existing comparison hash(es) "
                     f"{recorded}. The "
                     "source repo/config/split/fingerprint, judge or jury, sampling, "
-                    "prompt, or preprocessing changed. Re-run with the original "
-                    "settings, or use [bold]--full-rejudge[/bold]."
+                    "prompt, presentation order, or preprocessing changed. Re-run with "
+                    "the original settings, or use [bold]--full-rejudge[/bold]."
+                    + _previous_order_mode_hint(existing_meta_rows, both_orders)
                     + _previous_judge_hint(existing_meta_rows, args.models)
                 )
                 sys.exit(1)
@@ -1558,6 +1718,7 @@ def cmd_judge(args: argparse.Namespace) -> None:
                         and latest_meta.get("min_chars") == args.min_chars
                         and latest_meta.get("preprocessing_version") == PREPROCESSING_VERSION
                         and latest_meta.get("reasoning_effort") == args.reasoning_effort
+                        and bool(latest_meta.get("both_orders")) == both_orders
                         and latest_meta.get("seed") == args.seed
                         and latest_meta.get("max_samples") == requested_max_samples
                     )
@@ -1565,23 +1726,60 @@ def cmd_judge(args: argparse.Namespace) -> None:
                     console.print(
                         f"[red]Error:[/red] resume provenance mismatch for preserved "
                         f"comparisons in [bold]{results_repo}[/bold]. The source, judge, "
-                        "sampling, prompt, or preprocessing does not match the existing "
-                        "repo metadata. Use a separate [bold]--save-results[/bold] repo "
-                        "or [bold]--full-rejudge[/bold]."
+                        "sampling, prompt, presentation order, or preprocessing does not "
+                        "match the existing repo metadata. Use a separate "
+                        "[bold]--save-results[/bold] repo or [bold]--full-rejudge[/bold]."
+                        + _previous_order_mode_hint(existing_meta_rows, both_orders)
                         + _previous_judge_hint(existing_meta_rows, args.models)
                     )
                     sys.exit(1)
 
             if existing_results:
-                skip_samples = {}
+                existing_model_pairs: set[tuple[str, str]] = set()
                 for r in existing_results:
-                    skip_samples.setdefault(_normalize_pair(r.model_a, r.model_b), set()).add(
-                        r.sample_idx
+                    p0, p1 = _normalize_pair(r.model_a, r.model_b)
+                    existing_model_pairs.add((p0, p1))
+                    if r.agreement == "auto":
+                        skip_orders.setdefault((p0, p1, r.sample_idx), set()).add("")
+                        continue
+                    winner = _unswap_winner(r.winner, r.swapped)
+                    if winner == "A":
+                        canonical_verdict = r.model_a
+                    elif winner == "B":
+                        canonical_verdict = r.model_b
+                    else:
+                        canonical_verdict = "tie"
+                    if not both_orders:
+                        # Single-order mode needs one vote per (pair, sample, judge)
+                        # regardless of which display order an existing row recorded.
+                        first_model = p1 if display_swapped(args.seed, r.sample_idx, p0, p1) else p0
+                    elif r.shown_first == "A":
+                        first_model = r.model_a
+                    elif r.shown_first == "B":
+                        first_model = r.model_b
+                    else:
+                        # Legacy row without shown_first cannot be mapped to one order
+                        # in both-order mode; provenance checks reject mixed repos.
+                        continue
+                    covered_judges = [r.judge_model] if r.judge_model else judge_names
+                    order_votes = existing_votes_by_order.setdefault(
+                        ((p0, p1), r.sample_idx, first_model), {}
                     )
+                    for jname in covered_judges:
+                        order_votes[jname] = canonical_verdict
+
+                for (
+                    (p0, p1),
+                    sample_idx,
+                    first_model,
+                ), order_votes in existing_votes_by_order.items():
+                    if all_judge_name_set.issubset(order_votes):
+                        skip_orders.setdefault((p0, p1, sample_idx), set()).add(first_model)
+
                 console.print(
                     f"\nIncremental mode: {len(existing_results)} reusable existing "
-                    f"comparisons across {len(skip_samples)} model pairs — skipping "
-                    "already-judged (pair, sample) combinations, topping up the rest."
+                    f"comparisons across {len(existing_model_pairs)} model pairs — skipping "
+                    "already-judged votes, topping up the rest."
                 )
                 no_display_order = sum(
                     1 for r in existing_results if r.agreement != "auto" and not r.shown_first
@@ -1617,41 +1815,147 @@ def cmd_judge(args: argparse.Namespace) -> None:
     truncated_judge_calls = 0
     per_model_judge_failures: dict[str, int] = {}
 
-    def _judge_batch(batch_comps: list[Comparison]) -> list[ComparisonResult]:
-        """Run judge(s) on a batch, returning ComparisonResults.
+    def _judge_work(
+        sub_work: list[tuple[Comparison, list[JudgeBackend]]],
+    ) -> tuple[list[ComparisonResult], int, int]:
+        """Run missing judge calls on ``sub_work``, emitting one row per judge vote.
 
-        Auto-tie comparisons never reach a judge; their verdict is merged back
-        in :func:`_merge_auto_ties` so ELO sees them as ordinary ties.
+        Returns ``(results, attempted_judge_calls, auto_tie_count)``. Auto-ties
+        never reach a judge and emit a single row with ``agreement="auto"``,
+        ``shown_first=""``, ``judge_model=""``, and ``finish_reason=""``.
         """
         nonlocal truncated_judge_calls
-        judgeable = [c for c in batch_comps if c.auto_result is None]
-        if judgeable:
-            all_judge_outputs: list[list[dict]] = [judge.judge(judgeable) for judge in judges]
-            for judge_outputs in all_judge_outputs:
-                for out in judge_outputs:
-                    if out.get("finish_reason") == "length":
-                        truncated_judge_calls += 1
-            if is_jury:
-                judge_names = [j.name for j in judges]
-                aggregated = aggregate_jury_votes(all_judge_outputs, judge_names)
-            else:
-                aggregated = all_judge_outputs[0]
-            for comp, agg in zip(judgeable, aggregated, strict=True):
-                if not agg or agg.get("agreement") == "0/0" or not agg.get("winner"):
+
+        # Batch calls per judge backend to preserve concurrency inside judge.judge().
+        comps_by_judge: dict[int, list[tuple[int, Comparison]]] = {}
+        judge_id_to_idx = {id(j): idx for idx, j in enumerate(judges)}
+        for work_idx, (comp, target_judges) in enumerate(sub_work):
+            if comp.auto_result is not None:
+                continue
+            for judge in target_judges:
+                j_idx = judge_id_to_idx[id(judge)]
+                comps_by_judge.setdefault(j_idx, []).append((work_idx, comp))
+
+        outputs_by_slot: dict[tuple[int, int], dict] = {}
+        fatal_exc: FatalJudgeError | None = None
+        for j_idx, indexed_comps in comps_by_judge.items():
+            judge = judges[j_idx]
+            try:
+                judge_outputs = judge.judge([comp for _, comp in indexed_comps])
+            except FatalJudgeError as exc:
+                fatal_exc = exc
+                break
+            for (work_idx, _), out in zip(indexed_comps, judge_outputs, strict=True):
+                if out.get("finish_reason") == "length":
+                    truncated_judge_calls += 1
+                outputs_by_slot[(work_idx, j_idx)] = out
+
+        emitted: list[ComparisonResult] = []
+        attempted_calls = 0
+        auto_count = 0
+
+        for work_idx, (comp, target_judges) in enumerate(sub_work):
+            prov_hash = pair_provenance_hashes.get(tuple(sorted((comp.col_a, comp.col_b))), "")
+            if comp.auto_result is not None:
+                if fatal_exc is not None:
+                    continue
+                auto_count += 1
+                auto_winner: Winner = "tie"
+                raw_auto_winner = comp.auto_result["winner"]
+                if raw_auto_winner == "A":
+                    auto_winner = "A"
+                elif raw_auto_winner == "B":
+                    auto_winner = "B"
+                emitted.append(
+                    ComparisonResult(
+                        sample_idx=comp.sample_idx,
+                        model_a=comp.model_a,
+                        model_b=comp.model_b,
+                        winner=auto_winner,
+                        reason=comp.auto_result.get("reason", ""),
+                        agreement=comp.auto_result.get("agreement", "auto"),
+                        swapped=False,
+                        shown_first="",
+                        text_a=comp.text_a,
+                        text_b=comp.text_b,
+                        col_a=comp.col_a,
+                        col_b=comp.col_b,
+                        truncated_a=comp.truncated_a,
+                        truncated_b=comp.truncated_b,
+                        provenance_hash=prov_hash,
+                        judge_model="",
+                        finish_reason="",
+                    )
+                )
+                p0, p1 = _normalize_pair(comp.model_a, comp.model_b)
+                skip_orders.setdefault((p0, p1, comp.sample_idx), set()).add("")
+                continue
+
+            if fatal_exc is None:
+                attempted_calls += len(target_judges)
+            p0, p1 = _normalize_pair(comp.model_a, comp.model_b)
+            first_model = comp.model_b if comp.swapped else comp.model_a
+            order_key = ((p0, p1), comp.sample_idx, first_model)
+            combined_votes = dict(existing_votes_by_order.get(order_key, {}))
+
+            valid_slots: list[tuple[JudgeBackend, dict, str]] = []
+            for judge in target_judges:
+                j_idx = judge_id_to_idx[id(judge)]
+                if fatal_exc is not None and (work_idx, j_idx) not in outputs_by_slot:
+                    continue
+                out = outputs_by_slot.get((work_idx, j_idx), {})
+                raw_winner = out.get("winner", "")
+                if not out or out.get("agreement") == "0/0" or raw_winner not in VALID_WINNERS:
                     per_model_judge_failures[comp.model_a] = (
                         per_model_judge_failures.get(comp.model_a, 0) + 1
                     )
                     per_model_judge_failures[comp.model_b] = (
                         per_model_judge_failures.get(comp.model_b, 0) + 1
                     )
-        else:
-            aggregated = []
-        merged = _merge_auto_ties(batch_comps, aggregated)
-        return _convert_results(
-            batch_comps,
-            merged,
-            provenance_hashes=pair_provenance_hashes,
-        )
+                    continue
+                unswapped = _unswap_winner(raw_winner, comp.swapped)
+                if unswapped == "A":
+                    canonical_verdict = comp.model_a
+                elif unswapped == "B":
+                    canonical_verdict = comp.model_b
+                else:
+                    canonical_verdict = "tie"
+                combined_votes[judge.name] = canonical_verdict
+                valid_slots.append((judge, out, canonical_verdict))
+
+            vote_counts = Counter(combined_votes.values())
+            for judge, out, canonical_verdict in valid_slots:
+                agreement = f"{vote_counts[canonical_verdict]}/{len(judges)}" if is_jury else "1/1"
+                emitted.append(
+                    ComparisonResult(
+                        sample_idx=comp.sample_idx,
+                        model_a=comp.model_a,
+                        model_b=comp.model_b,
+                        winner=out["winner"],
+                        reason=out.get("reason", ""),
+                        agreement=agreement,
+                        swapped=comp.swapped,
+                        shown_first=_shown_first(comp),
+                        text_a=comp.text_a,
+                        text_b=comp.text_b,
+                        col_a=comp.col_a,
+                        col_b=comp.col_b,
+                        truncated_a=comp.truncated_a,
+                        truncated_b=comp.truncated_b,
+                        provenance_hash=prov_hash,
+                        judge_model=judge.name,
+                        finish_reason=out.get("finish_reason", ""),
+                    )
+                )
+                existing_votes_by_order.setdefault(order_key, {})[judge.name] = canonical_verdict
+                if all_judge_name_set.issubset(existing_votes_by_order[order_key]):
+                    skip_orders.setdefault((p0, p1, comp.sample_idx), set()).add(first_model)
+
+        if fatal_exc is not None:
+            new_results.extend(emitted)
+            raise fatal_exc
+
+        return emitted, attempted_calls, auto_count
 
     # Set when the run stops because it hit --max-comparisons with unjudged
     # pairs still remaining (vs converging or finishing all samples).
@@ -1678,7 +1982,7 @@ def cmd_judge(args: argparse.Namespace) -> None:
         for judge in judges:
             console.print(f"\nRunning judge: {judge.name}")
     if max_comparisons is not None:
-        console.print(f"Budget: stop after {max_comparisons} comparisons")
+        console.print(f"Budget: stop after {max_comparisons} judge calls")
 
     new_results: list[ComparisonResult] = []
     total_comparisons = 0  # judge calls attempted this run (auto-ties excluded)
@@ -1686,12 +1990,13 @@ def cmd_judge(args: argparse.Namespace) -> None:
     n_auto_total = 0
 
     stored_pages = {result.sample_idx for result in existing_results}
+    n_existing_pairs = _unique_pair_count(existing_results)
     looked_at_stored_results = not adaptive
     # Auto-tie-only batches encountered after total_comparisons hits
     # max_comparisons. Held back until the rest of the sample is checked:
     # discarded if any later batch has a judgeable pair (budget exhausted),
     # recorded after the loop if no judgeable pairs remain.
-    trailing_auto_batches: list[list[Comparison]] = []
+    trailing_auto_batches: list[list[tuple[Comparison, list[JudgeBackend]]]] = []
 
     try:
         for batch_num, batch_start in enumerate(range(0, len(all_indices), batch_samples)):
@@ -1699,7 +2004,6 @@ def cmd_judge(args: argparse.Namespace) -> None:
             batch_comps = build_comparisons(
                 ds,
                 ocr_columns,
-                skip_samples=skip_samples,
                 indices=batch_indices,
                 seed=args.seed,
                 min_chars=args.min_chars,
@@ -1707,8 +2011,30 @@ def cmd_judge(args: argparse.Namespace) -> None:
                 max_ocr_text_len=args.max_ocr_text_len,
                 judge_image_dim=args.judge_image_dim,
                 normalize=normalize,
+                both_orders=both_orders,
+                skip_orders=skip_orders or None,
             )
             if not batch_comps:
+                continue
+
+            # Expand each batch comparison into (comp, missing_judges) work items
+            # so partial jury resumes only dispatch judges that have not yet voted.
+            work_items: list[tuple[Comparison, list[JudgeBackend]]] = []
+            for comp in batch_comps:
+                if comp.auto_result is not None:
+                    work_items.append((comp, []))
+                    continue
+                p0, p1 = _normalize_pair(comp.model_a, comp.model_b)
+                first_model = comp.model_b if comp.swapped else comp.model_a
+                done_judges = existing_votes_by_order.get(((p0, p1), comp.sample_idx, first_model))
+                missing_judges = (
+                    [j for j in judges if j.name not in done_judges]
+                    if done_judges
+                    else list(judges)
+                )
+                if missing_judges:
+                    work_items.append((comp, missing_judges))
+            if not work_items:
                 continue
 
             # This is the first batch with work left: every batch before it is
@@ -1725,7 +2051,7 @@ def cmd_judge(args: argparse.Namespace) -> None:
             if not looked_at_stored_results:
                 looked_at_stored_results = True
                 pages_of_earlier_batches = set(all_indices[:batch_start])
-                if len(existing_results) >= min_before_check and stored_pages.issubset(
+                if n_existing_pairs >= min_before_check and stored_pages.issubset(
                     pages_of_earlier_batches
                 ):
                     resumed_board = compute_elo(existing_results, model_names)
@@ -1734,42 +2060,34 @@ def cmd_judge(args: argparse.Namespace) -> None:
                         already_converged = True
                         break
 
-            # Global budget: judge at most N pairs. The run stops at the last
-            # judged pair that fits; the comparisons built after it are dropped,
+            # Global budget: make at most N judge calls. The run stops at the last
+            # judge call that fits; the items built after it are dropped,
             # auto-ties included. With the random visiting order above, they come
             # from random pages.
             if max_comparisons is not None:
                 remaining_budget = max_comparisons - total_comparisons
                 if remaining_budget <= 0:
-                    if any(c.auto_result is None for c in batch_comps):
+                    if any(target_judges for _, target_judges in work_items):
                         budget_exhausted = True
                         trailing_auto_batches.clear()
                         break
-                    trailing_auto_batches.append(batch_comps)
+                    trailing_auto_batches.append(work_items)
                     continue
-                batch_comps, hit_budget = _trim_to_budget(batch_comps, remaining_budget)
+                work_items, hit_budget = _trim_work_to_budget(work_items, remaining_budget)
                 if hit_budget:
                     budget_exhausted = True
-                if not batch_comps:
+                if not work_items:
                     break
 
             # Judge in chunks when checkpoint_every is smaller than one batch
             # (common in tests or tiny checkpoint intervals), otherwise one call.
-            judgeable_in_batch = sum(c.auto_result is None for c in batch_comps)
-            chunk_size = (
-                checkpoint_every
-                if (checkpoint_every and checkpoint_every < judgeable_in_batch)
-                else len(batch_comps)
-            )
             batch_results_count = 0
-            for sub_start in range(0, len(batch_comps), chunk_size):
-                sub = batch_comps[sub_start : sub_start + chunk_size]
-                sub_auto = sum(c.auto_result is not None for c in sub)
-                sub_results = _judge_batch(sub)
+            for sub_work in _chunk_work_items(work_items, checkpoint_every):
+                sub_results, sub_attempted, sub_auto = _judge_work(sub_work)
                 new_results.extend(sub_results)
                 batch_results_count += len(sub_results)
                 n_auto_total += sub_auto
-                total_comparisons += len(sub) - sub_auto
+                total_comparisons += sub_attempted
 
                 if (
                     checkpoint_every
@@ -1789,8 +2107,8 @@ def cmd_judge(args: argparse.Namespace) -> None:
             if budget_exhausted:
                 break
 
-            if adaptive and total >= min_before_check:
-                accumulated = existing_results + new_results
+            accumulated = existing_results + new_results
+            if adaptive and _unique_pair_count(accumulated) >= min_before_check:
                 board = compute_elo(accumulated, model_names)
 
                 if board.elo_ci:
@@ -1815,9 +2133,10 @@ def cmd_judge(args: argparse.Namespace) -> None:
 
                 if rankings_resolved(board):
                     remaining = len(all_indices) - batch_start - len(batch_indices)
+                    orders_per_pair = 2 if both_orders else 1
                     console.print(
                         f"[green]Adaptive stopping criteria met after {total} comparisons! "
-                        f"Skipped up to ~{remaining * n_pairs} remaining.[/green]"
+                        f"Skipped up to ~{remaining * n_pairs * orders_per_pair} remaining.[/green]"
                     )
                     break
     except FatalJudgeError:
@@ -1831,12 +2150,13 @@ def cmd_judge(args: argparse.Namespace) -> None:
 
     if not budget_exhausted and trailing_auto_batches:
         for auto_batch in trailing_auto_batches:
-            n_auto_total += len(auto_batch)
-            new_results.extend(_judge_batch(auto_batch))
+            auto_results, _, sub_auto = _judge_work(auto_batch)
+            n_auto_total += sub_auto
+            new_results.extend(auto_results)
 
     if budget_exhausted:
         console.print(
-            f"\n[yellow]Budget reached ({total_comparisons} comparisons) — "
+            f"\n[yellow]Budget reached ({total_comparisons} judge calls) — "
             f"stopping and publishing.[/yellow]"
         )
 
@@ -1896,6 +2216,7 @@ def cmd_judge(args: argparse.Namespace) -> None:
     # --- Merge existing + new, compute ELO ---
     all_results = existing_results + new_results
     board = compute_elo(all_results, model_names)
+    order_diag = compute_order_bias_diagnostics(all_results)
     coverage = model_coverage(ds, ocr_columns, judged_sample, all_results)
     console.print()
     print_leaderboard(
@@ -1904,6 +2225,19 @@ def cmd_judge(args: argparse.Namespace) -> None:
         failed_outputs,
         coverage=coverage,
     )
+    if order_diag.both_order_pairs > 0:
+        diag_parts = [f"{order_diag.both_order_pairs} both-order pairs"]
+        if order_diag.order_consistency is not None:
+            diag_parts.append(f"consistency {order_diag.order_consistency:.1%}")
+        if order_diag.hard_flip_rate is not None:
+            diag_parts.append(f"hard flip rate {order_diag.hard_flip_rate:.1%}")
+        if order_diag.first_shown_win_rate is not None:
+            diag_parts.append(f"first-shown win rate {order_diag.first_shown_win_rate:.1%}")
+        console.print(f"[dim]Order bias: {', '.join(diag_parts)}[/dim]")
+    elif order_diag.first_shown_win_rate is not None:
+        console.print(
+            f"[dim]Order bias: first-shown win rate {order_diag.first_shown_win_rate:.1%}[/dim]"
+        )
 
     if budget_exhausted:
         unresolved = _unresolved_adjacent_pairs(board)
@@ -1949,6 +2283,11 @@ def cmd_judge(args: argparse.Namespace) -> None:
             judge_text_mode=args.judge_text_mode,
             min_chars=args.min_chars,
             adaptive=adaptive,
+            both_orders=both_orders,
+            both_order_pairs=order_diag.both_order_pairs,
+            order_consistency=order_diag.order_consistency,
+            hard_flip_rate=order_diag.hard_flip_rate,
+            first_shown_win_rate=order_diag.first_shown_win_rate,
             reasoning_effort=args.reasoning_effort,
             judge_failures_by_model=dict(per_model_judge_failures),
             judge_truncated_calls=truncated_judge_calls,
@@ -2390,6 +2729,8 @@ def cmd_bench(args: argparse.Namespace) -> None:
         judge_argv += ["--model", model]
     if args.reasoning_effort is not None:
         judge_argv += ["--reasoning-effort", args.reasoning_effort]
+    if not args.both_orders:
+        judge_argv.append("--single-order")
     # Forward whichever criteria flag was set (at most one — already validated
     # above). Neither → the judge phase uses its own default.
     if args.criteria_file:

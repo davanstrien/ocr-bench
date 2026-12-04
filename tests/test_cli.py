@@ -1496,14 +1496,15 @@ class TestCmdJudgeHardeningTelemetry:
         assert len(published) == 1
         meta = published[0]
         assert meta.reasoning_effort == "low"
-        # 2 pages * 3 pairs = 6 comparisons; 4 involve ModelC and fail truncated.
-        assert meta.judge_truncated_calls == 4
-        assert meta.judge_failures_by_model == {"ModelA": 2, "ModelB": 2, "ModelC": 4}
+        # 2 pages * 3 pairs * 2 presentation orders = 12 comparisons;
+        # 8 involve ModelC and fail truncated.
+        assert meta.judge_truncated_calls == 8
+        assert meta.judge_failures_by_model == {"ModelA": 4, "ModelB": 4, "ModelC": 8}
 
         out = " ".join(capsys.readouterr().out.split())
-        assert "4 judge call(s) were truncated" in out
-        assert "4/6 comparison(s) returned no valid judge verdict" in out
-        assert "ModelC: 4" in out
+        assert "8 judge call(s) were truncated" in out
+        assert "8/12 comparison(s) returned no valid judge verdict" in out
+        assert "ModelC: 8" in out
 
     def test_truncation_warning_printed_before_all_failed_abort(self, monkeypatch, capsys):
         from ocr_bench.backends import JudgeBackend
@@ -1526,9 +1527,9 @@ class TestCmdJudgeHardeningTelemetry:
             cli.cmd_judge(args)
         assert exc_info.value.code == 1
         out = " ".join(capsys.readouterr().out.split())
-        assert "1 judge call(s) were truncated" in out
-        assert "ModelA: 1" in out
-        assert "0/1 judge calls returned a valid verdict" in out
+        assert "2 judge call(s) were truncated" in out
+        assert "ModelA: 2" in out
+        assert "0/2 judge calls returned a valid verdict" in out
 
     def test_jury_counts_truncated_call_even_when_other_judge_succeeds(self, monkeypatch):
         from ocr_bench.backends import JudgeBackend
@@ -1577,5 +1578,174 @@ class TestCmdJudgeHardeningTelemetry:
         )
         cli.cmd_judge(args)
         assert len(published) == 1
-        assert published[0].judge_truncated_calls == 2
-        assert published[0].judge_failures_by_model == {}
+        # 2 pages * 1 pair * 2 orders = 4 calls to j1 (all truncated) + 4 calls to j2 (all valid).
+        assert published[0].judge_truncated_calls == 4
+        assert published[0].judge_failures_by_model == {"ModelA": 4, "ModelB": 4}
+
+
+class TestBothOrdersCliFlags:
+    def test_judge_and_bench_default_to_both_orders(self):
+        parser = build_parser()
+        assert parser.parse_args(["judge", "user/ds"]).both_orders is True
+        assert parser.parse_args(["judge", "user/ds", "--both-orders"]).both_orders is True
+        assert parser.parse_args(["judge", "user/ds", "--single-order"]).both_orders is False
+
+        assert parser.parse_args(["bench", "in/ds", "out/ds"]).both_orders is True
+        assert parser.parse_args(["bench", "in/ds", "out/ds", "--both-orders"]).both_orders is True
+        assert (
+            parser.parse_args(["bench", "in/ds", "out/ds", "--single-order"]).both_orders is False
+        )
+
+    @pytest.mark.parametrize("cmd", [["judge", "user/ds"], ["bench", "in/ds", "out/ds"]])
+    def test_both_orders_and_single_order_are_mutually_exclusive(self, cmd):
+        with pytest.raises(SystemExit):
+            build_parser().parse_args([*cmd, "--both-orders", "--single-order"])
+
+    def test_bench_forwards_single_order_to_cmd_judge(self, monkeypatch):
+        seen_judge_args: list = []
+
+        monkeypatch.setattr(cli, "_prepare_destination", lambda *a, **k: None)
+        monkeypatch.setattr(cli, "cmd_run", lambda _args: [])
+        monkeypatch.setattr(cli, "cmd_judge", lambda args: seen_judge_args.append(args))
+        monkeypatch.setattr(cli, "cmd_view", lambda _args: None)
+
+        cli.cmd_bench(
+            build_parser().parse_args(
+                ["bench", "in/ds", "out/ds", "--single-order", "--no-publish"]
+            )
+        )
+        assert seen_judge_args[-1].both_orders is False
+
+        cli.cmd_bench(build_parser().parse_args(["bench", "in/ds", "out/ds", "--no-publish"]))
+        assert seen_judge_args[-1].both_orders is True
+
+    def test_duplicate_judge_model_name_in_jury_raises_before_judging(self, monkeypatch):
+        from PIL import Image
+
+        from ocr_bench.backends import JudgeBackend
+        from ocr_bench.dataset import DatasetError
+
+        called = False
+
+        class _NamedJudge(JudgeBackend):
+            name = "org/same-judge"
+
+            def _call_single(self, comp: Comparison) -> dict[str, str]:
+                nonlocal called
+                called = True
+                return {"winner": "A", "reason": "ok", "finish_reason": "stop"}
+
+        ds = [
+            {
+                "image": Image.new("RGB", (16, 16)),
+                "col_a": "Transcription output A long enough to be judged.",
+                "col_b": "Transcription output B different text long enough.",
+            }
+        ]
+        ocr_columns = {"col_a": "ModelA", "col_b": "ModelB"}
+        monkeypatch.setattr(cli, "load_flat_dataset", lambda *a, **k: (ds, ocr_columns))
+        monkeypatch.setattr(cli, "parse_judge_spec", lambda *a, **k: _NamedJudge())
+
+        args = build_parser().parse_args(
+            [
+                "judge",
+                "user/ds",
+                "--columns",
+                "col_a",
+                "col_b",
+                "--model",
+                "org/same-judge",
+                "--model",
+                "org/same-judge",
+                "--no-publish",
+            ]
+        )
+        with pytest.raises(DatasetError, match="Duplicate judge model name\\(s\\) in jury"):
+            cli.cmd_judge(args)
+        assert not called
+
+    def test_previous_order_mode_hint_suppressed_on_preprocessing_version_mismatch(self):
+        from ocr_bench.publish import PREPROCESSING_VERSION
+
+        matching = [{"both_orders": False, "preprocessing_version": PREPROCESSING_VERSION}]
+        assert "--single-order" in cli._previous_order_mode_hint(matching, both_orders=True)
+
+        matching_both = [{"both_orders": True, "preprocessing_version": PREPROCESSING_VERSION}]
+        assert "--both-orders" in cli._previous_order_mode_hint(matching_both, both_orders=False)
+
+        stale = [{"both_orders": False, "preprocessing_version": PREPROCESSING_VERSION - 1}]
+        assert cli._previous_order_mode_hint(stale, both_orders=True) == ""
+
+        legacy_missing = [{"both_orders": False}]
+        assert cli._previous_order_mode_hint(legacy_missing, both_orders=True) == ""
+
+    def test_fatal_judge_error_preserves_earlier_judges_votes_in_checkpoint(self, monkeypatch):
+        from PIL import Image
+
+        from ocr_bench.backends import FatalJudgeError, JudgeBackend
+
+        class _GoodJudge(JudgeBackend):
+            name = "org/judge-good"
+
+            def _call_single(self, comp: Comparison) -> dict[str, str]:
+                return {"winner": "A", "reason": "ok", "finish_reason": "stop"}
+
+        class _FatalJudge(JudgeBackend):
+            name = "org/judge-fatal"
+
+            def judge(self, comparisons: list[Comparison]) -> list[dict]:
+                raise FatalJudgeError("HTTP 401 Unauthorized")
+
+            def _call_single(self, comp: Comparison) -> dict[str, str]:
+                raise FatalJudgeError("HTTP 401 Unauthorized")
+
+        ds = [
+            {
+                "image": Image.new("RGB", (16, 16)),
+                "col_a": "Transcription output A long enough to be judged.",
+                "col_b": "Transcription output B different text long enough.",
+            }
+        ]
+        ocr_columns = {"col_a": "ModelA", "col_b": "ModelB"}
+        monkeypatch.setattr(cli, "load_flat_dataset", lambda *a, **k: (ds, ocr_columns))
+        monkeypatch.setattr(
+            cli,
+            "evaluation_input_fingerprints",
+            lambda *a, **k: ("fp", {"col_a": "fa", "col_b": "fb"}),
+        )
+        monkeypatch.setattr(cli, "_prepare_destination", lambda *a, **k: None)
+        monkeypatch.setattr(cli, "load_existing_comparisons", lambda *a, **k: [])
+        monkeypatch.setattr(cli, "load_existing_metadata", lambda *a, **k: [])
+        judges_map = {"j1": _GoodJudge(), "j2": _FatalJudge()}
+        monkeypatch.setattr(cli, "parse_judge_spec", lambda spec, **k: judges_map[spec])
+
+        checkpointed: list[list] = []
+        monkeypatch.setattr(
+            cli,
+            "publish_checkpoint",
+            lambda _repo, results, _models: checkpointed.append(list(results)),
+        )
+
+        args = build_parser().parse_args(
+            [
+                "judge",
+                "user/ds",
+                "--columns",
+                "col_a",
+                "col_b",
+                "--model",
+                "j1",
+                "--model",
+                "j2",
+                "--save-results",
+                "user/results",
+                "--no-adaptive",
+            ]
+        )
+        with pytest.raises(FatalJudgeError, match="401"):
+            cli.cmd_judge(args)
+
+        assert len(checkpointed) == 1
+        # Judge 1 completed both A/B presentation orders before judge 2 failed fatally.
+        assert len(checkpointed[0]) == 2
+        assert {r.judge_model for r in checkpointed[0]} == {"org/judge-good"}

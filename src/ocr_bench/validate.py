@@ -124,6 +124,90 @@ def _has_overlapping_cis(
     return max(a_low, b_low) <= min(a_high, b_high)
 
 
+def _flip_winner(winner: str) -> str:
+    if winner == "A":
+        return "B"
+    if winner == "B":
+        return "A"
+    return winner
+
+
+def _aggregate_validation_group(
+    group_rows: list[dict[str, Any]],
+) -> tuple[str, str, str]:
+    """Combine one or more vote rows for the same page-pair into (winner, reason, agreement).
+
+    All rows are aligned to ``group_rows[0]``'s ``(model_a, model_b)`` order.
+    Single-row groups preserve their stored ``winner``, ``reason``, and
+    ``agreement`` verbatim (backward-compatible with single-order and legacy
+    collapsed-jury repos). Multi-row groups (both-order and/or multi-judge vote
+    rows) derive the consensus winner from the exact Bradley-Terry mean score
+    around ``0.5`` (using exact twice-score integer arithmetic), label each
+    vote's reason with its judge/order, and report ``"<matching>/<total>"`` so
+    split/flipped pairs stay prioritized by :func:`_is_split_jury`.
+    """
+    first = group_rows[0]
+    if len(group_rows) == 1:
+        return (
+            first.get("winner", "tie"),
+            first.get("reason") or "",
+            first.get("agreement") or "1/1",
+        )
+
+    anchor_a = first.get("model_a", "")
+    anchor_b = first.get("model_b", "")
+
+    aligned_winners: list[str] = []
+    reason_parts: list[str] = []
+    twice_score_a = 0
+
+    for row in group_rows:
+        is_reversed = (
+            row.get("model_a", "") == anchor_b
+            and row.get("model_b", "") == anchor_a
+            and anchor_a != anchor_b
+        )
+        raw_winner = row.get("winner", "tie")
+        winner = _flip_winner(raw_winner) if is_reversed else raw_winner
+        aligned_winners.append(winner)
+        if winner == "A":
+            twice_score_a += 2
+        elif winner == "tie":
+            twice_score_a += 1
+
+        raw_reason = row.get("reason") or ""
+        aligned_reason = _swap_reason_ab(raw_reason) if (is_reversed and raw_reason) else raw_reason
+
+        raw_sf = row.get("shown_first") or ""
+        aligned_sf = _flip_winner(raw_sf) if (is_reversed and raw_sf in ("A", "B")) else raw_sf
+
+        judge_model = row.get("judge_model") or ""
+        label_bits: list[str] = []
+        if judge_model:
+            label_bits.append(judge_model)
+        if aligned_sf in ("A", "B"):
+            label_bits.append(f"Output {aligned_sf} first")
+        verdict_label = f"Output {winner}" if winner in ("A", "B") else "tie"
+        prefix = ", ".join(label_bits)
+        tag = f"[{prefix}: {verdict_label}]" if prefix else f"[{verdict_label}]"
+        if aligned_reason:
+            reason_parts.append(f"{tag} {aligned_reason}")
+        else:
+            reason_parts.append(tag)
+
+    total = len(aligned_winners)
+    if twice_score_a > total:
+        consensus = "A"
+    elif twice_score_a < total:
+        consensus = "B"
+    else:
+        consensus = "tie"
+
+    matching = sum(1 for w in aligned_winners if w == consensus)
+    agreement = f"{matching}/{total}"
+    return consensus, " | ".join(reason_parts), agreement
+
+
 def build_validation_comparisons(
     comparison_rows: list[dict[str, Any]],
     *,
@@ -135,7 +219,11 @@ def build_validation_comparisons(
     """Build validation comparisons from published judge results.
 
     Auto-ties (``agreement == "auto"``) are skipped because their outputs are
-    identical and do not need human validation.
+    identical and do not need human validation. Multiple vote rows for the same
+    ``(sample_idx, model_a, model_b)`` page-pair (both-order and/or jury votes)
+    are collapsed into one card with a BT-aligned consensus verdict and
+    combined reasons so the viewer shows one card per pair and agreement stats
+    never overwrite earlier votes.
 
     Args:
         comparison_rows: Rows from the comparisons config of a results dataset.
@@ -143,21 +231,32 @@ def build_validation_comparisons(
             When provided, comparisons between models with overlapping CIs are
             prioritized (those are where human input can change the ranking).
         n: Max number of comparisons to include (None = all).
-        prioritize_splits: Show split-jury cases first (most informative).
+        prioritize_splits: Show split-jury / order-flip cases first (most informative).
         seed: Random seed for position-bias randomization.
     """
     rng = random.Random(seed)
 
-    comps: list[ValidationComparison] = []
+    grouped: dict[ComparisonKey, list[dict[str, Any]]] = {}
+    first_indices: dict[ComparisonKey, int] = {}
     for i, row in enumerate(comparison_rows):
         if row.get("agreement") == "auto":
             continue
+        sample_idx = row.get("sample_idx", i)
+        key = comparison_key(sample_idx, row.get("model_a", ""), row.get("model_b", ""))
+        if key not in grouped:
+            grouped[key] = []
+            first_indices[key] = i
+        grouped[key].append(row)
+
+    comps: list[ValidationComparison] = []
+    for key, group_rows in grouped.items():
+        first = group_rows[0]
+        first_idx = first_indices[key]
+        winner, reason, agreement = _aggregate_validation_group(group_rows)
 
         swapped = rng.random() < 0.5
-        text_a = row.get("text_a", "")
-        text_b = row.get("text_b", "")
-        reason = row.get("reason") or ""
-        agreement = row.get("agreement") or "1/1"
+        text_a = first.get("text_a", "")
+        text_b = first.get("text_b", "")
 
         if swapped:
             display_a, display_b = text_b, text_a
@@ -168,17 +267,17 @@ def build_validation_comparisons(
 
         comps.append(
             ValidationComparison(
-                comparison_id=i,
-                sample_idx=row.get("sample_idx", i),
-                model_a=row.get("model_a", ""),
-                model_b=row.get("model_b", ""),
-                winner=row.get("winner", "tie"),
+                comparison_id=first_idx,
+                sample_idx=first.get("sample_idx", first_idx),
+                model_a=first.get("model_a", ""),
+                model_b=first.get("model_b", ""),
+                winner=winner,
                 reason=reason,
                 agreement=agreement,
                 text_a=text_a,
                 text_b=text_b,
-                col_a=row.get("col_a", ""),
-                col_b=row.get("col_b", ""),
+                col_a=first.get("col_a", ""),
+                col_b=first.get("col_b", ""),
                 swapped=swapped,
                 display_text_a=display_a,
                 display_text_b=display_b,

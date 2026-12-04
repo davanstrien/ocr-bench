@@ -106,6 +106,15 @@ class EvalMetadata:
     preprocessing_version: int = PREPROCESSING_VERSION
     # Whether adaptive early stopping was enabled (default True) or disabled (--no-adaptive).
     adaptive: bool | None = None
+    # Whether each non-identical pair was judged in both A/B presentation orders.
+    # None on historical rows written before both-order judging was added.
+    both_orders: bool | None = None
+    # Order-bias diagnostics across the board's judged comparisons (reporting only;
+    # not part of the resume provenance).
+    both_order_pairs: int = 0
+    order_consistency: float | None = None
+    hard_flip_rate: float | None = None
+    first_shown_win_rate: float | None = None
     # Explicit --reasoning-effort passed to the judge backend (None = backend default).
     reasoning_effort: str | None = None
     # Per-model count of comparisons in this run that returned no valid judge verdict.
@@ -286,6 +295,8 @@ def load_existing_comparisons(repo_id: str, revision: str | None = None) -> list
                     truncated_a=row.get("truncated_a"),
                     truncated_b=row.get("truncated_b"),
                     provenance_hash=row.get("provenance_hash", ""),
+                    judge_model=row.get("judge_model") or "",
+                    finish_reason=row.get("finish_reason") or "",
                 )
             )
     except Exception as exc:
@@ -339,6 +350,7 @@ def evaluation_provenance_hash(
     min_chars: int,
     preprocessing_version: int = PREPROCESSING_VERSION,
     reasoning_effort: str | None = None,
+    both_orders: bool = False,
 ) -> str:
     """Hash every input that determines which verdicts are safe to reuse.
 
@@ -366,6 +378,8 @@ def evaluation_provenance_hash(
     }
     if reasoning_effort is not None:
         payload["reasoning_effort"] = reasoning_effort
+    if both_orders:
+        payload["both_orders"] = True
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()
 
@@ -465,6 +479,11 @@ def build_metadata_row(metadata: EvalMetadata) -> dict:
         "min_chars": metadata.min_chars,
         "preprocessing_version": metadata.preprocessing_version,
         "adaptive": metadata.adaptive,
+        "both_orders": metadata.both_orders,
+        "both_order_pairs": metadata.both_order_pairs,
+        "order_consistency": metadata.order_consistency,
+        "hard_flip_rate": metadata.hard_flip_rate,
+        "first_shown_win_rate": metadata.first_shown_win_rate,
         "reasoning_effort": metadata.reasoning_effort,
         "judge_failures_by_model": json.dumps(metadata.judge_failures_by_model, sort_keys=True),
         "judge_truncated_calls": metadata.judge_truncated_calls,
@@ -850,6 +869,50 @@ def _build_readme(
         f"(https://huggingface.co/datasets/{metadata.source_dataset})",
         f"- **Source split**: `{metadata.source_split}`",
         f"- **Judge**: {judge_str}",
+        *(
+            [
+                "- **Presentation order**: both A/B orders (half-weighted)"
+                if metadata.both_orders
+                else "- **Presentation order**: single seeded order"
+            ]
+            if metadata.both_orders is not None
+            else []
+        ),
+        *(
+            [
+                "- **Order-bias diagnostics**: "
+                + "; ".join(
+                    [
+                        (
+                            f"{metadata.both_order_pairs} both-order judge-pair evaluations"
+                            if len(metadata.judge_models) > 1
+                            else f"{metadata.both_order_pairs} both-order pairs"
+                        ),
+                        *(
+                            [f"consistency {metadata.order_consistency:.1%}"]
+                            if metadata.order_consistency is not None
+                            else []
+                        ),
+                        *(
+                            [f"hard flip rate {metadata.hard_flip_rate:.1%}"]
+                            if metadata.hard_flip_rate is not None
+                            else []
+                        ),
+                        *(
+                            [f"first-shown win rate {metadata.first_shown_win_rate:.1%}"]
+                            if metadata.first_shown_win_rate is not None
+                            else []
+                        ),
+                    ]
+                )
+            ]
+            if metadata.both_order_pairs > 0
+            else (
+                [f"- **First-shown win rate**: {metadata.first_shown_win_rate:.1%}"]
+                if metadata.first_shown_win_rate is not None
+                else []
+            )
+        ),
         *(
             [f"- **Judge reasoning effort**: `{metadata.reasoning_effort}`"]
             if metadata.reasoning_effort is not None

@@ -6,6 +6,7 @@ import math
 import random
 import re
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -85,6 +86,35 @@ class ComparisonResult:
     # Hash of the source/judge/sampling provenance for safe incremental resume.
     # Historical rows lack it and must not be silently reused.
     provenance_hash: str = ""
+    # Individual judge backend name (e.g. "Qwen/Qwen3.8-27B"), or "" for
+    # auto-ties and legacy rows written before per-vote storage.
+    judge_model: str = ""
+    # Backend completion finish_reason (e.g. "stop", "length"), or "" for
+    # auto-ties and legacy rows.
+    finish_reason: str = ""
+
+
+@dataclass(frozen=True)
+class OrderBiasDiagnostics:
+    """Position-bias and order-consistency diagnostics over judged comparisons.
+
+    - ``both_order_pairs``: number of ``(sample_idx, pair, judge_model)`` groups
+      that have valid verdicts in both A/B presentation orders.
+    - ``order_consistency``: fraction of ``both_order_pairs`` whose two orders
+      gave the same canonical (unswapped) verdict, or ``None`` when there are
+      no paired both-order comparisons.
+    - ``hard_flip_rate``: fraction of ``both_order_pairs`` where one order
+      picked ``model_a`` and the other picked ``model_b`` (excluding ties), or
+      ``None`` when there are no paired both-order comparisons.
+    - ``first_shown_win_rate``: fraction of decisive (``A``/``B``) judged
+      verdicts with a recorded display order that picked whichever output was
+      shown first (``winner == shown_first``), or ``None`` when none exist.
+    """
+
+    both_order_pairs: int = 0
+    order_consistency: float | None = None
+    hard_flip_rate: float | None = None
+    first_shown_win_rate: float | None = None
 
 
 @dataclass
@@ -194,31 +224,141 @@ def _reaches_all(models: list[str], arrows: dict[str, set[str]]) -> bool:
     return reached == set(models)
 
 
-def _build_win_matrix(
-    results: list[ComparisonResult],
-) -> tuple[dict[tuple[str, str], float], set[str]]:
-    """Count wins per ordered pair. Ties count as 0.5 for each side.
+def compute_order_bias_diagnostics(
+    results: Iterable[ComparisonResult],
+) -> OrderBiasDiagnostics:
+    """Compute both-order flip/consistency and first-shown win-rate diagnostics.
 
-    Returns (win_counts, models_seen) where win_counts[(i, j)] = fractional
-    wins of i over j.
+    Auto-ties (``agreement == "auto"``) and rows without a recorded display
+    order (``shown_first == ""``) are excluded. Both-order consistency and hard
+    flips are paired per ``(sample_idx, canonical_pair, judge_model)`` so votes
+    from different judges are never cross-paired.
     """
-    win_counts: dict[tuple[str, str], float] = defaultdict(float)
-    models_seen: set[str] = set()
+    paired_votes: dict[tuple[int, str, str, str], dict[str, str]] = {}
+    decisive_shown = 0
+    first_shown_wins = 0
 
     for r in results:
+        if r.agreement == "auto" or r.shown_first not in ("A", "B"):
+            continue
+        if r.model_a == r.model_b:
+            raise ValueError(f"Self-comparison for model {r.model_a!r}")
+        winner = _unswap_winner(r.winner, r.swapped)
+        lo, hi = (r.model_a, r.model_b) if r.model_a <= r.model_b else (r.model_b, r.model_a)
+        first_model = r.model_a if r.shown_first == "A" else r.model_b
+        if winner == "A":
+            verdict = r.model_a
+        elif winner == "B":
+            verdict = r.model_b
+        else:
+            verdict = "tie"
+
+        if winner in ("A", "B"):
+            decisive_shown += 1
+            if winner == r.shown_first:
+                first_shown_wins += 1
+
+        group = paired_votes.setdefault((r.sample_idx, lo, hi, r.judge_model), {})
+        group[first_model] = verdict
+
+    both_order_pairs = 0
+    consistent = 0
+    hard_flips = 0
+    for (_, lo, hi, _), by_first in paired_votes.items():
+        if lo in by_first and hi in by_first:
+            both_order_pairs += 1
+            w1, w2 = by_first[lo], by_first[hi]
+            if w1 == w2:
+                consistent += 1
+            elif w1 != "tie" and w2 != "tie":
+                hard_flips += 1
+
+    return OrderBiasDiagnostics(
+        both_order_pairs=both_order_pairs,
+        order_consistency=(consistent / both_order_pairs) if both_order_pairs else None,
+        hard_flip_rate=(hard_flips / both_order_pairs) if both_order_pairs else None,
+        first_shown_win_rate=(first_shown_wins / decisive_shown) if decisive_shown else None,
+    )
+
+
+def _page_win_matrix(
+    page_results: list[ComparisonResult],
+) -> tuple[dict[tuple[str, str], float], set[str]]:
+    """Aggregate all vote rows on one page into order-balanced, pair-weighted wins.
+
+    Every distinct unordered ``(model_a, model_b)`` pair present on this page
+    has total weight ``1.0``. Votes are averaged within each presentation order
+    (``shown_first``) first, then averaged equally across the observed orders
+    (``0.5`` per order in both-order mode). That way uneven judge failures or
+    budget cuts across the two orders never re-introduce position bias (for
+    example, 3 jury votes for A in order 1 and 1 surviving vote for B in order
+    2 score ``0.5 / 0.5``, not ``0.75 / 0.25``). Because the Bradley-Terry
+    log-likelihood is linear in the sufficient statistics ``(w_ij, w_ji)``,
+    weighting each pair to total ``1.0`` ensures both-order judging and juries
+    never inflate effective sample size or artificially shrink bootstrap CIs.
+    """
+    pair_order_scores: dict[tuple[str, str], dict[str, list[float]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    models_seen: set[str] = set()
+
+    for r in page_results:
         if r.model_a == r.model_b:
             raise ValueError(f"Self-comparison for model {r.model_a!r}")
         winner = _unswap_winner(r.winner, r.swapped)
         models_seen.add(r.model_a)
         models_seen.add(r.model_b)
 
-        if winner == "A":
-            win_counts[(r.model_a, r.model_b)] += 1.0
-        elif winner == "B":
-            win_counts[(r.model_b, r.model_a)] += 1.0
+        lo, hi = (r.model_a, r.model_b) if r.model_a <= r.model_b else (r.model_b, r.model_a)
+        if winner == "tie":
+            score_lo = 0.5
         else:
-            win_counts[(r.model_a, r.model_b)] += 0.5
-            win_counts[(r.model_b, r.model_a)] += 0.5
+            winning_model = r.model_a if winner == "A" else r.model_b
+            score_lo = 1.0 if winning_model == lo else 0.0
+
+        if r.shown_first == "A":
+            order_key = r.model_a
+        elif r.shown_first == "B":
+            order_key = r.model_b
+        else:
+            order_key = ""
+
+        pair_order_scores[(lo, hi)][order_key].append(score_lo)
+
+    win_counts: dict[tuple[str, str], float] = defaultdict(float)
+    for (lo, hi), by_order in pair_order_scores.items():
+        order_means = [sum(scores) / len(scores) for scores in by_order.values()]
+        mean_lo = sum(order_means) / len(order_means)
+        win_counts[(lo, hi)] += mean_lo
+        win_counts[(hi, lo)] += 1.0 - mean_lo
+
+    return win_counts, models_seen
+
+
+def _build_win_matrix(
+    results: list[ComparisonResult],
+) -> tuple[dict[tuple[str, str], float], set[str]]:
+    """Aggregate wins per ordered pair across pages.
+
+    Each ``(sample_idx, model_a, model_b)`` pair contributes total weight
+    ``1.0`` split equally across all its vote rows (see :func:`_page_win_matrix`).
+    Single-vote pairs reduce to ``(1.0, 0.0)`` for a win and ``(0.5, 0.5)`` for
+    a tie.
+
+    Returns ``(win_counts, models_seen)`` where ``win_counts[(i, j)]`` is the
+    total fractional wins of ``i`` over ``j``.
+    """
+    by_page: dict[int, list[ComparisonResult]] = {}
+    for r in results:
+        by_page.setdefault(r.sample_idx, []).append(r)
+
+    win_counts: dict[tuple[str, str], float] = defaultdict(float)
+    models_seen: set[str] = set()
+    for page_results in by_page.values():
+        page_wins, page_models = _page_win_matrix(page_results)
+        models_seen.update(page_models)
+        for pair, value in page_wins.items():
+            win_counts[pair] += value
 
     return win_counts, models_seen
 
@@ -326,18 +466,29 @@ def _bootstrap_replicates(
     results_by_page: dict[int, list[ComparisonResult]] = {}
     for result in results:
         results_by_page.setdefault(result.sample_idx, []).append(result)
-    pages = [results_by_page[page_idx] for page_idx in sorted(results_by_page)]
-    full_win_counts, _ = _build_win_matrix(results)
+    # Precompute each page's pair-weighted win matrix once so resampling a page
+    # multiple times with replacement adds its full weight each time it is drawn.
+    page_entries = [
+        _page_win_matrix(results_by_page[page_idx]) for page_idx in sorted(results_by_page)
+    ]
+    full_win_counts: dict[tuple[str, str], float] = defaultdict(float)
+    for page_wins, _ in page_entries:
+        for pair, value in page_wins.items():
+            full_win_counts[pair] += value
     full_elos = _log_theta_to_elo(_bt_mle(full_win_counts, model_names))
 
     replicates: list[dict[str, float]] = []
     for _ in range(n_bootstrap):
-        boot = [result for page in rng.choices(pages, k=len(pages)) for result in page]
+        sampled_pages = rng.choices(page_entries, k=len(page_entries))
+        win_counts: dict[tuple[str, str], float] = defaultdict(float)
+        models_seen: set[str] = set()
+        for page_wins, page_models in sampled_pages:
+            models_seen.update(page_models)
+            for pair, value in page_wins.items():
+                win_counts[pair] += value
         # A model absent from every resampled page has no evidence in this
         # replicate, so it gets no rating rather than an arbitrary one.
-        models_seen = {name for result in boot for name in (result.model_a, result.model_b)}
         replicate_models = [name for name in model_names if name in models_seen]
-        win_counts, _ = _build_win_matrix(boot)
         log_theta = _bt_mle(win_counts, replicate_models)
         elos = _log_theta_to_elo(log_theta)
         # Each fit is centred on its own models. Without this shift, a replicate
@@ -553,6 +704,8 @@ def compute_elo(
                 "reason": reason,
                 "agreement": r.agreement,
                 "shown_first": r.shown_first,
+                "judge_model": r.judge_model,
+                "finish_reason": r.finish_reason,
                 "text_a": r.text_a,
                 "text_b": r.text_b,
                 "col_a": r.col_a,

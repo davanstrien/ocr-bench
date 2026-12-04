@@ -1698,3 +1698,111 @@ class TestRankRangeAndCoverage:
         plan_unset = _plan(ev_unset)
         assert plan_unset.settings["reasoning_effort"] is None
         assert "reasoning effort" not in plan_unset.files["README.md"].decode()
+
+
+class TestBothOrdersAndJuryShare:
+    """Share refit integrity, board.json diagnostics, and README card for both-order juries."""
+
+    def test_share_refit_and_diagnostics_with_both_order_multi_judge_vote_rows(self):
+        # 20 pages, 3 models, 2 judges, both presentation orders + auto-ties:
+        # verifies check_board_matches, privacy checks, board.json diagnostics,
+        # and README Order-bias check line all work cleanly together.
+        comparisons: list[ComparisonResult] = []
+        judges = ["org/judge-alpha", "org/judge-beta"]
+        pairs = list(combinations(MODELS, 2))
+        for page in range(20):
+            for a, b in pairs:
+                if page == 19 and (a, b) == (MODELS[0], MODELS[1]):
+                    comparisons.append(
+                        ComparisonResult(
+                            sample_idx=page,
+                            model_a=a,
+                            model_b=b,
+                            winner="tie",
+                            reason="identical outputs — auto-tie",
+                            agreement="auto",
+                            shown_first="",
+                            judge_model="",
+                            finish_reason="",
+                            text_a=f"same page {page}",
+                            text_b=f"same page {page}",
+                            provenance_hash="h",
+                        )
+                    )
+                    continue
+                for judge in judges:
+                    # Mix consistent wins, hard flips, and soft flips so every model
+                    # is strongly connected and diagnostics have non-trivial values.
+                    if page % 5 == 0:
+                        # Hard flip (first-shown wins both orders)
+                        verdicts = [("A", "A"), ("B", "B")]
+                    elif page % 5 == 1:
+                        # Soft flip (A then tie)
+                        verdicts = [("A", "A"), ("tie", "B")]
+                    elif page % 5 == 2:
+                        # Consistent B win (so every model both wins and loses)
+                        verdicts = [("B", "A"), ("B", "B")]
+                    else:
+                        # Consistent A win
+                        verdicts = [("A", "A"), ("A", "B")]
+                    for winner, shown_first in verdicts:
+                        comparisons.append(
+                            ComparisonResult(
+                                sample_idx=page,
+                                model_a=a,
+                                model_b=b,
+                                winner=winner,
+                                reason=f"Output {winner} is cleaner on page {page}",
+                                agreement="2/2",
+                                shown_first=shown_first,
+                                judge_model=judge,
+                                finish_reason="stop",
+                                text_a=f"text of page {page} by {a}",
+                                text_b=f"text of page {page} by {b}",
+                                provenance_hash="h",
+                            )
+                        )
+
+        board = compute_elo(comparisons, MODELS, n_bootstrap=0)
+        evaluation = PrivateEvaluation(
+            leaderboard=build_leaderboard_rows(board),
+            comparisons=comparisons,
+            metadata=_metadata(
+                20,
+                judge_models=json.dumps(judges),
+                both_orders=True,
+            ),
+        )
+        plan = plan_share(
+            evaluation,
+            results_repo=RESULTS,
+            alias="both-order-jury-test",
+            now=NOW,
+            board_repo="me/public-board",
+        )
+        check_plan(plan)
+
+        settings = json.loads(plan.files["board.json"].decode())
+        assert settings["both_orders"] is True
+        # (20 * 3 - 1 auto-tie) pairs * 2 judges = 118 paired both-order evaluations.
+        assert settings["both_order_pairs"] == 118
+        assert settings["order_consistency"] == pytest.approx(70 / 118)
+        assert settings["hard_flip_rate"] == pytest.approx(24 / 118)
+        assert settings["first_shown_win_rate"] is not None
+        assert 0.5 < settings["first_shown_win_rate"] < 0.7
+        assert settings["auto_tied"] == 1
+        assert settings["comparisons"] == 118 * 2 + 1
+        assert settings["unique_pairs"] == 60
+
+        readme = plan.files["README.md"].decode()
+        assert "**Order-bias check**:" in readme
+        assert (
+            "118 judge-pair evaluations judged in both A/B orders (half-weighted per order)"
+            in readme
+        )
+        assert (
+            "60 model-pair evaluations (237 vote rows; 1 auto-tied with identical text)" in readme
+        )
+        assert "order consistency" in readme
+        assert "hard flip rate" in readme
+        assert "first-shown win rate" in readme

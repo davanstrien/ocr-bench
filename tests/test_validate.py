@@ -152,15 +152,166 @@ class TestBuildValidationComparisons:
         assert comps[0].agreement == "1/1"
 
     def test_swaps_reason_references_for_display(self):
-        row = _make_comparison_row(0, winner="A", agreement="2/2")
-        row["reason"] = "Output A is sharper than Output B."
-        comps = build_validation_comparisons([row] * 5, seed=42)
+        rows = [
+            {
+                **_make_comparison_row(i, winner="A", agreement="2/2"),
+                "reason": "Output A is sharper than Output B.",
+            }
+            for i in range(5)
+        ]
+        comps = build_validation_comparisons(rows, seed=42)
         swapped = [c for c in comps if c.swapped]
         unswapped = [c for c in comps if not c.swapped]
         assert swapped and unswapped
         assert swapped[0].display_reason == "Output B is sharper than Output A."
         assert swapped[0].reason == "Output A is sharper than Output B."
         assert unswapped[0].display_reason == "Output A is sharper than Output B."
+
+
+class TestGroupedBothOrderAndJuryValidation:
+    """Multiple vote rows for the same page-pair collapse to one validation card."""
+
+    def test_both_order_consistent_emits_single_card_with_full_agreement(self):
+        rows = [
+            {
+                **_make_comparison_row(0, winner="A", agreement="1/1"),
+                "shown_first": "A",
+                "judge_model": "org/j1",
+                "reason": "Output A is cleaner.",
+            },
+            {
+                **_make_comparison_row(0, winner="A", agreement="1/1"),
+                "shown_first": "B",
+                "judge_model": "org/j1",
+                "reason": "Output A has fewer errors.",
+            },
+        ]
+        comps = build_validation_comparisons(rows, seed=0)
+        assert len(comps) == 1
+        comp = comps[0]
+        assert comp.winner == "A"
+        assert comp.agreement == "2/2"
+        assert not _is_split_jury(comp.agreement)
+        assert "org/j1" in comp.reason
+        assert "Output A is cleaner." in comp.reason
+        assert "Output A has fewer errors." in comp.reason
+
+    def test_both_order_hard_flip_resolves_to_tie_with_zero_agreement_and_prioritizes_split(self):
+        rows = [
+            # Page 0: consistent A win (2/2)
+            {**_make_comparison_row(0, winner="A", agreement="1/1"), "shown_first": "A"},
+            {**_make_comparison_row(0, winner="A", agreement="1/1"), "shown_first": "B"},
+            # Page 1: hard flip (A then B) -> consensus tie, agreement 0/2 (prioritized!)
+            {
+                **_make_comparison_row(1, winner="A", agreement="1/1"),
+                "shown_first": "A",
+                "reason": "Preferred Output A when shown first.",
+            },
+            {
+                **_make_comparison_row(1, winner="B", agreement="1/1"),
+                "shown_first": "B",
+                "reason": "Preferred Output B when shown first.",
+            },
+        ]
+        comps = build_validation_comparisons(rows, prioritize_splits=True, seed=0)
+        assert len(comps) == 2
+        # Hard flip (0/2) is prioritized ahead of consistent (2/2)
+        assert comps[0].sample_idx == 1
+        assert comps[0].winner == "tie"
+        assert comps[0].agreement == "0/2"
+        assert _is_split_jury(comps[0].agreement)
+        assert comps[1].sample_idx == 0
+        assert comps[1].winner == "A"
+        assert comps[1].agreement == "2/2"
+
+        # Human voting "tie" on the hard-flip card agrees with the consensus!
+        anns = [_make_annotation(comps[0], "tie", winner_model="tie")]
+        stats = compute_agreement(anns, comps)
+        assert stats.total == 1
+        assert stats.agree == 1
+        assert stats.hard_disagree == 0
+
+    def test_both_order_soft_flip_resolves_to_winner_with_half_agreement(self):
+        rows = [
+            {**_make_comparison_row(0, winner="A", agreement="1/1"), "shown_first": "A"},
+            {**_make_comparison_row(0, winner="tie", agreement="1/1"), "shown_first": "B"},
+        ]
+        comps = build_validation_comparisons(rows, seed=0)
+        assert len(comps) == 1
+        assert comps[0].winner == "A"
+        assert comps[0].agreement == "1/2"
+        assert _is_split_jury(comps[0].agreement)
+
+    def test_three_judge_two_to_one_split_resolves_to_majority_and_grades_accurately(self):
+        # 2-1 jury where the dissenting "B" row comes LAST — previously dict
+        # overwrite silently graded human agreement against only the last row!
+        rows = [
+            {
+                **_make_comparison_row(0, winner="A", agreement="2/3"),
+                "judge_model": "j1",
+                "shown_first": "A",
+                "reason": "j1 picked Output A.",
+            },
+            {
+                **_make_comparison_row(0, winner="A", agreement="2/3"),
+                "judge_model": "j2",
+                "shown_first": "A",
+                "reason": "j2 picked Output A.",
+            },
+            {
+                **_make_comparison_row(0, winner="B", agreement="1/3"),
+                "judge_model": "j3",
+                "shown_first": "A",
+                "reason": "j3 picked Output B.",
+            },
+        ]
+        comps = build_validation_comparisons(rows, seed=0)
+        assert len(comps) == 1
+        comp = comps[0]
+        assert comp.winner == "A"
+        assert comp.agreement == "2/3"
+        assert _is_split_jury(comp.agreement)
+        assert all(j in comp.reason for j in ("j1", "j2", "j3"))
+
+        # Human picks model-a -> must be counted as AGREE (not hard disagree against j3!)
+        vote = "B" if comp.swapped else "A"
+        stats = compute_agreement([_make_annotation(comp, vote, winner_model=comp.model_a)], comps)
+        assert stats.total == 1
+        assert stats.agree == 1
+        assert stats.hard_disagree == 0
+
+    def test_reversed_model_pair_rows_align_winner_and_reason_in_same_group(self):
+        # Row 1 has (model-a, model-b) with winner="A" (model-a won).
+        # Row 2 has reversed (model-b, model-a) with winner="B" (model-a ALSO won!).
+        rows = [
+            {
+                **_make_comparison_row(
+                    0, model_a="model-a", model_b="model-b", winner="A", agreement="1/1"
+                ),
+                "shown_first": "A",
+                "reason": "Output A captures the header.",
+            },
+            {
+                **_make_comparison_row(
+                    0, model_a="model-b", model_b="model-a", winner="B", agreement="1/1"
+                ),
+                "shown_first": "A",  # model-b was shown first in row 2
+                "reason": "Output B captures the header.",
+            },
+        ]
+        comps = build_validation_comparisons(rows, seed=0)
+        assert len(comps) == 1
+        comp = comps[0]
+        assert comp.model_a == "model-a"
+        assert comp.model_b == "model-b"
+        assert comp.winner == "A"
+        assert comp.agreement == "2/2"
+        # Row 2's reason was aligned to anchor (model-a = Output A) before combining
+        assert comp.reason.count("Output A captures the header.") == 2
+        assert "Output B first: Output A" in comp.reason
+        if comp.swapped:
+            assert comp.display_reason.count("Output B captures the header.") == 2
+            assert "Output A first: Output B" in comp.display_reason
 
 
 class TestFocusPairsPrioritization:
