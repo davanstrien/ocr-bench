@@ -52,6 +52,7 @@ from ocr_bench.elo import (
     ComparisonResult,
     Leaderboard,
     compute_elo,
+    compute_order_bias_diagnostics,
     rankable_together,
 )
 from ocr_bench.judge import sample_indices
@@ -116,6 +117,11 @@ SETTINGS_KEYS = (
     "max_samples",
     "comparisons",
     "auto_tied",
+    "both_orders",
+    "both_order_pairs",
+    "order_consistency",
+    "hard_flip_rate",
+    "first_shown_win_rate",
     "pair_pages_min",
     "pair_pages_max",
     "pairs_never_compared",
@@ -840,6 +846,19 @@ def build_card(settings: dict, overall_rows: list[dict], slice_rows: list[dict])
         )
     if settings.get("reasoning_effort"):
         judge_line += f", reasoning effort `{_md(str(settings['reasoning_effort']))}`"
+    order_lines: list[str] = []
+    if settings["both_order_pairs"]:
+        order_parts = [
+            f"{settings['both_order_pairs']:,} pairs judged in both A/B orders "
+            "(half-weighted per order)"
+        ]
+        if settings["order_consistency"] is not None:
+            order_parts.append(f"order consistency {settings['order_consistency']:.1%}")
+        if settings["hard_flip_rate"] is not None:
+            order_parts.append(f"hard flip rate {settings['hard_flip_rate']:.1%}")
+        if settings["first_shown_win_rate"] is not None:
+            order_parts.append(f"first-shown win rate {settings['first_shown_win_rate']:.1%}")
+        order_lines.append(f"- **Order-bias check**: {'; '.join(order_parts)}")
     if settings["sampled_pages"]:
         sample = (
             f"{settings['sampled_pages']} pages sampled (seed {settings['seed']}); "
@@ -857,6 +876,7 @@ def build_card(settings: dict, overall_rows: list[dict], slice_rows: list[dict])
         "## How this board was made",
         "",
         judge_line,
+        *order_lines,
         f"- **Pages**: {sample}",
         f"- **Comparisons**: {settings['comparisons']:,}; {settings['auto_tied']} of them had "
         "identical text and were tied without a judge call",
@@ -1322,6 +1342,9 @@ def plan_share(
 
     judge_models = json.loads(metadata.get("judge_models") or "[]")
     judge_spec_hashes = json.loads(metadata.get("judge_spec_hashes") or "[]")
+    order_diag = compute_order_bias_diagnostics(comparisons)
+    raw_both_orders = metadata.get("both_orders")
+    both_orders = raw_both_orders if isinstance(raw_both_orders, bool) else None
     settings = {
         "alias": alias,
         "judge_models": judge_models,
@@ -1338,6 +1361,11 @@ def plan_share(
         "max_samples": metadata.get("max_samples"),
         "comparisons": len(comparisons),
         "auto_tied": sum(1 for c in comparisons if c.agreement == "auto"),
+        "both_orders": both_orders,
+        "both_order_pairs": order_diag.both_order_pairs,
+        "order_consistency": order_diag.order_consistency,
+        "hard_flip_rate": order_diag.hard_flip_rate,
+        "first_shown_win_rate": order_diag.first_shown_win_rate,
         # The range is over the pairs that were compared at least once; the
         # pairs that never were are counted on their own.
         "pair_pages_min": min((count for count in pair_pages if count), default=0),

@@ -916,6 +916,8 @@ def build_comparisons(
     max_ocr_text_len: int = MAX_OCR_TEXT_LENGTH,
     judge_image_dim: int = MAX_IMAGE_DIM,
     normalize: bool = True,
+    both_orders: bool = True,
+    skip_orders: dict[tuple[str, str, int], set[str]] | None = None,
 ) -> list[Comparison]:
     """Build pairwise comparison prompts from a dataset.
 
@@ -925,7 +927,7 @@ def build_comparisons(
         max_samples: If set, randomly sample this many rows. Ignored when
             ``indices`` is provided.
         seed: Random seed for sampling and for the display order of each
-            comparison (see :func:`display_swapped`).
+            comparison when ``both_orders=False`` (see :func:`display_swapped`).
         skip_samples: Maps a (model_a, model_b) pair to the set of sample
             indices already judged for that pair; those exact (pair, sample)
             combinations are excluded. Pairs are normalized so (a, b) and
@@ -935,7 +937,7 @@ def build_comparisons(
             skipped.
         indices: Explicit row indices to use. When provided, ``max_samples``
             and ``seed`` are not used for index selection (seed is still used
-            for the display order).
+            for single-order display randomization).
         min_chars: Skip a pair when BOTH outputs are shorter than this (after
             HTML normalization when ``normalize=True``, and stripping) — neither
             model produced meaningful text. Set to 0 to disable the filter.
@@ -947,6 +949,16 @@ def build_comparisons(
         normalize: When True (default), flatten HTML to bare content before
             min-char filtering, auto-tie checks, and the length cap. When False,
             use raw text as-is.
+        both_orders: When True (default), build two ``Comparison`` items for
+            every non-skipped, non-auto-tie pair: ``swapped=False``
+            (``shown_first="A"``) followed by ``swapped=True``
+            (``shown_first="B"``). Identical-output auto-ties still emit a
+            single row. When False, build a single seeded order per pair.
+        skip_orders: Maps ``(model_a, model_b, sample_idx)`` (order-independent
+            in the model pair) to the set of already-completed first-shown model
+            names (or ``""`` when an auto-tie or whole pair is already done).
+            Used on resume to skip already-judged presentation orders and top up
+            only missing orders.
 
     Returns:
         List of Comparison objects. Pairs needing a judge carry pre-built chat
@@ -963,11 +975,17 @@ def build_comparisons(
         raise ValueError(f"Two OCR columns have the same model name: {', '.join(repeated)}")
     pairs = list(combinations(range(len(col_names)), 2))
 
-    # Normalize skip map for symmetric (order-independent) pair lookup.
+    # Normalize skip maps for symmetric (order-independent) pair lookup.
     normalized_skip: dict[tuple[str, str], set[int]] = {}
     if skip_samples:
         for (a, b), sample_ids in skip_samples.items():
             normalized_skip.setdefault(_normalize_pair(a, b), set()).update(sample_ids)
+
+    normalized_skip_orders: dict[tuple[str, str, int], set[str]] = {}
+    if skip_orders:
+        for (a, b, sample_idx), done in skip_orders.items():
+            p0, p1 = _normalize_pair(a, b)
+            normalized_skip_orders.setdefault((p0, p1, sample_idx), set()).update(done)
 
     if indices is None:
         indices = sample_indices(len(dataset), max_samples, seed)
@@ -981,14 +999,26 @@ def build_comparisons(
         text_cols_data = {col: dataset[col] for col in col_names}
 
     for idx in indices:
-        # Which pairs still need judging for THIS sample. A pair is skipped only
-        # for the specific samples already judged, so partially-judged pairs get
-        # topped up on resume rather than dropped.
-        needed_pairs = [
-            (i, j)
-            for i, j in pairs
-            if idx not in normalized_skip.get(_normalize_pair(model_names[i], model_names[j]), ())
-        ]
+        # Which pairs (and presentation orders) still need work for THIS sample.
+        needed_pairs: list[tuple[int, int, list[bool], bool]] = []
+        for i, j in pairs:
+            p0, p1 = _normalize_pair(model_names[i], model_names[j])
+            if idx in normalized_skip.get((p0, p1), ()):
+                continue
+            done_orders = normalized_skip_orders.get((p0, p1, idx), ())
+            if "" in done_orders:
+                continue
+            if both_orders:
+                candidates = [False, True]
+            else:
+                candidates = [display_swapped(seed, idx, model_names[i], model_names[j])]
+            orders = [
+                swapped
+                for swapped in candidates
+                if (model_names[j] if swapped else model_names[i]) not in done_orders
+            ]
+            if orders:
+                needed_pairs.append((i, j, orders, bool(done_orders)))
         if not needed_pairs:
             continue  # Skip image encoding entirely
 
@@ -1008,9 +1038,11 @@ def build_comparisons(
         )
 
         # Classify each pair before touching the image. Each entry is
-        # (i, j, raw_a, raw_b, judged_a, judged_b, auto_result).
-        valid_pairs: list[tuple[int, int, str, str, str, str, dict[str, str] | None]] = []
-        for i, j in needed_pairs:
+        # (i, j, orders, raw_a, raw_b, judged_a, judged_b, auto_result).
+        valid_pairs: list[
+            tuple[int, int, list[bool], str, str, str, str, dict[str, str] | None]
+        ] = []
+        for i, j, orders, has_existing_order in needed_pairs:
             text_a = texts[col_names[i]]
             text_b = texts[col_names[j]]
             # A sentinel side is a failed output, not a transcription — exclude
@@ -1024,25 +1056,26 @@ def build_comparisons(
             # Neither model produced meaningful text — a wasted judge call.
             if len(stripped_a) < min_chars and len(stripped_b) < min_chars:
                 continue
-            # Identical content is an unambiguous tie — record without judging.
+            # Identical content is an unambiguous tie — record once without judging.
             if stripped_a == stripped_b:
-                valid_pairs.append(
-                    (i, j, text_a, text_b, judged_a, judged_b, _AUTO_TIE_RESULT.copy())
-                )
+                if not has_existing_order:
+                    valid_pairs.append(
+                        (i, j, orders, text_a, text_b, judged_a, judged_b, _AUTO_TIE_RESULT.copy())
+                    )
             else:
-                valid_pairs.append((i, j, text_a, text_b, judged_a, judged_b, None))
+                valid_pairs.append((i, j, orders, text_a, text_b, judged_a, judged_b, None))
 
         if not valid_pairs:
             continue
 
         # Only decode/encode the image if at least one pair needs the judge;
         # rows whose pairs are all auto-ties skip the image entirely.
-        needs_judge = any(auto is None for (_, _, _, _, _, _, auto) in valid_pairs)
+        needs_judge = any(auto is None for (_, _, _, _, _, _, _, auto) in valid_pairs)
         image_b64 = (
             image_to_base64(dataset[idx]["image"], max_dim=judge_image_dim) if needs_judge else ""
         )
 
-        for i, j, text_a, text_b, judged_a, judged_b, auto in valid_pairs:
+        for i, j, orders, text_a, text_b, judged_a, judged_b, auto in valid_pairs:
             if auto is not None:
                 comparisons.append(
                     Comparison(
@@ -1060,32 +1093,32 @@ def build_comparisons(
                 )
                 continue
 
-            swapped = display_swapped(seed, idx, model_names[i], model_names[j])
-            prompt, swapped, trunc_a, trunc_b = build_prompt(
-                judged_a,
-                judged_b,
-                swapped,
-                prompt_template=prompt_template,
-                max_len=max_ocr_text_len,
-                normalize=False,  # already normalized above when normalize=True
-            )
-            messages = build_messages(image_b64, prompt)
-
-            comparisons.append(
-                Comparison(
-                    sample_idx=idx,
-                    model_a=model_names[i],
-                    model_b=model_names[j],
-                    col_a=col_names[i],
-                    col_b=col_names[j],
-                    swapped=swapped,
-                    messages=messages,
-                    text_a=text_a,
-                    text_b=text_b,
-                    truncated_a=trunc_a,
-                    truncated_b=trunc_b,
+            for swapped in orders:
+                prompt, swapped, trunc_a, trunc_b = build_prompt(
+                    judged_a,
+                    judged_b,
+                    swapped,
+                    prompt_template=prompt_template,
+                    max_len=max_ocr_text_len,
+                    normalize=False,  # already normalized above when normalize=True
                 )
-            )
+                messages = build_messages(image_b64, prompt)
+
+                comparisons.append(
+                    Comparison(
+                        sample_idx=idx,
+                        model_a=model_names[i],
+                        model_b=model_names[j],
+                        col_a=col_names[i],
+                        col_b=col_names[j],
+                        swapped=swapped,
+                        messages=messages,
+                        text_a=text_a,
+                        text_b=text_b,
+                        truncated_a=trunc_a,
+                        truncated_b=trunc_b,
+                    )
+                )
 
     return comparisons
 

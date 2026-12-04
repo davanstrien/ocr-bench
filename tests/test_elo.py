@@ -11,13 +11,16 @@ from ocr_bench.elo import (
     MIN_REPLICATES_FOR_RANK_RANGE,
     ComparisonResult,
     Leaderboard,
+    OrderBiasDiagnostics,
     _bootstrap_ci,
     _bootstrap_replicates,
+    _build_win_matrix,
     _clearly_above,
     _percentile_bounds,
     _rank_ranges,
     _swap_reason_ab,
     compute_elo,
+    compute_order_bias_diagnostics,
     rankable_together,
     rankings_resolved,
 )
@@ -891,3 +894,187 @@ class TestRankableTogether:
     def test_self_comparison_raises(self):
         with pytest.raises(ValueError, match="Self-comparison"):
             rankable_together(["a", "b"], [ComparisonResult(0, "a", "a", "A")])
+
+
+class TestWeightedPairAggregation:
+    """Both-order and multi-judge vote rows on one page-pair share unit weight 1.0."""
+
+    def test_both_order_hard_flip_cancels_to_tie(self):
+        # Position-biased judge always picks Output A (first shown):
+        # order 1 (swapped=False): winner="A" -> alpha
+        # order 2 (swapped=True): winner="A" -> unswapped beta
+        results = [
+            ComparisonResult(0, "alpha", "beta", "A", swapped=False, shown_first="A"),
+            ComparisonResult(0, "alpha", "beta", "A", swapped=True, shown_first="B"),
+        ]
+        win_counts, _ = _build_win_matrix(results)
+        assert win_counts[("alpha", "beta")] == pytest.approx(0.5)
+        assert win_counts[("beta", "alpha")] == pytest.approx(0.5)
+
+        board = compute_elo(results, ["alpha", "beta"], n_bootstrap=0)
+        assert board.elo["alpha"] == pytest.approx(INITIAL_ELO, abs=1e-6)
+        assert board.elo["beta"] == pytest.approx(INITIAL_ELO, abs=1e-6)
+
+    def test_both_order_soft_flip_is_three_quarters_one_quarter(self):
+        results = [
+            ComparisonResult(0, "alpha", "beta", "A", swapped=False, shown_first="A"),
+            ComparisonResult(0, "alpha", "beta", "tie", swapped=True, shown_first="B"),
+        ]
+        win_counts, _ = _build_win_matrix(results)
+        assert win_counts[("alpha", "beta")] == pytest.approx(0.75)
+        assert win_counts[("beta", "alpha")] == pytest.approx(0.25)
+
+    def test_both_order_consistent_equals_single_order_weight_one_and_same_cis(self):
+        # 20 pages where alpha wins 14 and beta wins 6:
+        # both-order consistent pairs must produce the EXACT same Elo AND exact
+        # same bootstrap CIs as single-order (no artificial sqrt(2) CI shrinkage).
+        winners = ["A"] * 14 + ["B"] * 6
+        single = [
+            ComparisonResult(i, "alpha", "beta", w, shown_first="A") for i, w in enumerate(winners)
+        ]
+        both = [
+            ComparisonResult(i, "alpha", "beta", w, shown_first=sf)
+            for i, w in enumerate(winners)
+            for sf in ("A", "B")
+        ]
+        board_single = compute_elo(single, ["alpha", "beta"], n_bootstrap=200, seed=42)
+        board_both = compute_elo(both, ["alpha", "beta"], n_bootstrap=200, seed=42)
+
+        for model in ("alpha", "beta"):
+            assert board_both.elo[model] == pytest.approx(board_single.elo[model], abs=1e-9)
+            assert board_both.elo_ci[model][0] == pytest.approx(
+                board_single.elo_ci[model][0], abs=1e-9
+            )
+            assert board_both.elo_ci[model][1] == pytest.approx(
+                board_single.elo_ci[model][1], abs=1e-9
+            )
+
+    def test_multi_judge_jury_votes_sum_to_unit_weight_per_pair(self):
+        # 3 judges x 2 orders = 6 votes on sample 0: 4 votes for alpha, 2 for beta -> (2/3, 1/3).
+        results = [
+            ComparisonResult(0, "alpha", "beta", "A", shown_first="A", judge_model="j1"),
+            ComparisonResult(0, "alpha", "beta", "A", shown_first="B", judge_model="j1"),
+            ComparisonResult(0, "alpha", "beta", "A", shown_first="A", judge_model="j2"),
+            ComparisonResult(0, "alpha", "beta", "A", shown_first="B", judge_model="j2"),
+            ComparisonResult(0, "alpha", "beta", "B", shown_first="A", judge_model="j3"),
+            ComparisonResult(0, "alpha", "beta", "B", shown_first="B", judge_model="j3"),
+        ]
+        win_counts, _ = _build_win_matrix(results)
+        assert win_counts[("alpha", "beta")] == pytest.approx(4 / 6)
+        assert win_counts[("beta", "alpha")] == pytest.approx(2 / 6)
+        assert win_counts[("alpha", "beta")] + win_counts[("beta", "alpha")] == pytest.approx(1.0)
+
+    def test_reversed_model_order_rows_aggregate_into_same_pair(self):
+        results = [
+            ComparisonResult(0, "alpha", "beta", "A", shown_first="A"),
+            ComparisonResult(0, "beta", "alpha", "B", shown_first="A"),  # alpha won again
+        ]
+        win_counts, _ = _build_win_matrix(results)
+        assert win_counts[("alpha", "beta")] == pytest.approx(1.0)
+        assert win_counts[("beta", "alpha")] == pytest.approx(0.0)
+
+    def test_comparison_log_records_judge_model_and_finish_reason(self):
+        results = [
+            ComparisonResult(
+                sample_idx=0,
+                model_a="alpha",
+                model_b="beta",
+                winner="A",
+                shown_first="A",
+                judge_model="org/judge-1",
+                finish_reason="stop",
+            ),
+            ComparisonResult(
+                sample_idx=1,
+                model_a="alpha",
+                model_b="beta",
+                winner="tie",
+                agreement="auto",
+            ),
+        ]
+        board = compute_elo(results, ["alpha", "beta"], n_bootstrap=0)
+        assert board.comparison_log[0]["judge_model"] == "org/judge-1"
+        assert board.comparison_log[0]["finish_reason"] == "stop"
+        assert board.comparison_log[1]["judge_model"] == ""
+        assert board.comparison_log[1]["finish_reason"] == ""
+
+
+class TestOrderBiasDiagnostics:
+    def test_empty_auto_ties_and_legacy_rows_return_zero_pairs_and_none_rates(self):
+        assert compute_order_bias_diagnostics([]) == OrderBiasDiagnostics(
+            both_order_pairs=0,
+            order_consistency=None,
+            hard_flip_rate=None,
+            first_shown_win_rate=None,
+        )
+        rows = [
+            ComparisonResult(0, "a", "b", "tie", agreement="auto", shown_first=""),
+            ComparisonResult(1, "a", "b", "A", shown_first=""),  # legacy row
+        ]
+        assert compute_order_bias_diagnostics(rows) == OrderBiasDiagnostics(0, None, None, None)
+
+    def test_both_order_diagnostics_exact_fractions_in_memory_and_reloaded(self):
+        # 4 pairs:
+        #   page 0: (A, A) -> consistent; 1 first-shown win, 1 second-shown win
+        #   page 1: (B, B) -> consistent; 1 first-shown win, 1 second-shown win
+        #   page 2: (A, B) hard flip (judge picked first-shown both times); 2 first-shown wins
+        #   page 3: (A, tie) soft flip; 1 first-shown win out of 1 decisive verdict
+        in_memory = [
+            ComparisonResult(0, "a", "b", "A", swapped=False, shown_first="A", judge_model="j"),
+            ComparisonResult(0, "a", "b", "B", swapped=True, shown_first="B", judge_model="j"),
+            ComparisonResult(1, "a", "b", "B", swapped=False, shown_first="A", judge_model="j"),
+            ComparisonResult(1, "a", "b", "A", swapped=True, shown_first="B", judge_model="j"),
+            ComparisonResult(2, "a", "b", "A", swapped=False, shown_first="A", judge_model="j"),
+            ComparisonResult(2, "a", "b", "A", swapped=True, shown_first="B", judge_model="j"),
+            ComparisonResult(3, "a", "b", "A", swapped=False, shown_first="A", judge_model="j"),
+            ComparisonResult(3, "a", "b", "tie", swapped=True, shown_first="B", judge_model="j"),
+        ]
+        reloaded = [
+            ComparisonResult(0, "a", "b", "A", swapped=False, shown_first="A", judge_model="j"),
+            ComparisonResult(0, "a", "b", "A", swapped=False, shown_first="B", judge_model="j"),
+            ComparisonResult(1, "a", "b", "B", swapped=False, shown_first="A", judge_model="j"),
+            ComparisonResult(1, "a", "b", "B", swapped=False, shown_first="B", judge_model="j"),
+            ComparisonResult(2, "a", "b", "A", swapped=False, shown_first="A", judge_model="j"),
+            ComparisonResult(2, "a", "b", "B", swapped=False, shown_first="B", judge_model="j"),
+            ComparisonResult(3, "a", "b", "A", swapped=False, shown_first="A", judge_model="j"),
+            ComparisonResult(3, "a", "b", "tie", swapped=False, shown_first="B", judge_model="j"),
+        ]
+        for rows in (in_memory, reloaded):
+            diag = compute_order_bias_diagnostics(rows)
+            assert diag.both_order_pairs == 4
+            assert diag.order_consistency == pytest.approx(2 / 4)
+            assert diag.hard_flip_rate == pytest.approx(1 / 4)
+            assert diag.first_shown_win_rate == pytest.approx(5 / 7)
+
+    def test_single_order_computes_first_shown_win_rate_without_paired_metrics(self):
+        rows = [
+            ComparisonResult(0, "a", "b", "A", shown_first="A"),  # first won
+            ComparisonResult(1, "a", "b", "B", shown_first="B"),  # first won
+            ComparisonResult(2, "a", "b", "A", shown_first="B"),  # second won
+            ComparisonResult(3, "a", "b", "tie", shown_first="A"),  # tie excluded
+        ]
+        diag = compute_order_bias_diagnostics(rows)
+        assert diag.both_order_pairs == 0
+        assert diag.order_consistency is None
+        assert diag.hard_flip_rate is None
+        assert diag.first_shown_win_rate == pytest.approx(2 / 3)
+
+    def test_multi_judge_never_cross_pairs_different_judges(self):
+        # j1 only judged order A; j2 only judged order B -> 0 paired both-order comparisons.
+        cross = [
+            ComparisonResult(0, "a", "b", "A", shown_first="A", judge_model="j1"),
+            ComparisonResult(0, "a", "b", "B", shown_first="B", judge_model="j2"),
+        ]
+        assert compute_order_bias_diagnostics(cross).both_order_pairs == 0
+
+        # When both judges evaluate both orders, both_order_pairs == 2.
+        paired = [
+            ComparisonResult(0, "a", "b", "A", shown_first="A", judge_model="j1"),
+            ComparisonResult(0, "a", "b", "A", shown_first="B", judge_model="j1"),
+            ComparisonResult(0, "a", "b", "A", shown_first="A", judge_model="j2"),
+            ComparisonResult(0, "a", "b", "B", shown_first="B", judge_model="j2"),
+        ]
+        diag = compute_order_bias_diagnostics(paired)
+        assert diag.both_order_pairs == 2
+        assert diag.order_consistency == pytest.approx(0.5)
+        assert diag.hard_flip_rate == pytest.approx(0.5)
