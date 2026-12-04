@@ -104,6 +104,7 @@ SETTINGS_KEYS = (
     "alias",
     "judge_models",
     "judge_spec_hashes",
+    "reasoning_effort",
     "criteria",
     "prompt_hash",
     "judge_text_mode",
@@ -837,6 +838,8 @@ def build_card(settings: dict, overall_rows: list[dict], slice_rows: list[dict])
             f"- **Judge**: {judges}, with the `{_md(criteria)}` criteria "
             f"([the prompts in ocr-bench {prompt_version}]({prompts}))"
         )
+    if settings.get("reasoning_effort"):
+        judge_line += f", reasoning effort `{_md(str(settings['reasoning_effort']))}`"
     if settings["sampled_pages"]:
         sample = (
             f"{settings['sampled_pages']} pages sampled (seed {settings['seed']}); "
@@ -1323,6 +1326,7 @@ def plan_share(
         "alias": alias,
         "judge_models": judge_models,
         "judge_spec_hashes": judge_spec_hashes,
+        "reasoning_effort": metadata.get("reasoning_effort") or None,
         "criteria": _public_criteria(metadata.get("criteria") or "default"),
         "prompt_hash": metadata.get("prompt_hash") or "",
         "judge_text_mode": metadata.get("judge_text_mode") or "normalized",

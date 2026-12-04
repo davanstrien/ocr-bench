@@ -106,6 +106,14 @@ class EvalMetadata:
     preprocessing_version: int = PREPROCESSING_VERSION
     # Whether adaptive early stopping was enabled (default True) or disabled (--no-adaptive).
     adaptive: bool | None = None
+    # Explicit --reasoning-effort passed to the judge backend (None = backend default).
+    reasoning_effort: str | None = None
+    # Per-model count of comparisons in this run that returned no valid judge verdict.
+    # Reporting only; not part of the resume provenance.
+    judge_failures_by_model: dict[str, int] = field(default_factory=dict)
+    # Number of judge calls in this run truncated at max_tokens (finish_reason == "length").
+    # Reporting only; not part of the resume provenance.
+    judge_truncated_calls: int = 0
     # The ocr-bench version that judged this run.
     ocr_bench_version: str = ""
 
@@ -330,6 +338,7 @@ def evaluation_provenance_hash(
     max_tokens: int,
     min_chars: int,
     preprocessing_version: int = PREPROCESSING_VERSION,
+    reasoning_effort: str | None = None,
 ) -> str:
     """Hash every input that determines which verdicts are safe to reuse.
 
@@ -337,7 +346,7 @@ def evaluation_provenance_hash(
     checkpoints. That lets a killed first run resume safely before a final
     metadata row exists, while results produced before this guard fail closed.
     """
-    payload = {
+    payload: dict[str, object] = {
         "source_dataset": source_dataset,
         "source_split": source_split,
         "source_fingerprint": source_fingerprint,
@@ -355,6 +364,8 @@ def evaluation_provenance_hash(
         "min_chars": min_chars,
         "preprocessing_version": preprocessing_version,
     }
+    if reasoning_effort is not None:
+        payload["reasoning_effort"] = reasoning_effort
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()
 
@@ -454,6 +465,9 @@ def build_metadata_row(metadata: EvalMetadata) -> dict:
         "min_chars": metadata.min_chars,
         "preprocessing_version": metadata.preprocessing_version,
         "adaptive": metadata.adaptive,
+        "reasoning_effort": metadata.reasoning_effort,
+        "judge_failures_by_model": json.dumps(metadata.judge_failures_by_model, sort_keys=True),
+        "judge_truncated_calls": metadata.judge_truncated_calls,
         "ocr_bench_version": metadata.ocr_bench_version,
     }
 
@@ -836,6 +850,11 @@ def _build_readme(
         f"(https://huggingface.co/datasets/{metadata.source_dataset})",
         f"- **Source split**: `{metadata.source_split}`",
         f"- **Judge**: {judge_str}",
+        *(
+            [f"- **Judge reasoning effort**: `{metadata.reasoning_effort}`"]
+            if metadata.reasoning_effort is not None
+            else []
+        ),
         f"- **Judge criteria**: {metadata.criteria}",
         f"- **Judge prompt hash**: `{metadata.prompt_hash or 'unrecorded'}`",
         f"- **Judge text mode**: {metadata.judge_text_mode}",
