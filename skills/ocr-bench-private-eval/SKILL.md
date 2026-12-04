@@ -38,13 +38,13 @@ Never change the visibility of a source, OCR output or results repo. Never publi
        --max-comparisons <budget> --save-results <results-repo> --private
    ```
 
-   - `<version>` is the latest ocr-bench on [PyPI](https://pypi.org/project/ocr-bench/) (0.0.7 or later); use the same version locally (`uv tool install ocr-bench`). `<budget>` is the user's budget ÷ $0.0014. `<cap from audit>` is the cap `audit --screen` suggests (the default is 2,500 characters).
+   - `<version>` is the latest ocr-bench on [PyPI](https://pypi.org/project/ocr-bench/) (0.0.7 or later); use the same version locally (`uv tool install ocr-bench`). `<budget>` is the user's budget ÷ $0.0014. `<cap from audit>` is the cap `audit --screen` suggests (the defaults are `--max-ocr-text-len 8000` characters and `--judge-image-dim 1536` px; omit `--max-ocr-text-len` if `audit --screen` suggests no higher cap).
    - The user must be logged in (`hf auth login` or `HF_TOKEN`); `-s HF_TOKEN` passes that token to the Job. `hf jobs run --help` shows the Job flags; Jobs docs: [Jobs overview](https://huggingface.co/docs/hub/jobs-overview).
    - Always set `--timeout`: a Job stops after 30 minutes by default, and judging runs at about 85 comparisons a minute with `--concurrency 12`.
    - Follow with `hf jobs logs <id>`. Check the end state with `hf jobs inspect <id>`: a timeout shows as `ERROR`, `Job timeout`.
    - If it stopped early, run the same command again: it reuses the checkpoints (every 500 comparisons). The leaderboard is printed at the end.
    - To add a model later, get its outputs and run the same command: only the new pairs are judged.
-   - If `judge` says the inputs changed (for example, one model was re-run), ask the user before `--full-rejudge` or a new results repo: either costs a full run.
+   - If `judge` says the inputs changed (for example, one model was re-run, or the results repo was judged before `PREPROCESSING_VERSION = 3` — XML-delimited image-verification prompts and 8,000-char / 1,536-px defaults), ask the user before `--full-rejudge` or a new results repo: either costs a full run.
 5. **Report.** The leaderboard with confidence intervals, the Pages column (the pages a model was compared on; fewer pages can mean failed outputs, or pairs that were not judged there), and which models overlap. Without rank ranges, do not call two models different when their intervals overlap. For a stronger test, run `share --dry-run` (step 6) and read the rank ranges on the card: a range of one rank means the model tested clearly apart from every other ranked model. A wider range does not always show which models it is apart from. Suggest `ocr-bench view <results-repo>` (local, needs `ocr-bench[viewer]` and a login that can read the results and the source) to read comparisons and vote.
 6. **Share (only if the user wants a public board).**
    - Dry run first: `ocr-bench share <results-repo> <board-repo> --alias <public name> [--slice-column <col>] --dry-run`. Show the user the files in `./ocr-bench-share-<alias>`.
