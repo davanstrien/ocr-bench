@@ -468,7 +468,7 @@ class TestInferenceProviderJudge:
         assert results == [{}, {}]
 
     @patch("ocr_bench.backends.InferenceClient")
-    def test_enable_thinking_only_sent_for_novita_qwen_by_default(self, mock_client_cls):
+    def test_thinking_toggle_sent_only_for_qwen_by_default(self, mock_client_cls):
         mock_client = MagicMock()
         mock_client_cls.return_value = mock_client
         resp = MagicMock()
@@ -476,10 +476,19 @@ class TestInferenceProviderJudge:
         resp.choices[0].message.content = '{"winner": "A", "reason": "ok"}'
         mock_client.chat_completion.return_value = resp
 
-        qwen = InferenceProviderJudge(model="Qwen/Qwen3.8-27B", provider="novita")
-        qwen.client = mock_client
-        qwen.judge([_make_comparison()])
-        assert "extra_body" in mock_client.chat_completion.call_args.kwargs
+        unpinned_qwen = InferenceProviderJudge(model="Qwen/Qwen3.8-27B")
+        unpinned_qwen.client = mock_client
+        unpinned_qwen.judge([_make_comparison()])
+        assert mock_client.chat_completion.call_args.kwargs["extra_body"] == {
+            "reasoning_effort": "none"
+        }
+
+        novita_qwen = InferenceProviderJudge(model="Qwen/Qwen3.8-27B", provider="novita")
+        novita_qwen.client = mock_client
+        novita_qwen.judge([_make_comparison()])
+        assert mock_client.chat_completion.call_args.kwargs["extra_body"] == {
+            "chat_template_kwargs": {"enable_thinking": False}
+        }
 
         other = InferenceProviderJudge(model="meta-llama/Llama-4", provider="together")
         other.client = mock_client

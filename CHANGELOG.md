@@ -9,10 +9,27 @@ current behaviour.
 
 ## [Unreleased]
 
+## [0.0.9] - 2026-12-04
+
+### Behaviour changes
+
+- **Default judge unpinned from Novita:** `DEFAULT_JUDGE` is now `Qwen/Qwen3.8-27B` (routed automatically through HF Inference Providers) instead of `novita:Qwen/Qwen3.8-27B`, because Novita no longer serves `Qwen/Qwen3.8-27B`. `InferenceProviderJudge` now sends `reasoning_effort: "none"` by default for Qwen models (verified across active HF Router providers; explicit `novita:Qwen/...` specs keep `chat_template_kwargs: {"enable_thinking": False}`). Pass `provider:org/model` or an HF Jobs / Inference Endpoint URL to pin a specific backend.
+- **`PREPROCESSING_VERSION = 2` (breaks resume from pre-0.0.9 results repos):** the updated HTML normalization and auto-tie rules bump `preprocessing_version` in the resume provenance hash, so results repos judged with 0.0.8 or earlier fail closed on resume and need `--full-rejudge` or a new results repo.
+- **Removed experimental targeted adaptive mode:** `--adaptive-strategy`, `--size-tie-ratio`, `--size-tie-min-samples`, and `ocr_bench.adaptive` were removed (`-860` lines). Adaptive judging now runs one unified balanced five-page batch loop (#95).
+- **`ocr-bench share` visibility guard:** `share` now refuses to write to an existing public destination repo unless `--public` is passed, matching `run` and `judge` visibility enforcement (#98).
+
 ### Fixes
 
-- `publish_results` and `publish_checkpoint` now write Parquet shards and `README.md` in a single atomic `HfApi.create_commit` (cleaning up any stale multi-shard `.parquet` files in the same commit) instead of four sequential pushes, so a mid-publish failure cannot leave `comparisons`, `leaderboard`, `metadata`, and `README.md` out of sync.
-- `ocr-bench share` now refuses to write to an existing public destination repo unless `--public` is passed, matching `run` and `judge` visibility enforcement.
+- **Atomic Hub publishing (#98):** `publish_results` and `publish_checkpoint` now write Parquet shards and `README.md` in a single atomic `HfApi.create_commit` (cleaning up any stale multi-shard `.parquet` files in the same commit) instead of sequential pushes, so a mid-publish failure cannot leave `comparisons`, `leaderboard`, `metadata`, and `README.md` out of sync. Checkpoint cards also verify the `comparisons` config declaration.
+- **Bradley-Terry stability & validation (#94):** added L2 regularization (`prior=0.05`) to the Bradley-Terry fit to prevent divergence on near-separated models, moved `rankable_together` into `elo.py`, validated comparison inputs (rejecting self-comparisons and malformed rows), and narrowed `_swap_reason_ab` to avoid corrupting non-label words in judge reasons.
+- **Judge normalizer, parser & backend hardening (#95):**
+  - Stripped stray unclosed `<script>`, `<style>`, and `<template>` tags before `HTMLParser` so unclosed markup cannot swallow the rest of a page, and hardened `<think>` / `</think>` stripping when models emit bare closing tags.
+  - Restricted fail-fast `FatalJudgeError` handling to run-wide HTTP `401`/`402`/`403`/`404` errors (with a mid-run checkpoint flush before aborting) so transient or per-page `400`/`413`/`422` errors do not abort the whole run.
+  - Restored `enable_thinking: False` for HF Inference Endpoints and `guided_json` for `.hf.jobs` endpoints.
+- **Runner, dataset & screen hardening (#96):**
+  - Pinned `uv-scripts/ocr` recipe URLs to commit SHA `bfc76153d052fe8740ccd06691e48651e250a635`, enforced destination repo visibility in `launch_ocr_jobs`, and added PR author trust checks (warning on non-404 lookup failures).
+  - Caught `EmptyDatasetError` in `discover_configs`, hardened row-alignment and zero-row guards, and fixed loop / p95 text-cap suggestion calculations and console wording in `screen.py`.
+- **Viewer, Space & validation hardening (#97):** allowlisted `/image/{sample_idx}` with a 64-entry LRU cache, enforced read-only mode on HF Spaces, added CSRF and winner validation on local `/vote`, keyed human annotations by stable `comparison_key` with atomic `save_annotations`, pinned viewer CDN versions, and fixed tautological viewer tests.
 - Adaptive judging did not balance which output the judge sees first. `judge` builds the comparisons five pages at a time in adaptive mode (the default), and each batch replayed the same sequence of A/B choices. A pair of models could be shown the same way round on most of its pages. A judge can favour one position, and when it does, this shifts ratings in a way the 95% interval does not show.
   - A `--no-adaptive` run that finished in one go was not affected. A run that was resumed (after a `--max-comparisons` stop, or a stopped Job continued from a checkpoint) started the same sequence again for the comparisons still to judge.
   - The display order of a comparison now depends only on `--seed`, the page and the two model names. It is the same in adaptive batches, in one pass and after a resume. Each comparison is an independent even choice, so over many pages each model of a pair is shown first about half of the time; the split is not forced to be exactly even.
@@ -41,8 +58,7 @@ current behaviour.
 - The `comparisons` config records the display order in `shown_first`, with the same letters as `winner`: `A` when the judge saw `model_a`'s output first (as "Output A"), `B` when it saw `model_b`'s first. So `winner = shown_first` selects the comparisons that the first output shown won.
   - It is empty for an auto-tie, which no judge saw, and for rows written by earlier versions. A judged row with an empty `shown_first` was written before this fix.
   - The `winner` and `reason` columns are unchanged: both refer to `model_a` and `model_b`. In a stored `reason`, "Output A" means `model_a`, also when the judge saw it second.
-- Each row of the `metadata` config records `adaptive` (whether the run judged in adaptive batches or with `--no-adaptive`), `preprocessing_version` (bumped to `2` for the updated HTML normalization and auto-tie rules), and `ocr_bench_version` (the version that judged). A row describes its own run: after a resume, earlier comparisons in the repo can come from another mode or version. Because `preprocessing_version` enters the resume provenance hash, boards judged before this change fail closed on resume — use `--full-rejudge` or a new results repo.
-- Removed the experimental targeted adaptive allocation and model-size tie-break (`--adaptive-strategy`, `--size-tie-ratio`, `--size-tie-min-samples`, and `ocr_bench.adaptive`). Adaptive mode now uses one unified balanced page-batch loop.
+- Each row of the `metadata` config records `adaptive` (whether the run judged in adaptive batches or with `--no-adaptive`), `preprocessing_version` (bumped to `2` for the updated HTML normalization and auto-tie rules), and `ocr_bench_version` (the version that judged). A row describes its own run: after a resume, earlier comparisons in the repo can come from another mode or version.
 - The board card that `share` writes says more about how sure a ranking is and what it rests on. Share a board again to update its card.
   - **Rank range.** Each ranked model has a rank range. Its first rank is one more than the number of models that test clearly above it; its last rank leaves out only the models that test clearly below it; the range is widened, if needed, to include the model's own rank. One model tests clearly above another when the 95% interval of the difference between their ratings, on the same resampled pages, is above zero.
     - This test can separate two models whose own 95% intervals overlap, so the card no longer says that overlapping intervals mean the models are not separated.

@@ -21,15 +21,14 @@ def _meta(names, spec_hashes=None):
     return {"judge_models": json.dumps(names), "judge_spec_hashes": json.dumps(hashes)}
 
 
-def test_default_judge_is_pinned_provider_spec():
-    assert DEFAULT_JUDGE == "novita:Qwen/Qwen3.8-27B"
+def test_default_judge_is_unpinned_provider_spec():
+    assert DEFAULT_JUDGE == "Qwen/Qwen3.8-27B"
     with patch("ocr_bench.backends.InferenceClient") as client:
         backend = parse_judge_spec(DEFAULT_JUDGE)
     assert isinstance(backend, InferenceProviderJudge)
     assert backend.name == DEFAULT_JUDGE
-    client.assert_called_once_with(
-        model="Qwen/Qwen3.8-27B", provider="novita", timeout=DEFAULT_TIMEOUT
-    )
+    assert backend.extra_body == {"reasoning_effort": "none"}
+    client.assert_called_once_with(model="Qwen/Qwen3.8-27B", provider=None, timeout=DEFAULT_TIMEOUT)
 
 
 class TestPreviousJudgeHint:
