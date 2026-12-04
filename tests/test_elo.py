@@ -1078,3 +1078,32 @@ class TestOrderBiasDiagnostics:
         assert diag.both_order_pairs == 2
         assert diag.order_consistency == pytest.approx(0.5)
         assert diag.hard_flip_rate == pytest.approx(0.5)
+
+    def test_uneven_order_failures_average_within_order_first(self):
+        # Order 1 has 3 jury votes for model a; order 2 has 1 surviving vote
+        # for model b. Hierarchical averaging (within each order, then across
+        # orders) cancels position bias to an exact 0.5/0.5 tie instead of
+        # drifting to 0.75/0.25.
+        rows = [
+            ComparisonResult(0, "a", "b", "A", shown_first="A", judge_model="j1"),
+            ComparisonResult(0, "a", "b", "A", shown_first="A", judge_model="j2"),
+            ComparisonResult(0, "a", "b", "A", shown_first="A", judge_model="j3"),
+            ComparisonResult(0, "a", "b", "B", shown_first="B", judge_model="j1"),
+        ]
+        win_counts, _ = _build_win_matrix(rows)
+        assert win_counts[("a", "b")] == pytest.approx(0.5)
+        assert win_counts[("b", "a")] == pytest.approx(0.5)
+        board = compute_elo(rows, ["a", "b"], n_bootstrap=0)
+        assert board.elo["a"] == pytest.approx(board.elo["b"])
+
+        # Asymmetric partial case: order 1 mean = (1 + 1 + 0.5) / 3 = 5/6,
+        # order 2 mean = 0.0 -> overall mean = 5/12.
+        mixed = [
+            ComparisonResult(0, "a", "b", "A", shown_first="A", judge_model="j1"),
+            ComparisonResult(0, "a", "b", "A", shown_first="A", judge_model="j2"),
+            ComparisonResult(0, "a", "b", "tie", shown_first="A", judge_model="j3"),
+            ComparisonResult(0, "a", "b", "B", shown_first="B", judge_model="j1"),
+        ]
+        mixed_wins, _ = _build_win_matrix(mixed)
+        assert mixed_wins[("a", "b")] == pytest.approx(5 / 12)
+        assert mixed_wins[("b", "a")] == pytest.approx(7 / 12)

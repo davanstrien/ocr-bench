@@ -211,10 +211,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=_positive_int,
         default=None,
         help=(
-            "Hard cap on total comparisons judged this run (default: no cap; "
-            "must be >= 1). Adaptive stopping bounds per-pair sampling but not "
-            "the total; this makes cost and wall-clock deterministic. On reaching "
-            "it, the run stops cleanly and publishes what it has."
+            "Hard cap on total judge API calls made this run (default: no cap; "
+            "must be >= 1). Default --both-orders uses 2 calls per non-identical "
+            "pair (and 2 * judges in a jury); pass --single-order for 1 call per "
+            "pair. Adaptive stopping bounds per-pair sampling but not the total; "
+            "this makes cost and wall-clock deterministic. On reaching it, the "
+            "run stops cleanly and publishes what it has."
         ),
     )
     judge.add_argument(
@@ -1094,7 +1096,10 @@ def _previous_order_mode_hint(existing_meta_rows: list[dict], both_orders: bool)
     """Explain when a resume failed because single-order vs both-order mode differs."""
     if not existing_meta_rows:
         return ""
-    prev_both_orders = bool(existing_meta_rows[-1].get("both_orders"))
+    prev_meta = existing_meta_rows[-1]
+    if prev_meta.get("preprocessing_version") != PREPROCESSING_VERSION:
+        return ""
+    prev_both_orders = bool(prev_meta.get("both_orders"))
     if prev_both_orders == both_orders:
         return ""
     if both_orders:
@@ -1832,9 +1837,14 @@ def cmd_judge(args: argparse.Namespace) -> None:
                 comps_by_judge.setdefault(j_idx, []).append((work_idx, comp))
 
         outputs_by_slot: dict[tuple[int, int], dict] = {}
+        fatal_exc: FatalJudgeError | None = None
         for j_idx, indexed_comps in comps_by_judge.items():
             judge = judges[j_idx]
-            judge_outputs = judge.judge([comp for _, comp in indexed_comps])
+            try:
+                judge_outputs = judge.judge([comp for _, comp in indexed_comps])
+            except FatalJudgeError as exc:
+                fatal_exc = exc
+                break
             for (work_idx, _), out in zip(indexed_comps, judge_outputs, strict=True):
                 if out.get("finish_reason") == "length":
                     truncated_judge_calls += 1
@@ -1847,6 +1857,8 @@ def cmd_judge(args: argparse.Namespace) -> None:
         for work_idx, (comp, target_judges) in enumerate(sub_work):
             prov_hash = pair_provenance_hashes.get(tuple(sorted((comp.col_a, comp.col_b))), "")
             if comp.auto_result is not None:
+                if fatal_exc is not None:
+                    continue
                 auto_count += 1
                 auto_winner: Winner = "tie"
                 raw_auto_winner = comp.auto_result["winner"]
@@ -1879,7 +1891,8 @@ def cmd_judge(args: argparse.Namespace) -> None:
                 skip_orders.setdefault((p0, p1, comp.sample_idx), set()).add("")
                 continue
 
-            attempted_calls += len(target_judges)
+            if fatal_exc is None:
+                attempted_calls += len(target_judges)
             p0, p1 = _normalize_pair(comp.model_a, comp.model_b)
             first_model = comp.model_b if comp.swapped else comp.model_a
             order_key = ((p0, p1), comp.sample_idx, first_model)
@@ -1888,6 +1901,8 @@ def cmd_judge(args: argparse.Namespace) -> None:
             valid_slots: list[tuple[JudgeBackend, dict, str]] = []
             for judge in target_judges:
                 j_idx = judge_id_to_idx[id(judge)]
+                if fatal_exc is not None and (work_idx, j_idx) not in outputs_by_slot:
+                    continue
                 out = outputs_by_slot.get((work_idx, j_idx), {})
                 raw_winner = out.get("winner", "")
                 if not out or out.get("agreement") == "0/0" or raw_winner not in VALID_WINNERS:
@@ -1936,6 +1951,10 @@ def cmd_judge(args: argparse.Namespace) -> None:
                 if all_judge_name_set.issubset(existing_votes_by_order[order_key]):
                     skip_orders.setdefault((p0, p1, comp.sample_idx), set()).add(first_model)
 
+        if fatal_exc is not None:
+            new_results.extend(emitted)
+            raise fatal_exc
+
         return emitted, attempted_calls, auto_count
 
     # Set when the run stops because it hit --max-comparisons with unjudged
@@ -1963,7 +1982,7 @@ def cmd_judge(args: argparse.Namespace) -> None:
         for judge in judges:
             console.print(f"\nRunning judge: {judge.name}")
     if max_comparisons is not None:
-        console.print(f"Budget: stop after {max_comparisons} comparisons")
+        console.print(f"Budget: stop after {max_comparisons} judge calls")
 
     new_results: list[ComparisonResult] = []
     total_comparisons = 0  # judge calls attempted this run (auto-ties excluded)
@@ -2137,7 +2156,7 @@ def cmd_judge(args: argparse.Namespace) -> None:
 
     if budget_exhausted:
         console.print(
-            f"\n[yellow]Budget reached ({total_comparisons} comparisons) — "
+            f"\n[yellow]Budget reached ({total_comparisons} judge calls) — "
             f"stopping and publishing.[/yellow]"
         )
 
