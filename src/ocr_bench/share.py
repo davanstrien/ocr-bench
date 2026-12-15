@@ -1251,8 +1251,15 @@ def _public_text_mode(value: object) -> str:
 
 
 def _public_hex_digest(value: object) -> str:
-    """Publish only hex hash strings (prompt hash / source fingerprint)."""
-    return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{12,64}", value) else ""
+    """Publish only hex hash strings (prompt hash / source fingerprint / spec hashes)."""
+    if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{12,64}", value):
+        return value.lower()
+    return ""
+
+
+def _public_int(value: object) -> int | None:
+    """Publish only integer metadata settings (reject strings/bools from untrusted metadata)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def _public_timestamp(value: object) -> str:
@@ -1348,7 +1355,8 @@ def plan_share(
         _fill_sizes(slice_rows, sizes)
 
     judge_models = json.loads(metadata.get("judge_models") or "[]")
-    judge_spec_hashes = json.loads(metadata.get("judge_spec_hashes") or "[]")
+    raw_spec_hashes = json.loads(metadata.get("judge_spec_hashes") or "[]")
+    judge_spec_hashes = [h for h in (_public_hex_digest(v) for v in raw_spec_hashes) if h]
     settings = {
         "alias": alias,
         "judge_models": judge_models,
@@ -1357,12 +1365,12 @@ def plan_share(
         "criteria": _public_criteria(str(metadata.get("criteria") or "default")),
         "prompt_hash": _public_hex_digest(metadata.get("prompt_hash")),
         "judge_text_mode": _public_text_mode(metadata.get("judge_text_mode")),
-        "max_ocr_text_len": metadata.get("max_ocr_text_len"),
-        "judge_image_dim": metadata.get("judge_image_dim"),
-        "min_chars": metadata.get("min_chars"),
+        "max_ocr_text_len": _public_int(metadata.get("max_ocr_text_len")),
+        "judge_image_dim": _public_int(metadata.get("judge_image_dim")),
+        "min_chars": _public_int(metadata.get("min_chars")),
         "pages": len(sample_ids),
-        "seed": metadata.get("seed"),
-        "max_samples": metadata.get("max_samples"),
+        "seed": _public_int(metadata.get("seed")),
+        "max_samples": _public_int(metadata.get("max_samples")),
         "comparisons": len(comparisons),
         "auto_tied": sum(1 for c in comparisons if c.agreement == "auto"),
         # The range is over the pairs that were compared at least once; the

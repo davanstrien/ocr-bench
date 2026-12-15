@@ -994,3 +994,58 @@ class TestOpenAICompatibleJudge:
         assert results[0]["winner"] == "B"
         assert results[1] == {"finish_reason": "length"}
         assert mock_client.chat_completion.call_count == 3
+
+    @patch("ocr_bench.backends.InferenceClient")
+    def test_schema_rejection_with_policy_or_max_tokens_still_caches_and_fatal_scrubs_body(
+        self, mock_client_cls
+    ):
+        """Schema rejection caches despite policy/max_tokens; fatal errors scrub body."""
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+
+        class _Err(Exception):
+            def __init__(self, code: int, msg: str):
+                super().__init__(msg)
+                self.status_code = code
+
+        ok_resp = MagicMock()
+        ok_resp.choices = [MagicMock()]
+        ok_resp.choices[0].message.content = '{"winner": "A", "reason": "ok"}'
+        ok_resp.choices[0].finish_reason = "stop"
+
+        # Schema rejection mentioning "policy" and echoing "max_tokens" must still cache.
+        mock_client.chat_completion.side_effect = [
+            _Err(
+                400,
+                "Provider policy does not support response_format=json_schema "
+                '({"max_tokens": 4096})',
+            ),
+            ok_resp,
+            ok_resp,
+        ]
+        judge = InferenceProviderJudge(model="test-model")
+        judge.client = mock_client
+        judge.judge([_make_comparison(0), _make_comparison(1)])
+        assert judge._use_json_schema is False
+        assert mock_client.chat_completion.call_count == 3
+
+        # Prompt-too-long phrasing must NOT poison the cache.
+        mock_client.chat_completion.reset_mock()
+        mock_client.chat_completion.side_effect = [
+            _Err(400, "Prompt is too long: 8193 tokens > 8192 maximum"),
+            ok_resp,
+            ok_resp,
+        ]
+        judge2 = InferenceProviderJudge(model="test-model")
+        judge2.client = mock_client
+        judge2.judge([_make_comparison(0), _make_comparison(1)])
+        assert judge2._use_json_schema is True
+
+        # FatalJudgeError must not echo private provider error body.
+        secret = "PRIVATE_OCR_FATAL_SECRET_552"
+        mock_client.chat_completion.side_effect = _Err(403, f"blocked echoing {secret}")
+        judge3 = InferenceProviderJudge(model="test-model")
+        judge3.client = mock_client
+        with pytest.raises(FatalJudgeError, match="HTTP 403") as exc_info:
+            judge3.judge([_make_comparison(0)])
+        assert secret not in str(exc_info.value)

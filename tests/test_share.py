@@ -1707,6 +1707,10 @@ class TestRankRangeAndCoverage:
         ev.metadata["source_fingerprint"] = "private-fingerprint"
         ev.metadata["timestamp"] = "not-an-iso-date"
         ev.metadata["criteria"] = "secret-rubric-name"
+        ev.metadata["judge_spec_hashes"] = json.dumps(
+            ["https://user:secret@private.internal/v1", "ABCDEF123456"]
+        )
+        ev.metadata["seed"] = "private-seed-token"
 
         plan = _plan(ev)
         assert plan.settings["reasoning_effort"] is None
@@ -1715,6 +1719,8 @@ class TestRankRangeAndCoverage:
         assert plan.settings["source_fingerprint"] == ""
         assert plan.settings["judged_at"] == ""
         assert plan.settings["criteria"] == "custom"
+        assert plan.settings["judge_spec_hashes"] == ["abcdef123456"]
+        assert plan.settings["seed"] is None
         for marker in (
             "private-client-X7",
             "private-mode",
@@ -1722,6 +1728,8 @@ class TestRankRangeAndCoverage:
             "private-fingerprint",
             "not-an-iso-date",
             "secret-rubric-name",
+            "private.internal",
+            "private-seed-token",
         ):
             assert marker not in plan.allowed_strings
             assert marker.encode() not in plan.files["board.json"]

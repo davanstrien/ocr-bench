@@ -101,12 +101,22 @@ def _is_fatal(exc: BaseException) -> bool:
 # Valid values for --reasoning-effort passed to judge backends.
 REASONING_EFFORT_CHOICES: tuple[str, ...] = ("none", "low", "medium", "high", "xhigh")
 
+# Explicit signals that the endpoint rejects structured json_schema output
+# run-wide. Checked before _PAGE_SPECIFIC_ERROR_RE so a provider message like
+# "policy does not support response_format=json_schema" still caches fallback.
+_SCHEMA_REJECTION_RE = re.compile(
+    r"response_format|json_schema|structured.{0,12}output|guided.{0,12}json|additionalProperties",
+    re.IGNORECASE,
+)
+
 # Heuristic for per-page 400/422 errors (context length, content filter,
 # oversized image) where a smaller json_object fallback might still succeed
 # without proving the endpoint rejects json_schema run-wide.
 _PAGE_SPECIFIC_ERROR_RE = re.compile(
-    r"context.{0,20}length|too many tokens|max(?:imum)?[_ ]?tokens"
-    r"|content[_ ]?filter|safety|moderation|policy"
+    r"(?:context|prompt|input).{0,20}(?:length|window|too long|exceed)"
+    r"|too many tokens|maximum number of tokens|token (?:count|limit)"
+    r"|max(?:imum)?[_ ]?(?:new_)?tokens.{0,25}(?:exceed|must be|<=|limit|allowed)"
+    r"|content[_ ]?(?:filter|policy)|safety[_ ]?(?:filter|policy)|moderation|filtered"
     r"|image.{0,20}(?:too large|invalid|size)|payload too large",
     re.IGNORECASE,
 )
@@ -114,7 +124,17 @@ _PAGE_SPECIFIC_ERROR_RE = re.compile(
 
 def _is_page_specific_error(exc: BaseException) -> bool:
     """True when an HTTP 400/422 message indicates a page-specific rejection."""
-    return bool(_PAGE_SPECIFIC_ERROR_RE.search(str(exc)))
+    msg = str(exc)
+    if _SCHEMA_REJECTION_RE.search(msg):
+        return False
+    return bool(_PAGE_SPECIFIC_ERROR_RE.search(msg))
+
+
+def _fatal_judge_error(backend_name: str, exc: BaseException) -> FatalJudgeError:
+    """Build a FatalJudgeError without echoing raw provider response bodies."""
+    status = _http_status(exc)
+    detail = f"HTTP {status} ({type(exc).__name__})" if status is not None else type(exc).__name__
+    return FatalJudgeError(f"{backend_name}: {detail}")
 
 
 # OpenAI-standard structured output format enforcing JUDGE_SCHEMA. Supported by
@@ -306,7 +326,7 @@ class JudgeBackend(abc.ABC):
                     if _is_fatal(exc):
                         if isinstance(exc, FatalJudgeError):
                             raise
-                        raise FatalJudgeError(f"{self.name}: {exc}") from exc
+                        raise _fatal_judge_error(self.name, exc) from exc
                     logger.warning(
                         "judge_call_failed",
                         idx=i,
@@ -333,7 +353,7 @@ class JudgeBackend(abc.ABC):
                             pending.cancel()
                         if isinstance(exc, FatalJudgeError):
                             raise
-                        raise FatalJudgeError(f"{self.name}: {exc}") from exc
+                        raise _fatal_judge_error(self.name, exc) from exc
                     logger.warning(
                         "judge_call_failed",
                         idx=idx,
