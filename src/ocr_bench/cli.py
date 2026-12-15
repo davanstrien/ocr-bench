@@ -1209,6 +1209,48 @@ def _unresolved_adjacent_pairs(board: Leaderboard) -> list[str]:
     return unresolved
 
 
+def _validate_unique_judge_names(judge_names: list[str]) -> None:
+    """Reject duplicate judge model names in a jury before running paid work."""
+    if len(set(judge_names)) != len(judge_names):
+        repeated = sorted({name for name in judge_names if judge_names.count(name) > 1})
+        raise DatasetError(
+            f"Duplicate judge model name(s) in jury: {', '.join(repeated)}. "
+            "Each judge in a jury must have a distinct model name."
+        )
+
+
+def _refresh_jury_agreements(
+    results: list[ComparisonResult],
+    votes_by_order: dict[tuple[tuple[str, str], int, str], dict[str, str]],
+    n_judges: int,
+    both_orders: bool,
+    seed: int,
+) -> None:
+    """Refresh per-row jury agreement strings from the latest combined order votes."""
+    if n_judges <= 1:
+        return
+    for r in results:
+        if r.agreement == "auto" or not r.judge_model:
+            continue
+        p0, p1 = _normalize_pair(r.model_a, r.model_b)
+        if not both_orders:
+            first_model = p1 if display_swapped(seed, r.sample_idx, p0, p1) else p0
+        elif r.shown_first == "A":
+            first_model = r.model_a
+        elif r.shown_first == "B":
+            first_model = r.model_b
+        else:
+            continue
+        order_votes = votes_by_order.get(((p0, p1), r.sample_idx, first_model))
+        if not order_votes:
+            continue
+        verdict = order_votes.get(r.judge_model)
+        if verdict is None:
+            continue
+        matching = sum(1 for v in order_votes.values() if v == verdict)
+        r.agreement = f"{matching}/{n_judges}"
+
+
 def _resolve_criteria(args: argparse.Namespace) -> tuple[str, str, str]:
     """Resolve (criteria_name, prompt_template, prompt_hash) from the CLI args.
 
@@ -1546,12 +1588,7 @@ def cmd_judge(args: argparse.Namespace) -> None:
     ]
     is_jury = len(judges) > 1
     judge_names = [judge.name for judge in judges]
-    if len(set(judge_names)) != len(judge_names):
-        repeated = sorted({name for name in judge_names if judge_names.count(name) > 1})
-        raise DatasetError(
-            f"Duplicate judge model name(s) in jury: {', '.join(repeated)}. "
-            "Each judge in a jury must have a distinct model name."
-        )
+    _validate_unique_judge_names(judge_names)
     judge_spec_hashes = hash_judge_specs(model_specs)
     requested_max_samples = len(judged_sample)
     source_fingerprint = ""
@@ -1614,6 +1651,9 @@ def cmd_judge(args: argparse.Namespace) -> None:
     # Maps (p0, p1, sample_idx) -> set of completed first_model names (or "" for
     # auto-ties) passed to build_comparisons.
     skip_orders: dict[tuple[str, str, int], set[str]] = {}
+    # Pages that already have partial votes (missing jury judges or reverse order)
+    # so adaptive stopping does not halt before later batches repair them.
+    incomplete_stored_pages: set[int] = set()
     all_judge_name_set = set(judge_names)
 
     if results_repo and not args.full_rejudge:
@@ -1776,6 +1816,22 @@ def cmd_judge(args: argparse.Namespace) -> None:
                 ), order_votes in existing_votes_by_order.items():
                     if all_judge_name_set.issubset(order_votes):
                         skip_orders.setdefault((p0, p1, sample_idx), set()).add(first_model)
+
+                # Populate incomplete_stored_pages for adaptive-resume guard.
+                for (
+                    _pair,
+                    sample_idx,
+                    _first_model,
+                ), order_votes in existing_votes_by_order.items():
+                    if not all_judge_name_set.issubset(order_votes):
+                        incomplete_stored_pages.add(sample_idx)
+                if both_orders:
+                    for (p0, p1), sample_idx in {
+                        (pair, sidx) for pair, sidx, _ in existing_votes_by_order
+                    }:
+                        pair_done = skip_orders.get((p0, p1, sample_idx), set())
+                        if "" not in pair_done and (p0 not in pair_done or p1 not in pair_done):
+                            incomplete_stored_pages.add(sample_idx)
 
                 console.print(
                     f"\nIncremental mode: {len(existing_results)} reusable existing "
@@ -2103,6 +2159,13 @@ def cmd_judge(args: argparse.Namespace) -> None:
                     and results_repo
                     and total_comparisons - last_checkpoint >= checkpoint_every
                 ):
+                    _refresh_jury_agreements(
+                        existing_results + new_results,
+                        existing_votes_by_order,
+                        len(judges),
+                        both_orders,
+                        args.seed,
+                    )
                     if _checkpoint(
                         results_repo,
                         existing_results + new_results + preserved_out_of_grid_results,
@@ -2117,7 +2180,13 @@ def cmd_judge(args: argparse.Namespace) -> None:
                 break
 
             accumulated = existing_results + new_results
-            if adaptive and _unique_pair_count(accumulated) >= min_before_check:
+            later_pages = set(all_indices[batch_start + len(batch_indices) :])
+            has_unrepaired_later = bool(incomplete_stored_pages & later_pages)
+            if (
+                adaptive
+                and not has_unrepaired_later
+                and _unique_pair_count(accumulated) >= min_before_check
+            ):
                 board = compute_elo(accumulated, model_names)
 
                 if board.elo_ci:
@@ -2151,6 +2220,13 @@ def cmd_judge(args: argparse.Namespace) -> None:
                     break
     except FatalJudgeError:
         if checkpoint_every and results_repo and new_results:
+            _refresh_jury_agreements(
+                existing_results + new_results,
+                existing_votes_by_order,
+                len(judges),
+                both_orders,
+                args.seed,
+            )
             _checkpoint(
                 results_repo,
                 existing_results + new_results + preserved_out_of_grid_results,
@@ -2225,6 +2301,9 @@ def cmd_judge(args: argparse.Namespace) -> None:
 
     # --- Merge existing + new, compute ELO ---
     all_results = existing_results + new_results
+    _refresh_jury_agreements(
+        all_results, existing_votes_by_order, len(judges), both_orders, args.seed
+    )
     board = compute_elo(all_results, model_names)
     order_diag = compute_order_bias_diagnostics(all_results)
     coverage = model_coverage(ds, ocr_columns, judged_sample, all_results)
@@ -2661,10 +2740,12 @@ def cmd_bench(args: argparse.Namespace) -> None:
     """
     parser = build_parser()
 
-    # Validate the criteria selection BEFORE launching OCR jobs: a bad
-    # --criteria-file or a --criteria/--criteria-file conflict should fail fast,
-    # not after a full (paid) run. Raises DatasetError, caught by main().
+    # Validate the criteria selection and jury judge names BEFORE launching OCR
+    # jobs: a bad --criteria-file, a criteria conflict, or duplicate judge names
+    # should fail fast, not after a full (paid) run. Raises DatasetError.
     _resolve_criteria(args)
+    if args.judge_models and len(args.judge_models) > 1:
+        _validate_unique_judge_names([parse_judge_spec(spec).name for spec in args.judge_models])
 
     # Prepare both destinations BEFORE launching OCR jobs, in the same chain
     # the phases use (input -> output repo -> results repo), so a results repo

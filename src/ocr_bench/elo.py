@@ -198,20 +198,20 @@ def rankable_together(models: list[str], comparisons: list[ComparisonResult]) ->
     """
     if len(models) < 2:
         return False
-    beat: dict[str, set[str]] = {model: set() for model in models}
-    beaten_by: dict[str, set[str]] = {model: set() for model in models}
+    model_set = set(models)
+    in_grid: list[ComparisonResult] = []
     for c in comparisons:
         if c.model_a == c.model_b:
             raise ValueError(f"Self-comparison for model {c.model_a!r}")
-        if c.model_a not in beat or c.model_b not in beat:
-            continue
-        winner = _unswap_winner(c.winner, c.swapped)
-        if winner in ("A", "tie"):
-            beat[c.model_a].add(c.model_b)
-            beaten_by[c.model_b].add(c.model_a)
-        if winner in ("B", "tie"):
-            beat[c.model_b].add(c.model_a)
-            beaten_by[c.model_a].add(c.model_b)
+        if c.model_a in model_set and c.model_b in model_set:
+            in_grid.append(c)
+    win_counts, _ = _build_win_matrix(in_grid)
+    beat: dict[str, set[str]] = {model: set() for model in models}
+    beaten_by: dict[str, set[str]] = {model: set() for model in models}
+    for (winner_model, loser_model), weight in win_counts.items():
+        if weight > 0:
+            beat[winner_model].add(loser_model)
+            beaten_by[loser_model].add(winner_model)
     return _reaches_all(models, beat) and _reaches_all(models, beaten_by)
 
 

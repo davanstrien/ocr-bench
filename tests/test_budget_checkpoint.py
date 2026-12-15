@@ -2116,6 +2116,10 @@ class TestBothOrdersAndVoteRows:
         assert new_row["shown_first"] == "B"
         assert new_row["judge_model"] == "org/judge-2"
         assert new_row["agreement"] == "2/2"  # agreed with existing j1 vote on (page=1, B)
+        # Previously stored j1 row on (page=1, B) must also refresh from "1/2" -> "2/2".
+        page1_b = [r for r in run2_log if r["sample_idx"] == 1 and r["shown_first"] == "B"]
+        assert len(page1_b) == 2
+        assert all(r["agreement"] == "2/2" for r in page1_b)
 
     def test_fatal_jury_error_does_not_checkpoint_under_full_rejudge(self):
         """P0 regression: --full-rejudge disables checkpoints, even on fatal jury abort."""
@@ -2237,3 +2241,118 @@ class TestBothOrdersAndVoteRows:
         published_log = m_pub.call_args.args[1].comparison_log
         assert len(published_log) == 4
         assert all(r["agreement"] != "auto" for r in published_log)
+
+    def test_adaptive_resume_does_not_stop_before_repairing_later_incomplete_jury_pages(self):
+        """Adaptive stopping must wait until later batches repair partial stored jury votes."""
+        from ocr_bench.judge import judging_order
+
+        n = 20
+        order = judging_order(list(range(n)), seed=42)
+        first_batch_pages = set(order[:5])
+        ds = FakeDataset(
+            n,
+            {
+                "model-a": [f"model-a text on page {i} " * 3 for i in range(n)],
+                "model-b": [f"model-b text on page {i} " * 3 for i in range(n)],
+            },
+        )
+        ocr = {"model-a": "model-a", "model-b": "model-b"}
+
+        class _AlwaysModelA(FakeJudge):
+            def __init__(self, name: str):
+                super().__init__(name=name, winner="A")
+
+            def judge(self, comparisons):
+                outputs = super().judge(comparisons)
+                for comp, out in zip(comparisons, outputs, strict=True):
+                    out["winner"] = "B" if comp.swapped else "A"
+                return outputs
+
+        class _FailAll(FakeJudge):
+            def __init__(self, name: str):
+                super().__init__(name=name, winner="A")
+
+            def judge(self, comparisons):
+                self.judged += len(comparisons)
+                return [{} for _ in comparisons]
+
+        class _Batch1AThenB(FakeJudge):
+            def __init__(self, name: str):
+                super().__init__(name=name, winner="A")
+
+            def judge(self, comparisons):
+                outputs = super().judge(comparisons)
+                for comp, out in zip(comparisons, outputs, strict=True):
+                    pick_a = comp.sample_idx in first_batch_pages
+                    if pick_a:
+                        out["winner"] = "B" if comp.swapped else "A"
+                    else:
+                        out["winner"] = "A" if comp.swapped else "B"
+                return outputs
+
+        base_argv = [
+            "judge",
+            "user/ds",
+            "--columns",
+            *ocr,
+            "--seed",
+            "42",
+            "--model",
+            "org/j1",
+            "--model",
+            "org/j2",
+            "--model",
+            "org/j3",
+            "--model",
+            "org/j4",
+            "--save-results",
+            "user/results",
+            "--checkpoint-every",
+            "0",
+        ]
+
+        # Run 1 (--no-adaptive): j1 picks model-a on all 20 pages; j2..j4 fail.
+        run1_judges = iter(
+            [_AlwaysModelA("org/j1"), _FailAll("org/j2"), _FailAll("org/j3"), _FailAll("org/j4")]
+        )
+        with (
+            patch.object(cli, "load_flat_dataset", return_value=(ds, ocr)),
+            patch.object(
+                cli, "parse_judge_spec", side_effect=lambda *_a, _it=run1_judges, **_k: next(_it)
+            ),
+            patch.object(cli, "load_existing_comparisons", return_value=[]),
+            patch.object(cli, "load_existing_metadata", return_value=[]),
+            patch.object(cli, "publish_results") as m_pub1,
+            patch.object(cli, "publish_checkpoint"),
+        ):
+            cli.cmd_judge(build_parser().parse_args([*base_argv, "--no-adaptive"]))
+
+        existing_rows = self._stored_results(m_pub1)
+        meta1 = _published_metadata(m_pub1)
+        assert len(existing_rows) == 40
+
+        # Run 2 (adaptive resume): j2..j4 recover, pick model-a on batch 1, model-b on pages 6..20.
+        # Must NOT stop after batch 1 — must repair all 20 pages so model-b wins.
+        j1_r2 = _AlwaysModelA("org/j1")
+        j2_r2 = _Batch1AThenB("org/j2")
+        j3_r2 = _Batch1AThenB("org/j3")
+        j4_r2 = _Batch1AThenB("org/j4")
+        run2_judges = iter([j1_r2, j2_r2, j3_r2, j4_r2])
+        with (
+            patch.object(cli, "load_flat_dataset", return_value=(ds, ocr)),
+            patch.object(
+                cli, "parse_judge_spec", side_effect=lambda *_a, _it=run2_judges, **_k: next(_it)
+            ),
+            patch.object(cli, "load_existing_comparisons", return_value=existing_rows),
+            patch.object(cli, "load_existing_metadata", return_value=[build_metadata_row(meta1)]),
+            patch.object(cli, "publish_results") as m_pub2,
+            patch.object(cli, "publish_checkpoint"),
+        ):
+            cli.cmd_judge(build_parser().parse_args(base_argv))
+
+        assert j1_r2.judged == 0
+        assert j2_r2.judged == 40
+        assert j3_r2.judged == 40
+        assert j4_r2.judged == 40
+        final_board = m_pub2.call_args.args[1]
+        assert final_board.elo["model-b"] > final_board.elo["model-a"]

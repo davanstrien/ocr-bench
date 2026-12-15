@@ -1749,3 +1749,32 @@ class TestBothOrdersCliFlags:
         # Judge 1 completed both A/B presentation orders before judge 2 failed fatally.
         assert len(checkpointed[0]) == 2
         assert {r.judge_model for r in checkpointed[0]} == {"org/judge-good"}
+
+    def test_bench_rejects_duplicate_judge_models_before_launching_ocr_run(self, monkeypatch):
+        from ocr_bench.dataset import DatasetError
+
+        called_run = False
+
+        def _fake_run(*_a, **_k):
+            nonlocal called_run
+            called_run = True
+            return []
+
+        monkeypatch.setattr(cli, "cmd_run", _fake_run)
+        monkeypatch.setattr(cli, "_prepare_destination", lambda *a, **k: None)
+
+        args = build_parser().parse_args(
+            [
+                "bench",
+                "user/in",
+                "user/out",
+                "--judge-model",
+                "org/same-judge",
+                "--judge-model",
+                "org/same-judge",
+                "--no-publish",
+            ]
+        )
+        with pytest.raises(DatasetError, match="Duplicate judge model name"):
+            cli.cmd_bench(args)
+        assert called_run is False

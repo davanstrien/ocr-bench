@@ -142,8 +142,8 @@ def _aggregate_validation_group(
     Single-row groups preserve their stored ``winner``, ``reason``, and
     ``agreement`` verbatim (backward-compatible with single-order and legacy
     collapsed-jury repos). Multi-row groups (both-order and/or multi-judge vote
-    rows) derive the consensus winner from the exact Bradley-Terry mean score
-    around ``0.5`` (using exact twice-score integer arithmetic), label each
+    rows) derive the consensus winner from the exact Bradley-Terry per-order mean
+    score around ``0.5`` (using exact ``Fraction`` arithmetic), label each
     vote's reason with its judge/order, and report ``"<matching>/<total>"`` so
     split/flipped pairs stay prioritized by :func:`_is_split_jury`.
     """
