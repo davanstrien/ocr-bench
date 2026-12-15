@@ -133,12 +133,12 @@ The judge compares two transcriptions of the same page at a time and picks the b
 ```bash
 hf jobs run --detach --timeout 3h --flavor cpu-upgrade -s HF_TOKEN \
   ghcr.io/astral-sh/uv:python3.12-bookworm \
-  uvx "ocr-bench==0.0.7" judge <you>/my-pages-ocr --from-prs \
+  uvx "ocr-bench==<version>" judge <you>/my-pages-ocr --from-prs \
     --criteria body-text --max-ocr-text-len 8000 \
     --save-results <you>/my-pages-results --private
 ```
 
-For a private source, the results repo is private automatically. Pass `--private` when the source is public and the results must stay private.
+Replace `<version>` with the same latest release from [PyPI](https://pypi.org/project/ocr-bench/) that you installed locally (matching your local `ocr-bench` avoids preprocessing-version resume mismatches). For a private source, the results repo is private automatically. Pass `--private` when the source is public and the results must stay private.
 
 **Set `--timeout`.** A Job stops after 30 minutes by default ([Job timeout](https://huggingface.co/docs/hub/jobs-configuration#timeout)), and a few thousand comparisons take longer: the proof of concept judged about 85 a minute with `--concurrency 12` (the default is 8). `judge` pushes a checkpoint every 500 comparisons (not under `--full-rejudge`), so if a Job stops early, run the same command again: it reuses the checkpointed comparisons and judges the rest. Comparisons made after the last checkpoint are lost and paid for again.
 

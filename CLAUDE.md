@@ -55,7 +55,7 @@ Branch protection is on — all changes go through PRs with CI checks.
 - **Don't merge PRs**: load OCR outputs via `revision=` to avoid README merge conflicts on Hub datasets
 - **Default judge**: `Qwen/Qwen3.8-27B` via HF Inference Providers (unpinned, only needs an HF token; sends `reasoning_effort: "none"` by default for Qwen models). Pass `provider:org/model` or an HF Jobs / Endpoint URL when you want a pinned backend. Provenance-stamped boards judged with an earlier default resume only with that `--model` and otherwise matching settings (`PREPROCESSING_VERSION = 3` — XML-delimited image-verification prompts with `reason` before `winner`, plus 8,000-char / 1,536-px defaults — requires `--full-rejudge` on pre-v3 boards).
 - **Judge provenance is immutable within a results repo**: criteria/prompt hash, normalized-vs-raw text mode, text cap (default 8,000 chars), image cap (default 1,536 px), and `preprocessing_version` are recorded; changing any requires `--full-rejudge`.
-- **Normalize before truncating**: default judge text mode flattens known HTML while preserving table-cell boundaries and GLAM transcription tokens, applies the character cap (default 8,000), and escapes embedded `</output_a>`/`</output_b>` closing tags before inserting OCR text into the XML output blocks. Raw mode is opt-in.
+- **Normalize before truncating**: default judge text mode flattens known HTML while preserving table-cell boundaries and GLAM transcription tokens, escapes embedded `<output_a>`/`<output_b>` delimiter tags (opening, closing, malformed, and unclosed), and applies the character cap (default 8,000) before inserting OCR text into the XML output blocks. Raw mode is opt-in.
 
 ## Known limitations
 

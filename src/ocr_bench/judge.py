@@ -451,15 +451,52 @@ _ROW_RESET_TAGS = frozenset({"tr", "table", "thead", "tbody", "tfoot"})
 # Tags whose *content* is not visible document text — stripped in matched pairs
 # before parsing, then any stray unclosed/unmatched tag is stripped too so
 # HTMLParser never enters CDATA mode on a hallucinated <style>/<script>.
+# Uses a linear O(n) token scan rather than a DOTALL regex so uncapped OCR
+# repetition loops (e.g. "<script>" * 100_000) cannot trigger quadratic backtracking.
 _SKIP_CONTENT_TAGS = frozenset({"script", "style", "template"})
-_SKIP_BLOCK_RE = re.compile(
-    r"<(script|style|template)\b[^>]*>.*?</\1\s*>",
-    re.IGNORECASE | re.DOTALL,
-)
-_STRAY_SKIP_TAG_RE = re.compile(
-    r"</?(?:script|style|template)\b[^>]*>",
+_SKIP_TAG_TOKEN_RE = re.compile(
+    r"<(/?)(script|style|template)\b[^<>]*>",
     re.IGNORECASE,
 )
+
+
+def _strip_skip_blocks(text: str) -> str:
+    """Strip matched <script>/<style>/<template> blocks and stray tags in O(n) time."""
+    tokens = list(_SKIP_TAG_TOKEN_RE.finditer(text))
+    if not tokens:
+        return text
+    closers: dict[str, list[int]] = {"script": [], "style": [], "template": []}
+    for i, m in enumerate(tokens):
+        if m.group(1):
+            closers[m.group(2).lower()].append(i)
+    cursors: dict[str, int] = {"script": 0, "style": 0, "template": 0}
+    parts: list[str] = []
+    pos = 0
+    idx = 0
+    while idx < len(tokens):
+        m = tokens[idx]
+        if m.start() < pos:
+            idx += 1
+            continue
+        parts.append(text[pos : m.start()])
+        tag = m.group(2).lower()
+        if not m.group(1):
+            tag_closers = closers[tag]
+            c = cursors[tag]
+            while c < len(tag_closers) and tag_closers[c] <= idx:
+                c += 1
+            cursors[tag] = c
+            if c < len(tag_closers):
+                close_idx = tag_closers[c]
+                pos = tokens[close_idx].end()
+                idx = close_idx + 1
+                continue
+        # Stray closing tag or unclosed opening tag: strip only the tag itself.
+        pos = m.end()
+        idx += 1
+    parts.append(text[pos:])
+    return "".join(parts)
+
 
 # Escape single-letter math inequalities (e.g. "0<p < 1", "x<b + c",
 # "x<b and y>z") before feeding mixed math+HTML text into HTMLParser. A genuine
@@ -606,8 +643,7 @@ def normalize_for_judge(text: str) -> str:
             )
         if not text or not _KNOWN_TAG_RE.search(text):
             return text
-        cleaned = _SKIP_BLOCK_RE.sub("", text)
-        cleaned = _STRAY_SKIP_TAG_RE.sub("", cleaned)
+        cleaned = _strip_skip_blocks(text)
         cleaned = _SINGLE_LETTER_MATH_LT_RE.sub(r"&lt;\1", cleaned)
         parser = _JudgeTextExtractor()
         parser.feed(cleaned)
@@ -637,9 +673,14 @@ def _truncation_note(label: str) -> str:
 # (byte-stable) prompt constant.
 _JSON_INSTRUCTION_ANCHOR = "Respond with JSON only (no markdown fences"
 
-# Escape literal opening/closing delimiter tags inside OCR text so hostile or
-# unusual document content cannot break out of or spoof <output_a>/<output_b>.
-_XML_DELIM_RE = re.compile(r"<\s*/?\s*output_[ab](?:[\s/][^>]*)?>", re.IGNORECASE)
+# Escape literal opening/closing/unclosed delimiter tags inside OCR text so
+# hostile or unusual document content cannot break out of or spoof
+# <output_a>/<output_b>. Uses non-overlapping whitespace groups (<\s*(?:/\s*)?)
+# and [^<>]* to stay strictly linear even on whitespace-padded OCR strings.
+_XML_DELIM_RE = re.compile(
+    r"<\s*(?:/\s*)?output_[ab](?=[\s/<>]|$)[^<>]*>?",
+    re.IGNORECASE,
+)
 
 
 def _escape_xml_delimiters(text: str) -> str:
@@ -804,14 +845,18 @@ def build_prompt(
 
     ``prompt_template`` supplies the judge rubric. When ``normalize`` is true,
     HTML is flattened before the character cap so markup verbosity cannot consume
-    the content budget. Any literal ``</output_a>`` / ``</output_b>`` closing tags
-    inside OCR text are escaped before substitution so document text cannot break
-    out of the XML output blocks. Truncation is disclosed in harness voice outside
-    the OCR output text. Returned truncation flags always refer to the original
-    A/B order.
+    the content budget. When the template wraps outputs in ``<output_a>`` /
+    ``<output_b>`` XML tags, literal opening, closing, malformed, and unclosed
+    delimiter tags inside OCR text are escaped before capping so document text
+    cannot break out of the XML output blocks or expand past ``max_len``.
+    Truncation is disclosed in harness voice outside the OCR output text.
+    Returned truncation flags always refer to the original A/B order.
     """
     norm_a = normalize_for_judge(text_a) if normalize else text_a
     norm_b = normalize_for_judge(text_b) if normalize else text_b
+    if "<output_a>" in prompt_template or "<output_b>" in prompt_template:
+        norm_a = _escape_xml_delimiters(norm_a)
+        norm_b = _escape_xml_delimiters(norm_b)
     a, trunc_a = _apply_cap(norm_a, max_len)
     b, trunc_b = _apply_cap(norm_b, max_len)
     # Map original-order truncation to judge-visible positions for the note.
@@ -837,10 +882,7 @@ def build_prompt(
             # appending still keeps the harness note outside both OCR values.
             template = f"{template.rstrip()}\n\n{note_block.rstrip()}"
 
-    prompt = template.format(
-        ocr_text_a=_escape_xml_delimiters(a),
-        ocr_text_b=_escape_xml_delimiters(b),
-    )
+    prompt = template.format(ocr_text_a=a, ocr_text_b=b)
     return prompt, swapped, trunc_a, trunc_b
 
 
@@ -1215,21 +1257,21 @@ def parse_judge_output(text: str) -> dict[str, str]:
         cleaned = _BARE_END_THINK_RE.sub("", cleaned)
         cleaned = _UNCLOSED_THINK_RE.sub("", cleaned).strip()
     if not cleaned:
-        logger.warning("Failed to parse judge output: %s", text[:200])
+        logger.warning("Failed to parse judge output (empty after cleanup, len=%d)", len(text))
         return {}
     result = _extract_json_dict(cleaned)
     if result is None:
-        logger.warning("Failed to parse judge output: %s", cleaned[:200])
+        logger.warning("Failed to parse judge output (no JSON object found, len=%d)", len(cleaned))
         return {}
     winner = result.get("winner")
     if not isinstance(winner, str):
-        logger.warning("Judge output has non-string winner: %s", cleaned[:200])
+        logger.warning("Judge output has non-string winner (type=%s)", type(winner).__name__)
         return {}
     winner = winner.upper().strip()
     if winner == "TIE":
         winner = "tie"
     if winner not in ("A", "B", "tie"):
-        logger.warning("Judge output has invalid winner: %s", cleaned[:200])
+        logger.warning("Judge output has invalid winner (len=%d)", len(winner))
         return {}
     reason = result.get("reason", "")
     if not isinstance(reason, str):
