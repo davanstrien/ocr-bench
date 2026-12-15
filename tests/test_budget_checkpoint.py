@@ -2116,3 +2116,124 @@ class TestBothOrdersAndVoteRows:
         assert new_row["shown_first"] == "B"
         assert new_row["judge_model"] == "org/judge-2"
         assert new_row["agreement"] == "2/2"  # agreed with existing j1 vote on (page=1, B)
+
+    def test_fatal_jury_error_does_not_checkpoint_under_full_rejudge(self):
+        """P0 regression: --full-rejudge disables checkpoints, even on fatal jury abort."""
+        from ocr_bench.backends import FatalJudgeError
+
+        ds = FakeDataset(
+            2,
+            {
+                "model-a": [f"model-a text page {i}" * 3 for i in range(2)],
+                "model-b": [f"model-b text page {i}" * 3 for i in range(2)],
+            },
+        )
+        ocr = {"model-a": "model-a", "model-b": "model-b"}
+
+        class _OkJudge(FakeJudge):
+            def __init__(self):
+                super().__init__(name="org/judge-1", winner="A")
+
+        class _FatalJudge(FakeJudge):
+            def __init__(self):
+                super().__init__(name="org/judge-2", winner="A")
+
+            def judge(self, comparisons):
+                raise FatalJudgeError("org/judge-2: 401 unauthorized")
+
+        for extra_flags, expect_checkpoint in [
+            (["--full-rejudge"], False),
+            (["--checkpoint-every", "0"], False),
+            (["--checkpoint-every", "500"], True),
+        ]:
+            judges_iter = iter([_OkJudge(), _FatalJudge()])
+            argv = [
+                "judge",
+                "user/ds",
+                "--columns",
+                *ocr,
+                "--model",
+                "org/judge-1",
+                "--model",
+                "org/judge-2",
+                "--save-results",
+                "user/results",
+                "--no-adaptive",
+                *extra_flags,
+            ]
+            with (
+                patch.object(cli, "load_flat_dataset", return_value=(ds, ocr)),
+                patch.object(
+                    cli,
+                    "parse_judge_spec",
+                    side_effect=lambda *_a, _it=judges_iter, **_k: next(_it),
+                ),
+                patch.object(cli, "load_existing_comparisons", return_value=[]),
+                patch.object(cli, "load_existing_metadata", return_value=[]),
+                patch.object(cli, "publish_results") as m_pub,
+                patch.object(cli, "publish_checkpoint") as m_ckpt,
+                pytest.raises(FatalJudgeError),
+            ):
+                cli.cmd_judge(build_parser().parse_args(argv))
+            assert m_pub.call_count == 0
+            assert (m_ckpt.call_count > 0) is expect_checkpoint
+
+    def test_exact_batch_boundary_budget_drops_trailing_auto_ties_when_more_work_exists(self):
+        """Exact budget match on batch 1 drops trailing auto-ties if batch 2 needs calls."""
+        from ocr_bench.judge import judging_order
+
+        # Build 6 pages where in visiting order (seed=42, batch_size=5):
+        # pages 0..1 are distinct (4 both-order calls == budget), pages 2..4 are
+        # identical auto-ties in batch 1, and page 5 (batch 2) is distinct.
+        n = 6
+        order = judging_order(list(range(n)), seed=42)
+        texts_a = [""] * n
+        texts_b = [""] * n
+        for pos, idx in enumerate(order):
+            if pos in (0, 1, 5):
+                texts_a[idx] = f"distinct alpha text on page {idx} " * 3
+                texts_b[idx] = f"distinct beta text on page {idx} " * 3
+            else:
+                same = f"identical text on page {idx} " * 3
+                texts_a[idx] = same
+                texts_b[idx] = same
+
+        ds = FakeDataset(n, {"model-a": texts_a, "model-b": texts_b})
+        ocr = {"model-a": "model-a", "model-b": "model-b"}
+        judge = FakeJudge(winner="A")
+        argv = [
+            "judge",
+            "user/ds",
+            "--columns",
+            *ocr,
+            "--model",
+            "org/judge",
+            "--seed",
+            "42",
+            "--concurrency",
+            "5",
+            "--no-adaptive",
+            "--max-comparisons",
+            "4",
+            "--save-results",
+            "user/results",
+            "--checkpoint-every",
+            "0",
+        ]
+        with (
+            patch.object(cli, "load_flat_dataset", return_value=(ds, ocr)),
+            patch.object(cli, "parse_judge_spec", return_value=judge),
+            patch.object(cli, "load_existing_comparisons", return_value=[]),
+            patch.object(cli, "load_existing_metadata", return_value=[]),
+            patch.object(cli, "publish_results") as m_pub,
+            patch.object(cli, "publish_checkpoint"),
+        ):
+            cli.cmd_judge(build_parser().parse_args(argv))
+
+        assert judge.judged == 4
+        meta = _published_metadata(m_pub)
+        assert meta.budget_exhausted is True
+        assert meta.auto_tied == 0
+        published_log = m_pub.call_args.args[1].comparison_log
+        assert len(published_log) == 4
+        assert all(r["agreement"] != "auto" for r in published_log)

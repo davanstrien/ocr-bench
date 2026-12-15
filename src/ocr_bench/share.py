@@ -862,6 +862,8 @@ def build_card(settings: dict, overall_rows: list[dict], slice_rows: list[dict])
         if settings["first_shown_win_rate"] is not None:
             order_parts.append(f"first-shown win rate {settings['first_shown_win_rate']:.1%}")
         order_lines.append(f"- **Order-bias check**: {'; '.join(order_parts)}")
+    elif settings.get("first_shown_win_rate") is not None:
+        order_lines.append(f"- **First-shown win rate**: {settings['first_shown_win_rate']:.1%}")
     if settings["sampled_pages"]:
         sample = (
             f"{settings['sampled_pages']} pages sampled (seed {settings['seed']}); "

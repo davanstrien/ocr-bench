@@ -649,3 +649,46 @@ class TestAgreementBanner:
         banner = _agreement_banner(stats)
         assert "reliable" not in banner
         assert "trustworthy" not in banner
+
+
+class TestUnevenOrderValidationConsensus:
+    """Validation consensus matches Bradley-Terry order-balanced averaging."""
+
+    def test_uneven_jury_votes_match_bt_tie_and_winner(self):
+        # Order A: A, A, A (mean 1.0); Order B: B (mean 0.0) -> BT mean 0.5 -> tie.
+        tie_rows = [
+            {
+                "sample_idx": 0,
+                "model_a": "m1",
+                "model_b": "m2",
+                "winner": "A",
+                "shown_first": "A",
+                "judge_model": f"j{i}",
+                "reason": "a",
+                "text_a": "text a",
+                "text_b": "text b",
+            }
+            for i in range(1, 4)
+        ] + [
+            {
+                "sample_idx": 0,
+                "model_a": "m1",
+                "model_b": "m2",
+                "winner": "B",
+                "shown_first": "B",
+                "judge_model": "j1",
+                "reason": "b",
+                "text_a": "text a",
+                "text_b": "text b",
+            }
+        ]
+        comps = build_validation_comparisons(tie_rows, seed=0)
+        assert len(comps) == 1
+        assert comps[0].winner == "tie"
+
+        # Order A: A, A, tie (mean 5/6); Order B: B (mean 0.0) -> BT mean 5/12 -> B.
+        flip_rows = [dict(r) for r in tie_rows]
+        flip_rows[2]["winner"] = "tie"
+        comps_flip = build_validation_comparisons(flip_rows, seed=0)
+        assert len(comps_flip) == 1
+        assert comps_flip[0].winner == "B"

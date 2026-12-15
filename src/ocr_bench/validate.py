@@ -8,6 +8,7 @@ import random
 import tempfile
 from collections import defaultdict
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -158,8 +159,8 @@ def _aggregate_validation_group(
     anchor_b = first.get("model_b", "")
 
     aligned_winners: list[str] = []
+    by_order: dict[str, list[Fraction]] = {}
     reason_parts: list[str] = []
-    twice_score_a = 0
 
     for row in group_rows:
         is_reversed = (
@@ -170,16 +171,17 @@ def _aggregate_validation_group(
         raw_winner = row.get("winner", "tie")
         winner = _flip_winner(raw_winner) if is_reversed else raw_winner
         aligned_winners.append(winner)
-        if winner == "A":
-            twice_score_a += 2
-        elif winner == "tie":
-            twice_score_a += 1
+        score_a = (
+            Fraction(1) if winner == "A" else (Fraction(1, 2) if winner == "tie" else Fraction(0))
+        )
 
         raw_reason = row.get("reason") or ""
         aligned_reason = _swap_reason_ab(raw_reason) if (is_reversed and raw_reason) else raw_reason
 
         raw_sf = row.get("shown_first") or ""
         aligned_sf = _flip_winner(raw_sf) if (is_reversed and raw_sf in ("A", "B")) else raw_sf
+        order_key = aligned_sf if aligned_sf in ("A", "B") else ""
+        by_order.setdefault(order_key, []).append(score_a)
 
         judge_model = row.get("judge_model") or ""
         label_bits: list[str] = []
@@ -195,14 +197,21 @@ def _aggregate_validation_group(
         else:
             reason_parts.append(tag)
 
-    total = len(aligned_winners)
-    if twice_score_a > total:
+    # Mirror elo._page_win_matrix: average within each presentation order first,
+    # then average equally across observed orders (dropping any auto-tie ""
+    # bucket when judged orders exist).
+    if len(by_order) > 1:
+        by_order.pop("", None)
+    order_means = [sum(scores, Fraction(0)) / len(scores) for scores in by_order.values()]
+    mean_a = sum(order_means, Fraction(0)) / len(order_means)
+    if mean_a > Fraction(1, 2):
         consensus = "A"
-    elif twice_score_a < total:
+    elif mean_a < Fraction(1, 2):
         consensus = "B"
     else:
         consensus = "tie"
 
+    total = len(aligned_winners)
     matching = sum(1 for w in aligned_winners if w == consensus)
     agreement = f"{matching}/{total}"
     return consensus, " | ".join(reason_parts), agreement

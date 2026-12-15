@@ -1107,3 +1107,13 @@ class TestOrderBiasDiagnostics:
         mixed_wins, _ = _build_win_matrix(mixed)
         assert mixed_wins[("a", "b")] == pytest.approx(5 / 12)
         assert mixed_wins[("b", "a")] == pytest.approx(7 / 12)
+
+    def test_mixed_auto_tie_and_judged_rows_do_not_create_third_order_bucket(self):
+        rows = [
+            ComparisonResult(0, "a", "b", "tie", agreement="auto", shown_first=""),
+            ComparisonResult(0, "a", "b", "A", shown_first="A", judge_model="j1"),
+            ComparisonResult(0, "a", "b", "A", shown_first="B", judge_model="j1"),
+        ]
+        win_counts, _ = _build_win_matrix(rows)
+        assert win_counts[("a", "b")] == pytest.approx(1.0)
+        assert win_counts[("b", "a")] == pytest.approx(0.0)

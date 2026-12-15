@@ -327,6 +327,10 @@ def _page_win_matrix(
 
     win_counts: dict[tuple[str, str], float] = defaultdict(float)
     for (lo, hi), by_order in pair_order_scores.items():
+        # If judged orders exist for this pair, ignore any auto-tie ("") bucket
+        # so mixed rows never dilute judged presentation orders into a 3rd bucket.
+        if len(by_order) > 1:
+            by_order.pop("", None)
         order_means = [sum(scores) / len(scores) for scores in by_order.values()]
         mean_lo = sum(order_means) / len(order_means)
         win_counts[(lo, hi)] += mean_lo

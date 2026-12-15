@@ -211,12 +211,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=_positive_int,
         default=None,
         help=(
-            "Hard cap on total judge API calls made this run (default: no cap; "
+            "Cap on scheduled judge calls made this run (default: no cap; "
             "must be >= 1). Default --both-orders uses 2 calls per non-identical "
             "pair (and 2 * judges in a jury); pass --single-order for 1 call per "
-            "pair. Adaptive stopping bounds per-pair sampling but not the total; "
-            "this makes cost and wall-clock deterministic. On reaching it, the "
-            "run stops cleanly and publishes what it has."
+            "pair. Parse retries and schema fallbacks inside a slot can add extra "
+            "API requests. Adaptive stopping bounds per-pair sampling but not the "
+            "total; on reaching the cap, the run stops cleanly and publishes what "
+            "it has."
         ),
     )
     judge.add_argument(
@@ -2076,6 +2077,14 @@ def cmd_judge(args: argparse.Namespace) -> None:
                 work_items, hit_budget = _trim_work_to_budget(work_items, remaining_budget)
                 if hit_budget:
                     budget_exhausted = True
+                elif sum(len(t) for _, t in work_items) == remaining_budget:
+                    # Exact budget boundary: defer any trailing auto-ties in this
+                    # batch until we know whether a later batch still has judgeable
+                    # work (in which case budget_exhausted discards them).
+                    last_judged = max((i for i, (_, t) in enumerate(work_items) if t), default=-1)
+                    if last_judged >= 0 and last_judged + 1 < len(work_items):
+                        trailing_auto_batches.append(work_items[last_judged + 1 :])
+                        work_items = work_items[: last_judged + 1]
                 if not work_items:
                     break
 
@@ -2134,13 +2143,14 @@ def cmd_judge(args: argparse.Namespace) -> None:
                 if rankings_resolved(board):
                     remaining = len(all_indices) - batch_start - len(batch_indices)
                     orders_per_pair = 2 if both_orders else 1
+                    skipped_calls = remaining * n_pairs * orders_per_pair * len(judges)
                     console.print(
-                        f"[green]Adaptive stopping criteria met after {total} comparisons! "
-                        f"Skipped up to ~{remaining * n_pairs * orders_per_pair} remaining.[/green]"
+                        f"[green]Adaptive stopping criteria met after {total} vote rows! "
+                        f"Skipped up to ~{skipped_calls} remaining judge calls.[/green]"
                     )
                     break
     except FatalJudgeError:
-        if results_repo and new_results:
+        if checkpoint_every and results_repo and new_results:
             _checkpoint(
                 results_repo,
                 existing_results + new_results + preserved_out_of_grid_results,

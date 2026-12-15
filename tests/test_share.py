@@ -1842,4 +1842,14 @@ class TestBothOrdersAndJuryShare:
         assert "order consistency" in readme
         assert "hard flip rate" in readme
         assert "first-shown win rate" in readme
->>>>>>> 30d5f95 (Add both-order judging, flip-rate diagnostics, and one-row-per-vote storage)
+
+    def test_single_order_card_still_surfaces_first_shown_win_rate(self):
+        rows = _results(range(20))
+        for r in rows:
+            r.shown_first = "A"
+        ev = _evaluation(rows)
+        plan = _plan(ev)
+        settings = json.loads(plan.files["board.json"].decode())
+        assert settings["both_order_pairs"] == 0
+        assert settings["first_shown_win_rate"] is not None
+        assert "**First-shown win rate**:" in plan.files["README.md"].decode()
