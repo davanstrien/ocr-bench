@@ -40,6 +40,7 @@ from huggingface_hub.errors import RepositoryNotFoundError
 from huggingface_hub.utils import HFValidationError, validate_repo_id
 
 from ocr_bench import __version__
+from ocr_bench.backends import REASONING_EFFORT_CHOICES
 from ocr_bench.dataset import (
     DatasetError,
     evaluation_input_fingerprints,
@@ -54,7 +55,7 @@ from ocr_bench.elo import (
     compute_elo,
     rankable_together,
 )
-from ocr_bench.judge import sample_indices
+from ocr_bench.judge import CRITERIA_PROFILES, sample_indices
 from ocr_bench.publish import (
     build_leaderboard_rows,
     load_existing_comparisons,
@@ -104,6 +105,7 @@ SETTINGS_KEYS = (
     "alias",
     "judge_models",
     "judge_spec_hashes",
+    "reasoning_effort",
     "criteria",
     "prompt_hash",
     "judge_text_mode",
@@ -837,6 +839,8 @@ def build_card(settings: dict, overall_rows: list[dict], slice_rows: list[dict])
             f"- **Judge**: {judges}, with the `{_md(criteria)}` criteria "
             f"([the prompts in ocr-bench {prompt_version}]({prompts}))"
         )
+    if settings.get("reasoning_effort"):
+        judge_line += f", reasoning effort `{_md(str(settings['reasoning_effort']))}`"
     if settings["sampled_pages"]:
         sample = (
             f"{settings['sampled_pages']} pages sampled (seed {settings['seed']}); "
@@ -1232,8 +1236,41 @@ def _failed_outputs_scope(metadata: dict) -> str:
 
 
 def _public_criteria(criteria: str) -> str:
-    """A --criteria-file run is recorded as ``custom:<file name>``; publish ``custom``."""
-    return "custom" if criteria.startswith("custom:") else criteria
+    """Publish only built-in criteria profile names; map anything else to ``custom``."""
+    return criteria if criteria in CRITERIA_PROFILES else "custom"
+
+
+def _public_reasoning_effort(value: object) -> str | None:
+    """Publish only known ``--reasoning-effort`` choices; drop unexpected values."""
+    return value if isinstance(value, str) and value in REASONING_EFFORT_CHOICES else None
+
+
+def _public_text_mode(value: object) -> str:
+    """Publish only known judge text modes."""
+    return value if isinstance(value, str) and value in ("normalized", "raw") else "normalized"
+
+
+def _public_hex_digest(value: object) -> str:
+    """Publish only hex hash strings (prompt hash / source fingerprint / spec hashes)."""
+    if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{12,64}", value):
+        return value.lower()
+    return ""
+
+
+def _public_int(value: object) -> int | None:
+    """Publish only integer metadata settings (reject strings/bools from untrusted metadata)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _public_timestamp(value: object) -> str:
+    """Publish only valid ISO-8601 timestamps."""
+    if not isinstance(value, str) or not value:
+        return ""
+    try:
+        datetime.datetime.fromisoformat(value)
+    except ValueError:
+        return ""
+    return value
 
 
 def plan_share(
@@ -1318,20 +1355,22 @@ def plan_share(
         _fill_sizes(slice_rows, sizes)
 
     judge_models = json.loads(metadata.get("judge_models") or "[]")
-    judge_spec_hashes = json.loads(metadata.get("judge_spec_hashes") or "[]")
+    raw_spec_hashes = json.loads(metadata.get("judge_spec_hashes") or "[]")
+    judge_spec_hashes = [h for h in (_public_hex_digest(v) for v in raw_spec_hashes) if h]
     settings = {
         "alias": alias,
         "judge_models": judge_models,
         "judge_spec_hashes": judge_spec_hashes,
-        "criteria": _public_criteria(metadata.get("criteria") or "default"),
-        "prompt_hash": metadata.get("prompt_hash") or "",
-        "judge_text_mode": metadata.get("judge_text_mode") or "normalized",
-        "max_ocr_text_len": metadata.get("max_ocr_text_len"),
-        "judge_image_dim": metadata.get("judge_image_dim"),
-        "min_chars": metadata.get("min_chars"),
+        "reasoning_effort": _public_reasoning_effort(metadata.get("reasoning_effort")),
+        "criteria": _public_criteria(str(metadata.get("criteria") or "default")),
+        "prompt_hash": _public_hex_digest(metadata.get("prompt_hash")),
+        "judge_text_mode": _public_text_mode(metadata.get("judge_text_mode")),
+        "max_ocr_text_len": _public_int(metadata.get("max_ocr_text_len")),
+        "judge_image_dim": _public_int(metadata.get("judge_image_dim")),
+        "min_chars": _public_int(metadata.get("min_chars")),
         "pages": len(sample_ids),
-        "seed": metadata.get("seed"),
-        "max_samples": metadata.get("max_samples"),
+        "seed": _public_int(metadata.get("seed")),
+        "max_samples": _public_int(metadata.get("max_samples")),
         "comparisons": len(comparisons),
         "auto_tied": sum(1 for c in comparisons if c.agreement == "auto"),
         # The range is over the pairs that were compared at least once; the
@@ -1344,8 +1383,8 @@ def plan_share(
         "slice_pages": slice_pages,
         "pages_not_in_a_slice_board": not_in_a_slice if slice_column else 0,
         "method": METHOD,
-        "source_fingerprint": metadata.get("source_fingerprint") or "",
-        "judged_at": metadata.get("timestamp") or "",
+        "source_fingerprint": _public_hex_digest(metadata.get("source_fingerprint")),
+        "judged_at": _public_timestamp(metadata.get("timestamp")),
         "shared_at": now or datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
         "ocr_bench_version": __version__,
         "judged_with_version": _release_version(metadata.get("ocr_bench_version")),

@@ -1679,3 +1679,58 @@ class TestRankRangeAndCoverage:
         evaluation = _evaluation(_results(range(20)))
         evaluation.metadata["ocr_bench_version"] = recorded
         assert _plan(evaluation).settings["judged_with_version"] == ""
+
+    def test_reasoning_effort_is_published_in_board_json_and_card(self):
+        ev_none = _evaluation(_results(range(20)))
+        ev_none.metadata["reasoning_effort"] = "none"
+        ev_high = _evaluation(_results(range(20)))
+        ev_high.metadata["reasoning_effort"] = "high"
+
+        plan_none = _plan(ev_none)
+        plan_high = _plan(ev_high)
+        assert plan_none.settings["reasoning_effort"] == "none"
+        assert plan_high.settings["reasoning_effort"] == "high"
+        assert plan_none.files["board.json"] != plan_high.files["board.json"]
+        assert "reasoning effort `high`" in plan_high.files["README.md"].decode()
+        assert "reasoning effort `none`" in plan_none.files["README.md"].decode()
+
+        ev_unset = _evaluation(_results(range(20)))
+        plan_unset = _plan(ev_unset)
+        assert plan_unset.settings["reasoning_effort"] is None
+        assert "reasoning effort" not in plan_unset.files["README.md"].decode()
+
+    def test_invalid_metadata_strings_are_sanitized_before_allowlist(self):
+        ev = _evaluation(_results(range(20)))
+        ev.metadata["reasoning_effort"] = "private-client-X7"
+        ev.metadata["judge_text_mode"] = "private-mode"
+        ev.metadata["prompt_hash"] = "not-a-hex-digest"
+        ev.metadata["source_fingerprint"] = "private-fingerprint"
+        ev.metadata["timestamp"] = "not-an-iso-date"
+        ev.metadata["criteria"] = "secret-rubric-name"
+        ev.metadata["judge_spec_hashes"] = json.dumps(
+            ["https://user:secret@private.internal/v1", "ABCDEF123456"]
+        )
+        ev.metadata["seed"] = "private-seed-token"
+
+        plan = _plan(ev)
+        assert plan.settings["reasoning_effort"] is None
+        assert plan.settings["judge_text_mode"] == "normalized"
+        assert plan.settings["prompt_hash"] == ""
+        assert plan.settings["source_fingerprint"] == ""
+        assert plan.settings["judged_at"] == ""
+        assert plan.settings["criteria"] == "custom"
+        assert plan.settings["judge_spec_hashes"] == ["abcdef123456"]
+        assert plan.settings["seed"] is None
+        for marker in (
+            "private-client-X7",
+            "private-mode",
+            "not-a-hex-digest",
+            "private-fingerprint",
+            "not-an-iso-date",
+            "secret-rubric-name",
+            "private.internal",
+            "private-seed-token",
+        ):
+            assert marker not in plan.allowed_strings
+            assert marker.encode() not in plan.files["board.json"]
+            assert marker.encode() not in plan.files["README.md"]
