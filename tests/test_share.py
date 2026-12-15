@@ -1698,3 +1698,31 @@ class TestRankRangeAndCoverage:
         plan_unset = _plan(ev_unset)
         assert plan_unset.settings["reasoning_effort"] is None
         assert "reasoning effort" not in plan_unset.files["README.md"].decode()
+
+    def test_invalid_metadata_strings_are_sanitized_before_allowlist(self):
+        ev = _evaluation(_results(range(20)))
+        ev.metadata["reasoning_effort"] = "private-client-X7"
+        ev.metadata["judge_text_mode"] = "private-mode"
+        ev.metadata["prompt_hash"] = "not-a-hex-digest"
+        ev.metadata["source_fingerprint"] = "private-fingerprint"
+        ev.metadata["timestamp"] = "not-an-iso-date"
+        ev.metadata["criteria"] = "secret-rubric-name"
+
+        plan = _plan(ev)
+        assert plan.settings["reasoning_effort"] is None
+        assert plan.settings["judge_text_mode"] == "normalized"
+        assert plan.settings["prompt_hash"] == ""
+        assert plan.settings["source_fingerprint"] == ""
+        assert plan.settings["judged_at"] == ""
+        assert plan.settings["criteria"] == "custom"
+        for marker in (
+            "private-client-X7",
+            "private-mode",
+            "not-a-hex-digest",
+            "private-fingerprint",
+            "not-an-iso-date",
+            "secret-rubric-name",
+        ):
+            assert marker not in plan.allowed_strings
+            assert marker.encode() not in plan.files["board.json"]
+            assert marker.encode() not in plan.files["README.md"]

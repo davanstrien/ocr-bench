@@ -106,6 +106,8 @@ class EvalMetadata:
     preprocessing_version: int = PREPROCESSING_VERSION
     # Whether adaptive early stopping was enabled (default True) or disabled (--no-adaptive).
     adaptive: bool | None = None
+    # The ocr-bench version that judged this run.
+    ocr_bench_version: str = ""
     # Explicit --reasoning-effort passed to the judge backend (None = backend default).
     reasoning_effort: str | None = None
     # Per-model count of comparisons in this run that returned no valid judge verdict.
@@ -114,8 +116,6 @@ class EvalMetadata:
     # Number of judge calls in this run truncated at max_tokens (finish_reason == "length").
     # Reporting only; not part of the resume provenance.
     judge_truncated_calls: int = 0
-    # The ocr-bench version that judged this run.
-    ocr_bench_version: str = ""
 
     def __post_init__(self):
         if not self.timestamp:

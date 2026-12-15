@@ -6,6 +6,7 @@ import abc
 import copy
 import hashlib
 import os
+import re
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -100,6 +101,22 @@ def _is_fatal(exc: BaseException) -> bool:
 # Valid values for --reasoning-effort passed to judge backends.
 REASONING_EFFORT_CHOICES: tuple[str, ...] = ("none", "low", "medium", "high", "xhigh")
 
+# Heuristic for per-page 400/422 errors (context length, content filter,
+# oversized image) where a smaller json_object fallback might still succeed
+# without proving the endpoint rejects json_schema run-wide.
+_PAGE_SPECIFIC_ERROR_RE = re.compile(
+    r"context.{0,20}length|too many tokens|max(?:imum)?[_ ]?tokens"
+    r"|content[_ ]?filter|safety|moderation|policy"
+    r"|image.{0,20}(?:too large|invalid|size)|payload too large",
+    re.IGNORECASE,
+)
+
+
+def _is_page_specific_error(exc: BaseException) -> bool:
+    """True when an HTTP 400/422 message indicates a page-specific rejection."""
+    return bool(_PAGE_SPECIFIC_ERROR_RE.search(str(exc)))
+
+
 # OpenAI-standard structured output format enforcing JUDGE_SCHEMA. Supported by
 # vLLM (HF Jobs / self-hosted), OpenAI, and most HF Inference Providers. When an
 # endpoint rejects json_schema with HTTP 400/422, the backend falls back to
@@ -185,7 +202,10 @@ def _parse_with_one_retry(
             )
             result: dict[str, str] = {}
         else:
-            result = parse_judge_output(raw)
+            try:
+                result = parse_judge_output(raw)
+            except (ValueError, RecursionError):
+                result = {}
             if not result:
                 logger.warning(
                     "empty_parse",
@@ -229,9 +249,11 @@ class JudgeBackend(abc.ABC):
 
         If the endpoint rejects ``json_schema`` with HTTP 400/422 and accepts
         ``json_object``, cache the fallback on this backend instance so
-        subsequent calls go straight to ``json_object``. If ``json_object``
-        also fails with 400/422 (e.g. per-page context length or content
-        filter), leave ``_use_json_schema`` intact and re-raise.
+        subsequent calls go straight to ``json_object`` — unless the original
+        error clearly signals a page-specific limit (e.g. context length or
+        content filter), in which case only this call uses ``json_object``.
+        If ``json_object`` also fails, leave ``_use_json_schema`` intact and
+        re-raise.
         """
         try:
             return send_fn(**kwargs)
@@ -242,15 +264,21 @@ class JudgeBackend(abc.ABC):
                     "response_format": _fresh_response_format(False),
                 }
                 # Only cache _use_json_schema = False when json_object actually
-                # succeeds: a transient 429/503 or per-page 400 on fallback does
-                # not prove json_schema is unsupported.
+                # succeeds AND the error does not look page-specific: a
+                # transient 429/503 or near-limit context error on one page does
+                # not prove json_schema is unsupported run-wide.
                 response = send_fn(**fallback_kwargs)
-                self._use_json_schema = False
+                cache_fallback = not _is_page_specific_error(exc)
+                if cache_fallback:
+                    self._use_json_schema = False
+                # Log status and exception type only — provider 400/422 bodies
+                # can echo private request content.
                 logger.warning(
                     "json_schema_fallback",
                     backend=self.name,
                     status=_http_status(exc),
-                    error=str(exc),
+                    error_type=type(exc).__name__,
+                    cached=cache_fallback,
                 )
                 return response
             raise
@@ -262,11 +290,12 @@ class JudgeBackend(abc.ABC):
     def judge(self, comparisons: list[Comparison]) -> list[dict[str, str]]:
         """Run the judge on a list of comparisons (concurrently if supported).
 
-        Returns a list of parsed results (one per comparison). Each result is a
-        dict with ``winner`` and ``reason`` keys, or an empty dict on transient,
-        per-comparison request (e.g. 400/413/422), or parse failure. Raises
-        :class:`FatalJudgeError` immediately on run-wide auth/billing/endpoint
-        errors (401/402/403/404).
+        Returns a list of parsed results (one per comparison). Each valid result
+        has ``winner`` and ``reason`` keys; parse or request failures return
+        ``{}`` or ``{"finish_reason": "length"}`` when truncated at
+        ``max_tokens`` (callers should check ``winner``, not dict truthiness).
+        Raises :class:`FatalJudgeError` immediately on run-wide auth/billing/
+        endpoint errors (401/402/403/404).
         """
         if self.concurrency <= 1 or len(comparisons) <= 1:
             results = []
@@ -282,7 +311,7 @@ class JudgeBackend(abc.ABC):
                         "judge_call_failed",
                         idx=i,
                         status=_http_status(exc),
-                        error=str(exc),
+                        error_type=type(exc).__name__,
                     )
                     results.append({})
             return results
@@ -309,7 +338,7 @@ class JudgeBackend(abc.ABC):
                         "judge_call_failed",
                         idx=idx,
                         status=_http_status(exc),
-                        error=str(exc),
+                        error_type=type(exc).__name__,
                     )
                     results[idx] = {}
         finally:

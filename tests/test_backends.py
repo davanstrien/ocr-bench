@@ -893,3 +893,104 @@ class TestOpenAICompatibleJudge:
         ie_kwargs = mock_client.chat.completions.create.call_args.kwargs
         assert ie_kwargs["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
         assert ie_kwargs["response_format"] == _JSON_SCHEMA_RESPONSE_FORMAT
+
+    @patch("ocr_bench.backends.InferenceClient")
+    @pytest.mark.parametrize("status_code", [400, 422])
+    def test_page_specific_4xx_fallback_does_not_disable_json_schema(
+        self, mock_client_cls, status_code
+    ):
+        """A per-page context-length 400/422 where json_object fits must not poison the cache."""
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+
+        class _PageError(Exception):
+            def __init__(self, code: int, msg: str):
+                super().__init__(msg)
+                self.status_code = code
+
+        ok_resp = MagicMock()
+        ok_resp.choices = [MagicMock()]
+        ok_resp.choices[0].message.content = '{"winner": "A", "reason": "ok"}'
+        ok_resp.choices[0].finish_reason = "stop"
+
+        mock_client.chat_completion.side_effect = [
+            _PageError(status_code, "maximum context length exceeded: too many tokens"),
+            ok_resp,
+            ok_resp,
+        ]
+
+        judge = InferenceProviderJudge(model="test-model")
+        judge.client = mock_client
+        results = judge.judge([_make_comparison(0), _make_comparison(1)])
+        assert [r["winner"] for r in results] == ["A", "A"]
+        assert judge._use_json_schema is True
+        formats = [
+            call.kwargs["response_format"] for call in mock_client.chat_completion.call_args_list
+        ]
+        assert formats == [
+            _JSON_SCHEMA_RESPONSE_FORMAT,
+            _JSON_OBJECT_RESPONSE_FORMAT,
+            _JSON_SCHEMA_RESPONSE_FORMAT,
+        ]
+
+    @patch("ocr_bench.backends.InferenceClient")
+    def test_fallback_and_failure_logs_do_not_echo_error_body(self, mock_client_cls):
+        """Provider 400/422 bodies can echo private OCR text and must not reach warning logs."""
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+        secret = "PRIVATE_OCR_SECRET_MARKER_991"
+
+        class _LeakyError(Exception):
+            status_code = 422
+
+        ok_resp = MagicMock()
+        ok_resp.choices = [MagicMock()]
+        ok_resp.choices[0].message.content = '{"winner": "A", "reason": "ok"}'
+        ok_resp.choices[0].finish_reason = "stop"
+
+        mock_client.chat_completion.side_effect = [
+            _LeakyError(f"validation error echoing {secret}"),
+            ok_resp,
+            _LeakyError(f"second failure echoing {secret}"),
+        ]
+
+        judge = InferenceProviderJudge(model="test-model")
+        judge.client = mock_client
+        with patch("ocr_bench.backends.logger") as mock_logger:
+            results = judge.judge([_make_comparison(0), _make_comparison(1)])
+        assert results[0]["winner"] == "A"
+        assert results[1] == {}
+        for call in mock_logger.warning.call_args_list:
+            assert secret not in repr(call)
+
+    @patch("ocr_bench.backends.InferenceClient")
+    def test_deeply_nested_json_triggers_parse_retry_and_preserves_length_marker(
+        self, mock_client_cls
+    ):
+        """RecursionError in parse_judge_output must be treated as an ordinary parse failure."""
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+
+        nested_stop = MagicMock()
+        nested_stop.choices = [MagicMock()]
+        nested_stop.choices[0].message.content = "[" * 3000
+        nested_stop.choices[0].finish_reason = "stop"
+
+        good_resp = MagicMock()
+        good_resp.choices = [MagicMock()]
+        good_resp.choices[0].message.content = '{"winner": "B", "reason": "ok"}'
+        good_resp.choices[0].finish_reason = "stop"
+
+        nested_len = MagicMock()
+        nested_len.choices = [MagicMock()]
+        nested_len.choices[0].message.content = "[" * 3000
+        nested_len.choices[0].finish_reason = "length"
+
+        mock_client.chat_completion.side_effect = [nested_stop, good_resp, nested_len]
+
+        judge = InferenceProviderJudge(model="test-model")
+        judge.client = mock_client
+        results = judge.judge([_make_comparison(0), _make_comparison(1)])
+        assert results[0]["winner"] == "B"
+        assert results[1] == {"finish_reason": "length"}
+        assert mock_client.chat_completion.call_count == 3
