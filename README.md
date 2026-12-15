@@ -25,7 +25,7 @@ The two published example boards, as ELO with page-level bootstrap 95% confidenc
 
 On Britannica, NuExtract3 is ahead of every other model. Below it, GLM-OCR and LightOnOCR-2 overlap each other and are ahead of the rest. FireRed-OCR and dots.ocr overlap each other and are ahead of DeepSeek-OCR. On BPL, dots.ocr is ahead of GLM-OCR and DeepSeek-OCR, and LightOnOCR-2 overlaps all three. So dots.ocr is in the lower half on Britannica and has the highest rating on BPL, where only LightOnOCR-2 overlaps it. Two collections cannot show which model suits which document type, but they show that the order can change. For your own boards, judging more pages gathers more evidence, and human votes in the viewer cross-check the judge on the overlapping pairs; neither guarantees separation.
 
-Both boards were judged with ocr-bench 0.0.5, the default judge and criteria, and `--max-ocr-text-len 8000`, because most Britannica pages are longer than the 2,500-character default. 21 of the 300 Britannica outputs are still longer than 8,000 characters; 20 of them are repetition loops, and the judge sees their first 8,000 characters. On BPL, 17 of the 50 cards had no output of 20 or more characters from any model, and the source dataset has no text for them, so they look blank. They were not judged.
+Both boards were judged with ocr-bench 0.0.5, the default judge and criteria, and `--max-ocr-text-len 8000`, because most Britannica pages are longer than the 2,500-character default at the time (since raised to 8,000). 21 of the 300 Britannica outputs are still longer than 8,000 characters; 20 of them are repetition loops, and the judge sees their first 8,000 characters. On BPL, 17 of the 50 cards had no output of 20 or more characters from any model, and the source dataset has no text for them, so they look blank. They were not judged.
 
 \* From a re-run of dots.ocr. Its first Britannica run produced only `[OCR ERROR]` placeholders; current versions exclude such outputs and mark the run as failed.
 
@@ -83,7 +83,7 @@ ocr-bench bench <input-dataset> <output-repo> --max-samples 50
 
 With `--screen` and 3 or more models, `audit` also compares each model's output with the other models' outputs on the same page. It counts repetition loops and counting loops (`- 1`, `- 2`, `- 3`, …), outputs more than 5× the others' length, text on pages that most models leave blank, and empty output on pages where most models have text. It gives each model a peer-agreement score, and suggests a text cap that fits at least 95% of outputs that no check flagged. The screen can show weak models before the judge run. Its findings are leads, not verdicts: one model can be right where the others are wrong, and peer agreement is not a ranking. For example, a real list of 50 or more numbered entries with the same text in each (`1 Ditto`, `2 Ditto`, …) also counts as a counting loop; `--json` lists those rows under `loop.counting_rows`. `--json` prints the report for scripts and agents, with the thresholds and the flagged rows.
 
-**`ocr-bench judge`** runs pairwise comparisons using a VLM judge (default: [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) via HF Inference Providers; pass `--model` or set `OCR_BENCH_JUDGE` to pin a provider such as `deepinfra:Qwen/Qwen3.8-27B`, use another model, or point at an HF Jobs / Inference Endpoint URL). Boards judged with an earlier default resume only with that judge passed explicitly; the error message names it. For each document, the judge sees the original image and two OCR outputs (anonymised as A/B) and picks the better transcription. Results are fit to a [Bradley-Terry model](https://en.wikipedia.org/wiki/Bradley%E2%80%93Terry_model) to produce ELO ratings with page-level bootstrap 95% confidence intervals. Comparisons run in balanced five-page batches over a seeded random order, and adaptive stopping halts early when rankings are statistically resolved (pass `--no-adaptive` to judge the whole sample).
+**`ocr-bench judge`** runs pairwise comparisons using a VLM judge (default: [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) via HF Inference Providers; pass `--model` or set `OCR_BENCH_JUDGE` to pin a provider such as `deepinfra:Qwen/Qwen3.8-27B`, use another model, or point at an HF Jobs / Inference Endpoint URL). Boards judged with an earlier default resume only with that judge passed explicitly; the error message names it. For each document, the judge sees the original image (capped at 1,536 px on the longer side by default via `--judge-image-dim`) and two OCR outputs wrapped in `<output_a>` / `<output_b>` XML tags (anonymised as A/B, capped at 8,000 characters each by default via `--max-ocr-text-len`), inspects the image directly to verify faithfulness, and returns a JSON verdict with `"reason"` before `"winner"`. Results are fit to a [Bradley-Terry model](https://en.wikipedia.org/wiki/Bradley%E2%80%93Terry_model) to produce ELO ratings with page-level bootstrap 95% confidence intervals. Comparisons run in balanced five-page batches over a seeded random order, and adaptive stopping halts early when rankings are statistically resolved (pass `--no-adaptive` to judge the whole sample).
 
 To avoid wasting judge calls on uninformative pairs, the judge skips comparisons where **both** outputs are shorter than `--min-chars` (default 20 — neither model produced meaningful text), and scores **identical** outputs as an automatic tie without calling the judge. Pass `--min-chars 0` to disable the length filter.
 
@@ -100,10 +100,13 @@ Before judging, `judge` and `bench` warn when `--max-ocr-text-len` truncates mor
 >
 > New comparisons and checkpoints record a fingerprint of the selected source
 > rows/images, OCR contents, resolved model and original output column, judge
-> configuration, and text/image preprocessing settings. Resuming with changed
-> inputs stops before reusing verdicts and requires `--full-rejudge` or a new
-> results repository. Unchanged pairs can still resume when adding a new model,
-> including after an interrupted run that published only a comparisons checkpoint.
+> configuration, and text/image preprocessing settings (`PREPROCESSING_VERSION = 3`
+> for the XML-delimited image-verification prompts and 8,000-char / 1,536-px
+> defaults). Resuming with changed inputs — or from results repos written before
+> `PREPROCESSING_VERSION = 3` — stops before reusing verdicts and requires
+> `--full-rejudge` or a new results repository. Unchanged pairs can still resume
+> when adding a new model, including after an interrupted run that published only
+> a comparisons checkpoint.
 
 **`ocr-bench view`** serves a local web viewer with a leaderboard, comparison browser, and human validation. Vote on comparisons to cross-check the automated judge with human judgement.
 

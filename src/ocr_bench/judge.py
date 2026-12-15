@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import io
 import json
 import logging
@@ -104,16 +105,21 @@ _DEFAULT_PROMPT = """\
 You are an expert OCR quality evaluator. You are given a document image and \
 TWO OCR outputs (A and B) extracted from that same image.
 
-Compare them and decide which extraction is better overall.
+Inspect the image directly to verify both outputs against what is actually printed \
+or written on the page. Do not assume that more fluent, cleaner, or modernized text \
+is better — check numbers, spellings, abbreviations, and completeness against the \
+image before deciding which extraction is better overall.
 
 Evaluation criteria (in priority order):
 
-1. Faithfulness: The output must ONLY contain text actually visible in the document. \
+1. Faithfulness: The output must ONLY contain text actually visible in the document, \
+preserving visible words, spellings, abbreviations, and numbers as printed or written. \
 Hallucinating text that is not in the image (garbled strings, repeated tokens, \
-nonsensical output) is the most serious error. Added commentary or notes \
-(e.g. "it appears the text says...") is also an error, but less severe than \
-hallucination. If a page is blank or has minimal text, saying so is acceptable — \
-fabricating content is always worse.
+nonsensical output) is the most serious error. Silently rewriting, modernizing, or \
+altering visible words, abbreviations, or numbers is also a faithfulness error. Added \
+commentary or notes (e.g. "it appears the text says...") is also an error, but less \
+severe than hallucination. If a page is blank or has minimal text, saying so is \
+acceptable — fabricating content is always worse.
 
 2. Completeness: ALL visible text must be captured — headers, footers, marginalia, \
 stamps, handwritten notes. Missing any section of text is a significant penalty.
@@ -132,33 +138,39 @@ If both outputs capture the same text with similar accuracy, respond with "tie".
 Only pick a winner when there is a clear quality difference.
 
 Output A:
----
+<output_a>
 {ocr_text_a}
----
+</output_a>
 
 Output B:
----
+<output_b>
 {ocr_text_b}
----
+</output_b>
 
 Respond with JSON only (no markdown fences, no extra text):
-{{"winner": "A", "reason": "brief explanation"}}
-Use "A", "B", or "tie" for the winner field."""
+{{"reason": "brief image-grounded explanation", "winner": "A"}}
+In "reason", cite concrete visual differences verified against the image before \
+stating the verdict. Use "A", "B", or "tie" for the winner field."""
 
 _TABLE_FIDELITY_PROMPT = """\
 You are an expert OCR quality evaluator. You are given a document image and \
 TWO OCR outputs (A and B) extracted from that same image.
 
-Compare them and decide which extraction is better overall.
+Inspect the image directly to verify both outputs against what is actually printed \
+or written on the page. Do not assume that more fluent, cleaner, or modernized text \
+is better — check numbers, spellings, abbreviations, and completeness against the \
+image before deciding which extraction is better overall.
 
 Evaluation criteria (in priority order):
 
-1. Faithfulness: The output must ONLY contain text actually visible in the document. \
+1. Faithfulness: The output must ONLY contain text actually visible in the document, \
+preserving visible words, spellings, abbreviations, and numbers as printed or written. \
 Hallucinating text that is not in the image (garbled strings, repeated tokens, \
-nonsensical output) is the most serious error. Added commentary or notes \
-(e.g. "it appears the text says...") is also an error, but less severe than \
-hallucination. If a page is blank or has minimal text, saying so is acceptable — \
-fabricating content is always worse.
+nonsensical output) is the most serious error. Silently rewriting, modernizing, or \
+altering visible words, abbreviations, or numbers is also a faithfulness error. Added \
+commentary or notes (e.g. "it appears the text says...") is also an error, but less \
+severe than hallucination. If a page is blank or has minimal text, saying so is \
+acceptable — fabricating content is always worse.
 
 2. Completeness: ALL visible text must be captured — headers, footers, marginalia, \
 stamps, handwritten notes. Missing any section of text is a significant penalty.
@@ -185,18 +197,19 @@ same table structure — with similar accuracy, respond with "tie". Only pick a 
 winner when there is a clear quality difference.
 
 Output A:
----
+<output_a>
 {ocr_text_a}
----
+</output_a>
 
 Output B:
----
+<output_b>
 {ocr_text_b}
----
+</output_b>
 
 Respond with JSON only (no markdown fences, no extra text):
-{{"winner": "A", "reason": "brief explanation"}}
-Use "A", "B", or "tie" for the winner field."""
+{{"reason": "brief image-grounded explanation", "winner": "A"}}
+In "reason", cite concrete visual differences verified against the image before \
+stating the verdict. Use "A", "B", or "tie" for the winner field."""
 
 # "body-text" is the default prompt with criterion 2 changed: the main text,
 # headings, footnotes and captions must be complete, and page furniture
@@ -263,18 +276,18 @@ def validate_prompt_template(template: str) -> None:
 JUDGE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "winner": {"type": "string", "enum": ["A", "B", "tie"]},
         "reason": {"type": "string"},
+        "winner": {"type": "string", "enum": ["A", "B", "tie"]},
     },
-    "required": ["winner", "reason"],
+    "required": ["reason", "winner"],
     "additionalProperties": False,
 }
 
 # Max characters of OCR text to include per output in the prompt.
-MAX_OCR_TEXT_LENGTH = 2500
+MAX_OCR_TEXT_LENGTH = 8000
 
 # Max image dimension (longer side) before resizing.
-MAX_IMAGE_DIM = 1024
+MAX_IMAGE_DIM = 1536
 
 # Default minimum stripped-text length for a pair to be worth judging. A pair
 # where BOTH outputs fall below this is skipped — neither model produced
@@ -439,15 +452,91 @@ _ROW_RESET_TAGS = frozenset({"tr", "table", "thead", "tbody", "tfoot"})
 # Tags whose *content* is not visible document text — stripped in matched pairs
 # before parsing, then any stray unclosed/unmatched tag is stripped too so
 # HTMLParser never enters CDATA mode on a hallucinated <style>/<script>.
+# Uses a single forward-only O(n) scan (quote-aware for openers, exact ASCII
+# tag terminators for openers/closers) so uncapped OCR repetition loops cannot
+# trigger quadratic backtracking.
 _SKIP_CONTENT_TAGS = frozenset({"script", "style", "template"})
-_SKIP_BLOCK_RE = re.compile(
-    r"<(script|style|template)\b[^>]*>.*?</\1\s*>",
-    re.IGNORECASE | re.DOTALL,
+_SKIP_TAG_HEAD_RE = re.compile(
+    r"<(/?)(script|style|template)(?=[\s/>])",
+    re.IGNORECASE | re.ASCII,
 )
-_STRAY_SKIP_TAG_RE = re.compile(
-    r"</?(?:script|style|template)\b[^>]*>",
-    re.IGNORECASE,
-)
+_SKIP_CLOSE_END_RE = re.compile(r"\s*>")
+
+
+def _find_tag_end(text: str, start: int) -> int:
+    """Return index right after the closing ``>`` of a tag, quote-aware, or ``-1``."""
+    quote = ""
+    first_gt = -1
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+            elif ch == ">" and first_gt == -1:
+                first_gt = i + 1
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch == ">":
+            return i + 1
+        i += 1
+    return first_gt
+
+
+def _strip_skip_blocks(text: str) -> str:
+    """Strip matched <script>/<style>/<template> blocks and stray tags in O(n) time."""
+    tokens: list[tuple[bool, str, int, int]] = []
+    pos = 0
+    while True:
+        m = _SKIP_TAG_HEAD_RE.search(text, pos)
+        if m is None:
+            break
+        is_close = bool(m.group(1))
+        tag = m.group(2).lower()
+        if is_close:
+            end_m = _SKIP_CLOSE_END_RE.match(text, m.end())
+            if end_m is None:
+                pos = m.end()
+                continue
+            end = end_m.end()
+        else:
+            end = _find_tag_end(text, m.end())
+            if end == -1:
+                # No '>' anywhere in the remainder: no complete skip tag can follow.
+                break
+        tokens.append((is_close, tag, m.start(), end))
+        pos = end
+
+    if not tokens:
+        return text
+
+    stacks: dict[str, list[tuple[int, int]]] = {"script": [], "style": [], "template": []}
+    remove: list[tuple[int, int]] = []
+    for is_close, tag, start, end in tokens:
+        if not is_close:
+            stacks[tag].append((start, end))
+        elif stacks[tag]:
+            open_start, _ = stacks[tag].pop()
+            remove.append((open_start, end))
+        else:
+            # Stray closing tag: strip only the tag itself.
+            remove.append((start, end))
+    for unmatched in stacks.values():
+        # Stray unclosed opening tags: strip only each tag, keeping text after it.
+        remove.extend(unmatched)
+
+    remove.sort()
+    parts: list[str] = []
+    cursor = 0
+    for start, end in remove:
+        if start > cursor:
+            parts.append(text[cursor:start])
+        if end > cursor:
+            cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
+
 
 # Escape single-letter math inequalities (e.g. "0<p < 1", "x<b + c",
 # "x<b and y>z") before feeding mixed math+HTML text into HTMLParser. A genuine
@@ -514,6 +603,11 @@ class _JudgeTextExtractor(HTMLParser):
             self._parts.append("\n")
         elif tag in _BLOCK_TAGS:
             self._parts.append(" " if self._in_cell else "\n")
+
+    def set_cdata_mode(self, elem: str, *, escapable: bool = False) -> None:
+        # Matched <script>/<style>/<template> blocks are stripped before parsing;
+        # never enter CDATA mode on a stray or malformed opener.
+        return
 
     def handle_starttag(self, tag: str, attrs: Any) -> None:
         if tag in _SKIP_CONTENT_TAGS:
@@ -594,12 +688,21 @@ def normalize_for_judge(text: str) -> str:
             )
         if not text or not _KNOWN_TAG_RE.search(text):
             return text
-        cleaned = _SKIP_BLOCK_RE.sub("", text)
-        cleaned = _STRAY_SKIP_TAG_RE.sub("", cleaned)
+        cleaned = _strip_skip_blocks(text)
         cleaned = _SINGLE_LETTER_MATH_LT_RE.sub(r"&lt;\1", cleaned)
         parser = _JudgeTextExtractor()
-        parser.feed(cleaned)
-        parser.close()
+        # Any suffix after the last '>' has no complete HTML tags; bypass
+        # HTMLParser on it so repeated unclosed start tags ("<script " * 5000)
+        # cannot trigger quadratic scanning in stdlib HTMLParser.
+        last_gt = cleaned.rfind(">")
+        if last_gt == -1:
+            parser.handle_data(html.unescape(cleaned))
+        else:
+            parser.feed(cleaned[: last_gt + 1])
+            parser.close()
+            tail = cleaned[last_gt + 1 :]
+            if tail:
+                parser.handle_data(html.unescape(tail))
         return parser.get_text()
     except Exception:
         # HTMLParser is lenient, but guarantee we never raise on garbage in.
@@ -624,6 +727,23 @@ def _truncation_note(label: str) -> str:
 # output blocks and keeps the JSON instruction last, without editing the
 # (byte-stable) prompt constant.
 _JSON_INSTRUCTION_ANCHOR = "Respond with JSON only (no markdown fences"
+
+# Escape literal opening/closing/unclosed delimiter tags inside OCR text so
+# hostile or unusual document content cannot break out of or spoof
+# <output_a>/<output_b>. Uses non-overlapping whitespace groups (<\s*(?:/\s*)?)
+# and [^<>]* to stay strictly linear even on whitespace-padded OCR strings.
+_XML_DELIM_RE = re.compile(
+    r"<\s*(?:/\s*)?output_[ab](?=[\s/<>]|$)[^<>]*>?",
+    re.IGNORECASE,
+)
+
+
+def _escape_xml_delimiters(text: str) -> str:
+    """Escape literal ``<output_a>`` / ``</output_a>`` / ``<output_b>`` / ``</output_b>`` tags."""
+    return _XML_DELIM_RE.sub(
+        lambda m: m.group(0).replace("<", "&lt;").replace(">", "&gt;"),
+        text,
+    )
 
 
 def _apply_cap(text: str, max_len: int) -> tuple[str, bool]:
@@ -780,8 +900,14 @@ def build_prompt(
 
     ``prompt_template`` supplies the judge rubric. When ``normalize`` is true,
     HTML is flattened before the character cap so markup verbosity cannot consume
-    the content budget. Truncation is disclosed in harness voice outside the OCR
-    output text. Returned truncation flags always refer to the original A/B order.
+    the content budget. When the template wraps outputs in ``<output_a>`` /
+    ``<output_b>`` XML tags, literal opening, closing, malformed, and unclosed
+    delimiter tags inside capped OCR text are escaped right before substitution
+    so document text (including any prefix exposed by a cap cut) cannot break
+    out of the XML output blocks while truncation stats stay aligned with
+    ``audit`` / ``screen``. Truncation is disclosed in harness voice outside
+    the OCR output text. Returned truncation flags always refer to the original
+    A/B order.
     """
     norm_a = normalize_for_judge(text_a) if normalize else text_a
     norm_b = normalize_for_judge(text_b) if normalize else text_b
@@ -810,6 +936,9 @@ def build_prompt(
             # appending still keeps the harness note outside both OCR values.
             template = f"{template.rstrip()}\n\n{note_block.rstrip()}"
 
+    if _XML_DELIM_RE.search(prompt_template):
+        a = _escape_xml_delimiters(a)
+        b = _escape_xml_delimiters(b)
     prompt = template.format(ocr_text_a=a, ocr_text_b=b)
     return prompt, swapped, trunc_a, trunc_b
 
@@ -1185,21 +1314,21 @@ def parse_judge_output(text: str) -> dict[str, str]:
         cleaned = _BARE_END_THINK_RE.sub("", cleaned)
         cleaned = _UNCLOSED_THINK_RE.sub("", cleaned).strip()
     if not cleaned:
-        logger.warning("Failed to parse judge output: %s", text[:200])
+        logger.warning("Failed to parse judge output (empty after cleanup, len=%d)", len(text))
         return {}
     result = _extract_json_dict(cleaned)
     if result is None:
-        logger.warning("Failed to parse judge output: %s", cleaned[:200])
+        logger.warning("Failed to parse judge output (no JSON object found, len=%d)", len(cleaned))
         return {}
     winner = result.get("winner")
     if not isinstance(winner, str):
-        logger.warning("Judge output has non-string winner: %s", cleaned[:200])
+        logger.warning("Judge output has non-string winner (type=%s)", type(winner).__name__)
         return {}
     winner = winner.upper().strip()
     if winner == "TIE":
         winner = "tie"
     if winner not in ("A", "B", "tie"):
-        logger.warning("Judge output has invalid winner: %s", cleaned[:200])
+        logger.warning("Judge output has invalid winner (len=%d)", len(winner))
         return {}
     reason = result.get("reason", "")
     if not isinstance(reason, str):
