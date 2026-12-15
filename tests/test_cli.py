@@ -48,6 +48,18 @@ class TestBuildParser:
         assert args.max_ocr_text_len == 2500
         assert args.judge_image_dim == 1024
         assert args.judge_text_mode == "normalized"
+        assert args.reasoning_effort is None
+
+    @pytest.mark.parametrize("effort", ["none", "low", "medium", "high", "xhigh"])
+    def test_judge_reasoning_effort_choices(self, effort):
+        parser = build_parser()
+        args = parser.parse_args(["judge", "user/dataset", "--reasoning-effort", effort])
+        assert args.reasoning_effort == effort
+
+    def test_judge_reasoning_effort_rejects_unknown(self):
+        parser = build_parser()
+        with pytest.raises(SystemExit):
+            parser.parse_args(["judge", "user/dataset", "--reasoning-effort", "invalid"])
 
     @pytest.mark.parametrize(
         "flag", ["--max-ocr-text-len", "--judge-image-dim", "--max-samples", "--max-tokens"]
@@ -85,6 +97,15 @@ class TestBuildParser:
         assert args.judge_text_mode == "normalized"
         args = parser.parse_args(["bench", "user/imgs", "user/out", "--judge-text-mode", "raw"])
         assert args.judge_text_mode == "raw"
+
+    def test_bench_reasoning_effort(self):
+        parser = build_parser()
+        args = parser.parse_args(["bench", "user/imgs", "user/out"])
+        assert args.reasoning_effort is None
+        args = parser.parse_args(["bench", "user/imgs", "user/out", "--reasoning-effort", "low"])
+        assert args.reasoning_effort == "low"
+        with pytest.raises(SystemExit):
+            parser.parse_args(["bench", "user/imgs", "user/out", "--reasoning-effort", "invalid"])
 
     def test_multiple_models(self):
         parser = build_parser()
@@ -1048,6 +1069,19 @@ class TestCmdBench:
         judge_a = calls[1][1]
         assert judge_a.criteria == "table-fidelity"
 
+    def test_threads_reasoning_effort_to_judge(self, monkeypatch):
+        calls = self._patch(monkeypatch)
+        cli.cmd_bench(build_parser().parse_args(["bench", "user/imgs", "user/out"]))
+        assert calls[1][1].reasoning_effort is None
+
+        calls = self._patch(monkeypatch)
+        cli.cmd_bench(
+            build_parser().parse_args(
+                ["bench", "user/imgs", "user/out", "--reasoning-effort", "low"]
+            )
+        )
+        assert calls[1][1].reasoning_effort == "low"
+
     def test_criteria_defaults_to_default_in_judge(self, monkeypatch):
         # Neither flag given → bench forwards nothing → the judge phase applies
         # its own default (criteria=None sentinel, resolved to 'default').
@@ -1388,3 +1422,160 @@ class TestJudgeSelectsPrConfigs:
         )
         assert "only" not in seen  # no PR discovery
         assert seen["revisions"] == {}
+
+
+class TestCmdJudgeHardeningTelemetry:
+    """Tests for --reasoning-effort wiring, finish_reason tracking, and per-model failures."""
+
+    def _make_dataset(self, n: int = 3):
+        from datasets import Dataset
+        from PIL import Image
+
+        ds = Dataset.from_dict(
+            {
+                "image": [Image.new("RGB", (20, 20)) for _ in range(n)],
+                "col_a": [f"Page {i} model A transcription text long enough" for i in range(n)],
+                "col_b": [f"Page {i} model B transcription text long enough" for i in range(n)],
+                "col_c": [f"Page {i} model C transcription text long enough" for i in range(n)],
+            }
+        )
+        ocr_columns = {"col_a": "ModelA", "col_b": "ModelB", "col_c": "ModelC"}
+        return ds, ocr_columns
+
+    def test_reasoning_effort_threaded_and_failures_recorded_in_metadata(self, monkeypatch, capsys):
+        from ocr_bench.backends import JudgeBackend
+
+        class _PartialFailJudge(JudgeBackend):
+            name = "partial-judge"
+
+            def _call_single(self, comp: Comparison) -> dict[str, str]:
+                # Every comparison involving ModelC truncates and fails to parse.
+                if "ModelC" in (comp.model_a, comp.model_b):
+                    return {"finish_reason": "length"}
+                return {"winner": "A", "reason": "ok", "finish_reason": "stop"}
+
+        ds, ocr_columns = self._make_dataset(n=2)
+        seen_parse_kwargs: list[dict] = []
+
+        def fake_parse(spec, **kwargs):
+            seen_parse_kwargs.append({"spec": spec, **kwargs})
+            return _PartialFailJudge()
+
+        published: list = []
+
+        def fake_publish(repo, board, metadata, **kwargs):
+            published.append(metadata)
+
+        monkeypatch.setattr(cli, "load_flat_dataset", lambda *a, **k: (ds, ocr_columns))
+        monkeypatch.setattr(cli, "parse_judge_spec", fake_parse)
+        monkeypatch.setattr(cli, "load_existing_comparisons", lambda *a, **k: [])
+        monkeypatch.setattr(cli, "load_existing_metadata", lambda *a, **k: [])
+        monkeypatch.setattr(cli, "publish_results", fake_publish)
+        monkeypatch.setattr(cli, "_refresh_viewer_space", lambda *a, **k: None)
+
+        args = build_parser().parse_args(
+            [
+                "judge",
+                "user/ds",
+                "--columns",
+                "col_a",
+                "col_b",
+                "col_c",
+                "--save-results",
+                "user/ds-results",
+                "--no-adaptive",
+                "--checkpoint-every",
+                "0",
+                "--reasoning-effort",
+                "low",
+            ]
+        )
+        cli.cmd_judge(args)
+
+        assert seen_parse_kwargs[0]["reasoning_effort"] == "low"
+        assert len(published) == 1
+        meta = published[0]
+        assert meta.reasoning_effort == "low"
+        # 2 pages * 3 pairs = 6 comparisons; 4 involve ModelC and fail truncated.
+        assert meta.judge_truncated_calls == 4
+        assert meta.judge_failures_by_model == {"ModelA": 2, "ModelB": 2, "ModelC": 4}
+
+        out = " ".join(capsys.readouterr().out.split())
+        assert "4 judge call(s) were truncated" in out
+        assert "4/6 comparison(s) returned no valid judge verdict" in out
+        assert "ModelC: 4" in out
+
+    def test_truncation_warning_printed_before_all_failed_abort(self, monkeypatch, capsys):
+        from ocr_bench.backends import JudgeBackend
+
+        class _AlwaysTruncatedJudge(JudgeBackend):
+            name = "trunc-judge"
+
+            def _call_single(self, comp: Comparison) -> dict[str, str]:
+                return {"finish_reason": "length"}
+
+        ds, ocr_columns = self._make_dataset(n=1)
+        ocr_two = {"col_a": "ModelA", "col_b": "ModelB"}
+        monkeypatch.setattr(cli, "load_flat_dataset", lambda *a, **k: (ds, ocr_two))
+        monkeypatch.setattr(cli, "parse_judge_spec", lambda *a, **k: _AlwaysTruncatedJudge())
+
+        args = build_parser().parse_args(
+            ["judge", "user/ds", "--columns", "col_a", "col_b", "--no-publish", "--no-adaptive"]
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            cli.cmd_judge(args)
+        assert exc_info.value.code == 1
+        out = " ".join(capsys.readouterr().out.split())
+        assert "1 judge call(s) were truncated" in out
+        assert "ModelA: 1" in out
+        assert "0/1 judge calls returned a valid verdict" in out
+
+    def test_jury_counts_truncated_call_even_when_other_judge_succeeds(self, monkeypatch):
+        from ocr_bench.backends import JudgeBackend
+
+        class _TruncJudge(JudgeBackend):
+            name = "j1"
+
+            def _call_single(self, comp: Comparison) -> dict[str, str]:
+                return {"finish_reason": "length"}
+
+        class _OkJudge(JudgeBackend):
+            name = "j2"
+
+            def _call_single(self, comp: Comparison) -> dict[str, str]:
+                return {"winner": "A", "reason": "ok", "finish_reason": "stop"}
+
+        ds, _ = self._make_dataset(n=2)
+        ocr_two = {"col_a": "ModelA", "col_b": "ModelB"}
+        judges_iter = iter([_TruncJudge(), _OkJudge()])
+        published: list = []
+
+        monkeypatch.setattr(cli, "load_flat_dataset", lambda *a, **k: (ds, ocr_two))
+        monkeypatch.setattr(cli, "parse_judge_spec", lambda *a, **k: next(judges_iter))
+        monkeypatch.setattr(cli, "load_existing_comparisons", lambda *a, **k: [])
+        monkeypatch.setattr(cli, "load_existing_metadata", lambda *a, **k: [])
+        monkeypatch.setattr(cli, "publish_results", lambda r, b, m, **k: published.append(m))
+        monkeypatch.setattr(cli, "_refresh_viewer_space", lambda *a, **k: None)
+
+        args = build_parser().parse_args(
+            [
+                "judge",
+                "user/ds",
+                "--columns",
+                "col_a",
+                "col_b",
+                "--model",
+                "org/j1",
+                "--model",
+                "org/j2",
+                "--save-results",
+                "user/ds-results",
+                "--no-adaptive",
+                "--checkpoint-every",
+                "0",
+            ]
+        )
+        cli.cmd_judge(args)
+        assert len(published) == 1
+        assert published[0].judge_truncated_calls == 2
+        assert published[0].judge_failures_by_model == {}
