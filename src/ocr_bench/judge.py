@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import io
 import json
 import logging
@@ -451,50 +452,89 @@ _ROW_RESET_TAGS = frozenset({"tr", "table", "thead", "tbody", "tfoot"})
 # Tags whose *content* is not visible document text — stripped in matched pairs
 # before parsing, then any stray unclosed/unmatched tag is stripped too so
 # HTMLParser never enters CDATA mode on a hallucinated <style>/<script>.
-# Uses a linear O(n) token scan rather than a DOTALL regex so uncapped OCR
-# repetition loops (e.g. "<script>" * 100_000) cannot trigger quadratic backtracking.
+# Uses a single forward-only O(n) scan (quote-aware for openers, exact ASCII
+# tag terminators for openers/closers) so uncapped OCR repetition loops cannot
+# trigger quadratic backtracking.
 _SKIP_CONTENT_TAGS = frozenset({"script", "style", "template"})
-_SKIP_TAG_TOKEN_RE = re.compile(
-    r"<(/?)(script|style|template)\b[^<>]*>",
-    re.IGNORECASE,
+_SKIP_TAG_HEAD_RE = re.compile(
+    r"<(/?)(script|style|template)(?=[\s/>])",
+    re.IGNORECASE | re.ASCII,
 )
+_SKIP_CLOSE_END_RE = re.compile(r"\s*>")
+
+
+def _find_tag_end(text: str, start: int) -> int:
+    """Return index right after the closing ``>`` of a tag, quote-aware, or ``-1``."""
+    quote = ""
+    first_gt = -1
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+            elif ch == ">" and first_gt == -1:
+                first_gt = i + 1
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch == ">":
+            return i + 1
+        i += 1
+    return first_gt
 
 
 def _strip_skip_blocks(text: str) -> str:
     """Strip matched <script>/<style>/<template> blocks and stray tags in O(n) time."""
-    tokens = list(_SKIP_TAG_TOKEN_RE.finditer(text))
+    tokens: list[tuple[bool, str, int, int]] = []
+    pos = 0
+    while True:
+        m = _SKIP_TAG_HEAD_RE.search(text, pos)
+        if m is None:
+            break
+        is_close = bool(m.group(1))
+        tag = m.group(2).lower()
+        if is_close:
+            end_m = _SKIP_CLOSE_END_RE.match(text, m.end())
+            if end_m is None:
+                pos = m.end()
+                continue
+            end = end_m.end()
+        else:
+            end = _find_tag_end(text, m.end())
+            if end == -1:
+                # No '>' anywhere in the remainder: no complete skip tag can follow.
+                break
+        tokens.append((is_close, tag, m.start(), end))
+        pos = end
+
     if not tokens:
         return text
-    closers: dict[str, list[int]] = {"script": [], "style": [], "template": []}
-    for i, m in enumerate(tokens):
-        if m.group(1):
-            closers[m.group(2).lower()].append(i)
-    cursors: dict[str, int] = {"script": 0, "style": 0, "template": 0}
+
+    stacks: dict[str, list[tuple[int, int]]] = {"script": [], "style": [], "template": []}
+    remove: list[tuple[int, int]] = []
+    for is_close, tag, start, end in tokens:
+        if not is_close:
+            stacks[tag].append((start, end))
+        elif stacks[tag]:
+            open_start, _ = stacks[tag].pop()
+            remove.append((open_start, end))
+        else:
+            # Stray closing tag: strip only the tag itself.
+            remove.append((start, end))
+    for unmatched in stacks.values():
+        # Stray unclosed opening tags: strip only each tag, keeping text after it.
+        remove.extend(unmatched)
+
+    remove.sort()
     parts: list[str] = []
-    pos = 0
-    idx = 0
-    while idx < len(tokens):
-        m = tokens[idx]
-        if m.start() < pos:
-            idx += 1
-            continue
-        parts.append(text[pos : m.start()])
-        tag = m.group(2).lower()
-        if not m.group(1):
-            tag_closers = closers[tag]
-            c = cursors[tag]
-            while c < len(tag_closers) and tag_closers[c] <= idx:
-                c += 1
-            cursors[tag] = c
-            if c < len(tag_closers):
-                close_idx = tag_closers[c]
-                pos = tokens[close_idx].end()
-                idx = close_idx + 1
-                continue
-        # Stray closing tag or unclosed opening tag: strip only the tag itself.
-        pos = m.end()
-        idx += 1
-    parts.append(text[pos:])
+    cursor = 0
+    for start, end in remove:
+        if start > cursor:
+            parts.append(text[cursor:start])
+        if end > cursor:
+            cursor = end
+    parts.append(text[cursor:])
     return "".join(parts)
 
 
@@ -563,6 +603,11 @@ class _JudgeTextExtractor(HTMLParser):
             self._parts.append("\n")
         elif tag in _BLOCK_TAGS:
             self._parts.append(" " if self._in_cell else "\n")
+
+    def set_cdata_mode(self, elem: str, *, escapable: bool = False) -> None:
+        # Matched <script>/<style>/<template> blocks are stripped before parsing;
+        # never enter CDATA mode on a stray or malformed opener.
+        return
 
     def handle_starttag(self, tag: str, attrs: Any) -> None:
         if tag in _SKIP_CONTENT_TAGS:
@@ -646,8 +691,18 @@ def normalize_for_judge(text: str) -> str:
         cleaned = _strip_skip_blocks(text)
         cleaned = _SINGLE_LETTER_MATH_LT_RE.sub(r"&lt;\1", cleaned)
         parser = _JudgeTextExtractor()
-        parser.feed(cleaned)
-        parser.close()
+        # Any suffix after the last '>' has no complete HTML tags; bypass
+        # HTMLParser on it so repeated unclosed start tags ("<script " * 5000)
+        # cannot trigger quadratic scanning in stdlib HTMLParser.
+        last_gt = cleaned.rfind(">")
+        if last_gt == -1:
+            parser.handle_data(html.unescape(cleaned))
+        else:
+            parser.feed(cleaned[: last_gt + 1])
+            parser.close()
+            tail = cleaned[last_gt + 1 :]
+            if tail:
+                parser.handle_data(html.unescape(tail))
         return parser.get_text()
     except Exception:
         # HTMLParser is lenient, but guarantee we never raise on garbage in.
@@ -847,16 +902,15 @@ def build_prompt(
     HTML is flattened before the character cap so markup verbosity cannot consume
     the content budget. When the template wraps outputs in ``<output_a>`` /
     ``<output_b>`` XML tags, literal opening, closing, malformed, and unclosed
-    delimiter tags inside OCR text are escaped before capping so document text
-    cannot break out of the XML output blocks or expand past ``max_len``.
-    Truncation is disclosed in harness voice outside the OCR output text.
-    Returned truncation flags always refer to the original A/B order.
+    delimiter tags inside capped OCR text are escaped right before substitution
+    so document text (including any prefix exposed by a cap cut) cannot break
+    out of the XML output blocks while truncation stats stay aligned with
+    ``audit`` / ``screen``. Truncation is disclosed in harness voice outside
+    the OCR output text. Returned truncation flags always refer to the original
+    A/B order.
     """
     norm_a = normalize_for_judge(text_a) if normalize else text_a
     norm_b = normalize_for_judge(text_b) if normalize else text_b
-    if "<output_a>" in prompt_template or "<output_b>" in prompt_template:
-        norm_a = _escape_xml_delimiters(norm_a)
-        norm_b = _escape_xml_delimiters(norm_b)
     a, trunc_a = _apply_cap(norm_a, max_len)
     b, trunc_b = _apply_cap(norm_b, max_len)
     # Map original-order truncation to judge-visible positions for the note.
@@ -882,6 +936,9 @@ def build_prompt(
             # appending still keeps the harness note outside both OCR values.
             template = f"{template.rstrip()}\n\n{note_block.rstrip()}"
 
+    if _XML_DELIM_RE.search(prompt_template):
+        a = _escape_xml_delimiters(a)
+        b = _escape_xml_delimiters(b)
     prompt = template.format(ocr_text_a=a, ocr_text_b=b)
     return prompt, swapped, trunc_a, trunc_b
 
