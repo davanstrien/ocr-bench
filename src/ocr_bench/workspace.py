@@ -342,7 +342,7 @@ def _fields(schema: str, slices: Sequence[str] = ()) -> Row:
     for column in slices:
         if not isinstance(column, str) or not column.strip() or column in fields:
             raise _invalid(schema, f"Invalid or duplicate slice column {column!r}")
-        fields[column] = SCHEMAS["pages"]["slice_columns"]
+        fields[column] = SCHEMAS["pages"]["slice_columns"]["value_field"]
     return fields
 
 

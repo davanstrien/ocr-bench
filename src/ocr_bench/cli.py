@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import os
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -62,16 +63,24 @@ def _coverage(value: str) -> float:
     return threshold
 
 
+_PRIVATE_ARGUMENT = re.compile(
+    r"https?://\S+|hf_[a-z0-9]+|(?:token|api[-_]?key|access[-_]?token|secret|password|sig)=\S+"
+    r"|bearer\s+\S+",
+    re.IGNORECASE,
+)
+
+
 class _ArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
-        # argparse may fail before producing a namespace.
+        # argparse can quote private values before producing a namespace.
+        message = _PRIVATE_ARGUMENT.sub("<redacted>", message)
         if "--json" not in sys.argv[1:]:
             super().error(message)
         argv = [arg for arg in sys.argv[1:] if arg != "--json"]
-        command = argv[0] if argv else "ocr-bench"
+        command = _PRIVATE_ARGUMENT.sub("<redacted>", argv[0]) if argv else "ocr-bench"
         workspace = None
         if command != "schema" and len(argv) > 1 and not argv[1].startswith("-"):
-            workspace = argv[1]
+            workspace = _PRIVATE_ARGUMENT.sub("<redacted>", argv[1])
         emit_json_error(
             command,
             workspace,
@@ -300,8 +309,22 @@ def _workspace_result(
         return data, []
     assert workspace is not None
     path = shlex.quote(args.workspace)
-    if args.command == "init":
-        return workspace.inspect(), [
+    if args.command in ("init", "inspect"):
+        report = workspace.inspect()
+        if report["outputs"]:
+            target = path
+            if len(report["split_counts"]) > 1:
+                target += " --split " + shlex.quote(min(report["split_counts"]))
+            return report, [
+                NextStep(
+                    f"ocr-bench audit {target} --json", "Review coverage for two or more runs"
+                ),
+                NextStep(
+                    f"ocr-bench score {target} --json", "Score against available ground truth"
+                ),
+                NextStep(f"ocr-bench rules {target} --json", "Check hygiene and authored rules"),
+            ]
+        return report, [
             NextStep(
                 f"ocr-bench add-output {path} --run-id <run-id> --model-name <model-name> "
                 "--input <path> --json",
@@ -337,11 +360,7 @@ def _workspace_result(
         return _judge_workspace(args, workspace, messages)
     if args.command == "share":
         return _share_workspace(args, workspace)
-    if args.command in ("audit", "score", "rules"):
-        return _evaluate_workspace(args, workspace, messages)
-    return workspace.inspect(), [
-        NextStep(f"ocr-bench doctor {path} --json", "Check workspace health")
-    ]
+    return _evaluate_workspace(args, workspace, messages)
 
 
 def _eligible_count(data: dict, messages: list[str]) -> int:
@@ -603,3 +622,7 @@ def main() -> None:
         if error.remediation_command:
             emit_human_hints([NextStep(error.remediation_command, error.hint or "Review options")])
     sys.exit(error.exit_code)
+
+
+if __name__ == "__main__":
+    main()

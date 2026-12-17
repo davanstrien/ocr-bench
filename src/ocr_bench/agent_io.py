@@ -364,7 +364,11 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "render_dpi": _field("int64", optional=True),
             "is_blank": _field("bool", optional=True),
         },
-        "slice_columns": _field(nullable=True),
+        "slice_columns": {
+            **_field("list[string]"),
+            "description": "Names of nullable string columns in the pages table.",
+            "value_field": _field(nullable=True),
+        },
         "split_policy": _field(enum=SPLIT_POLICIES),
         "example": {
             "page_id": "p1",
