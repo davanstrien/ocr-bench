@@ -64,8 +64,11 @@ def _coverage(value: str) -> float:
 
 
 _PRIVATE_ARGUMENT = re.compile(
-    r"https?://\S+|hf_[a-z0-9]+|(?:token|api[-_]?key|access[-_]?token|secret|password|sig)=\S+"
-    r"|bearer\s+\S+",
+    r"https?://\S+"
+    r"|(?<!\S)--?(?:api[-_]?key|access[-_]?token|hf[-_]?token|token|secret|password|auth)\s+\S+"
+    r"|[A-Za-z0-9_.-]*(?:token|api[-_]?key|access[-_]?token|secret|password|auth|sig)=\S+"
+    r"|bearer\s+\S+"
+    r"|hf_[a-z0-9]+",
     re.IGNORECASE,
 )
 

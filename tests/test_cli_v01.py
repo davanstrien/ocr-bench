@@ -99,6 +99,7 @@ def test_module_help(module):
     [
         "https://private.host/?api-key=SECRET",
         "hf_SECRET123",
+        "HF_TOKEN=SECRET",
         "token=SECRET",
         "api_key=SECRET",
         "access-token=SECRET",
@@ -117,6 +118,22 @@ def test_argparse_usage_error_redacts_credentials(monkeypatch, capsys, as_json, 
     assert exc.value.code == 2
     out, err = capsys.readouterr()
     assert "SECRET" not in out + err and "private.host" not in out + err
+    assert "<redacted>" in out + err
+    if as_json:
+        assert json.loads(out)["error"]["type"] == "UsageError"
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_argparse_usage_error_redacts_option_value_pairs(monkeypatch, capsys, as_json):
+    argv = ["ocr-bench", "judge", "./ws", "--api-key", "SECRET"]
+    if as_json:
+        argv.append("--json")
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    out, err = capsys.readouterr()
+    assert "SECRET" not in out + err
     assert "<redacted>" in out + err
     if as_json:
         assert json.loads(out)["error"]["type"] == "UsageError"
