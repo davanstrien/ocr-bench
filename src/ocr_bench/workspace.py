@@ -26,6 +26,7 @@ from huggingface_hub import HfApi
 from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError
 from PIL import Image
 
+from ocr_bench._rule_regex import compile_rule_regex
 from ocr_bench.agent_io import (
     COMMITMENT_SCHEME,
     EXIT_RUNTIME_OR_USAGE,
@@ -451,10 +452,8 @@ def _check_rule(row: Row) -> None:
         if len(value) > 500:
             raise _invalid("rules", f"Rule {row['rule_id']!r}: {name} exceeds 500 characters.")
         if params.get("regex"):
-            try:
-                re.compile(value)
-            except (re.error, OverflowError, RecursionError) as exc:
-                raise _invalid("rules", f"Invalid regex in {name}.") from exc
+            flags = 0 if params.get("case_sensitive") else re.IGNORECASE
+            compile_rule_regex(value, flags, row["rule_id"], name)
 
 
 def _validate_rules_input(table: pa.Table, page_ids: set[str]) -> pa.Table:

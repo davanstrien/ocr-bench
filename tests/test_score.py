@@ -8,12 +8,14 @@ import sys
 from pathlib import Path
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from ocr_bench import cli
 from ocr_bench.agent_io import SCHEMAS, WorkspaceError
 from ocr_bench.score import (
     GT_NORMALIZE_VERSION,
+    _long_s_f_count,
     audit_workspace,
     bootstrap_ratio,
     normalize_gt_text,
@@ -280,3 +282,27 @@ def test_score_human_names_not_ellipsized(tmp_path, monkeypatch, capsys):
     out, err = capsys.readouterr()
     assert all(f"model-{name}" in out for name in siblings) and "…" not in out
     assert "Hint:" in err
+
+
+@pytest.mark.parametrize(
+    "gt,ocr,expected",
+    [
+        ("supposed", "fuppofed extra", 1),
+        ("a supposed", "fupposed", 1),
+        ("ſuppoſed", "new fuppofed word", 1),
+        ("soft fast", "foft fast", 1),
+        ("soft fast", "soft sast", 0),
+        ("supposed", "fuppofed fuppofed", 1),
+        ("supposed", "fuppofing", 0),
+    ],
+)
+def test_long_s_f_count_aligns_around_token_insertions_and_deletions(gt, ocr, expected):
+    assert _long_s_f_count(gt.split(), ocr.split()) == expected
+
+
+def test_score_seeded_document_intervals_ignore_parquet_page_order(tmp_path):
+    ws = make_workspace(tmp_path, ["abc"] * 3, docs=["leaf", "book", "book"])
+    add(ws, "abc", "axc", "abc extra")
+    before = score_workspace(ws, n_bootstrap=5)["overall"]
+    pq.write_table(ws.read_pages().take([2, 1, 0]), tmp_path / "pages/metadata.parquet")
+    assert score_workspace(ws, n_bootstrap=5)["overall"] == before

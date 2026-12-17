@@ -162,20 +162,17 @@ def partition_separated_models(
 ) -> SeparatedPartition:
     """Partition once on the observed slice, before removing any opponents."""
     records = {model: {"wins": 0, "losses": 0, "ties": 0} for model in models}
-    for row in results:
-        a, b = row.model_a, row.model_b
-        if a not in records or b not in records:
-            continue
-        if a == b:
-            raise ValueError(f"Self-comparison for model {a!r}")
-        winner = _unswap_winner(row.winner, row.swapped)
-        if winner == "tie":
-            records[a]["ties"] += 1
-            records[b]["ties"] += 1
-        else:
-            win, loss = (a, b) if winner == "A" else (b, a)
-            records[win]["wins"] += 1
-            records[loss]["losses"] += 1
+    in_grid = (r for r in results if r.model_a in records and r.model_b in records)
+    for (_, a, b), by_order in _effective_pair_scores(in_grid).items():
+        for scores in by_order.values():
+            for score in scores:
+                if score == 0.5:
+                    records[a]["ties"] += 1
+                    records[b]["ties"] += 1
+                else:
+                    win, loss = (a, b) if score == 1 else (b, a)
+                    records[win]["wins"] += 1
+                    records[loss]["losses"] += 1
     top, bottom, remaining = [], [], []
     for model, record in records.items():
         if record["wins"] and not (record["losses"] or record["ties"]):
@@ -226,16 +223,22 @@ class Leaderboard:
     # with too few resamples, or with fewer than two models on enough pages.
     rank_range: dict[str, tuple[int, int]] = field(default_factory=dict)
 
+    documents_by_model: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def _bootstrap_counts(self) -> dict[str, int]:
+        return self.documents_by_model or self.pages_by_model
+
     def has_enough_pages_to_resolve(self, model: str) -> bool:
-        """False when a model's interval rests on too few pages to stop on.
+        """False when a model rests on too few independent pages or documents.
 
         Counts are per model, because targeted judging can give one model far
         fewer pages than the rest of the board. Boards with no recorded page
         counts are not gated.
         """
-        if not self.pages_by_model:
+        if not self._bootstrap_counts:
             return True
-        return self.pages_by_model.get(model, 0) >= MIN_PAGES_TO_RESOLVE
+        return self._bootstrap_counts.get(model, 0) >= MIN_PAGES_TO_RESOLVE
 
     @property
     def ranked(self) -> list[tuple[str, float]]:
@@ -374,6 +377,43 @@ def compute_order_bias_diagnostics(
     )
 
 
+def _effective_pair_scores(
+    results: Iterable[ComparisonResult],
+) -> dict[tuple[int, str, str], dict[str, list[float]]]:
+    """Canonical scores for the first model, grouped by page, pair and display order."""
+    pair_order_scores: dict[tuple[int, str, str], dict[str, list[float]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+
+    for r in results:
+        if r.model_a == r.model_b:
+            raise ValueError(f"Self-comparison for model {r.model_a!r}")
+        winner = _unswap_winner(r.winner, r.swapped)
+
+        lo, hi = (r.model_a, r.model_b) if r.model_a <= r.model_b else (r.model_b, r.model_a)
+        if winner == "tie":
+            score_lo = 0.5
+        else:
+            winning_model = r.model_a if winner == "A" else r.model_b
+            score_lo = 1.0 if winning_model == lo else 0.0
+
+        if r.shown_first == "A":
+            order_key = r.model_a
+        elif r.shown_first == "B":
+            order_key = r.model_b
+        else:
+            order_key = ""
+
+        pair_order_scores[(r.sample_idx, lo, hi)][order_key].append(score_lo)
+
+    for by_order in pair_order_scores.values():
+        # If judged orders exist for this pair, ignore any auto-tie ("") bucket
+        # so mixed rows never dilute judged presentation orders into a 3rd bucket.
+        if len(by_order) > 1:
+            by_order.pop("", None)
+    return pair_order_scores
+
+
 def _page_win_matrix(
     page_results: list[ComparisonResult],
 ) -> tuple[dict[tuple[str, str], float], set[str]]:
@@ -390,40 +430,10 @@ def _page_win_matrix(
     weighting each pair to total ``1.0`` ensures both-order judging and juries
     never inflate effective sample size or artificially shrink bootstrap CIs.
     """
-    pair_order_scores: dict[tuple[str, str], dict[str, list[float]]] = defaultdict(
-        lambda: defaultdict(list)
-    )
     models_seen: set[str] = set()
-
-    for r in page_results:
-        if r.model_a == r.model_b:
-            raise ValueError(f"Self-comparison for model {r.model_a!r}")
-        winner = _unswap_winner(r.winner, r.swapped)
-        models_seen.add(r.model_a)
-        models_seen.add(r.model_b)
-
-        lo, hi = (r.model_a, r.model_b) if r.model_a <= r.model_b else (r.model_b, r.model_a)
-        if winner == "tie":
-            score_lo = 0.5
-        else:
-            winning_model = r.model_a if winner == "A" else r.model_b
-            score_lo = 1.0 if winning_model == lo else 0.0
-
-        if r.shown_first == "A":
-            order_key = r.model_a
-        elif r.shown_first == "B":
-            order_key = r.model_b
-        else:
-            order_key = ""
-
-        pair_order_scores[(lo, hi)][order_key].append(score_lo)
-
     win_counts: dict[tuple[str, str], float] = defaultdict(float)
-    for (lo, hi), by_order in pair_order_scores.items():
-        # If judged orders exist for this pair, ignore any auto-tie ("") bucket
-        # so mixed rows never dilute judged presentation orders into a 3rd bucket.
-        if len(by_order) > 1:
-            by_order.pop("", None)
+    for (_, lo, hi), by_order in _effective_pair_scores(page_results).items():
+        models_seen.update((lo, hi))
         order_means = [sum(scores) / len(scores) for scores in by_order.values()]
         mean_lo = sum(order_means) / len(order_means)
         win_counts[(lo, hi)] += mean_lo
@@ -543,6 +553,12 @@ def _log_theta_to_elo(log_theta: dict[str, float], center: float = INITIAL_ELO) 
     return {name: _ELO_SCALE * (lt - mean_lt) + center for name, lt in log_theta.items()}
 
 
+def _document_id(doc_ids: dict[int, str], idx: int) -> str:
+    if idx not in doc_ids:
+        raise ValueError(f"Missing document_id for sample_idx {idx}")
+    return doc_ids[idx]
+
+
 def _bootstrap_replicates(
     results: list[ComparisonResult],
     model_names: list[str],
@@ -558,9 +574,7 @@ def _bootstrap_replicates(
     groups: dict[int | str, list[ComparisonResult]] = defaultdict(list)
     for result in results:
         idx = result.sample_idx
-        if doc_ids is not None and idx not in doc_ids:
-            raise ValueError(f"Missing document_id for sample_idx {idx}")
-        groups[idx if doc_ids is None else doc_ids[idx]].append(result)
+        groups[idx if doc_ids is None else _document_id(doc_ids, idx)].append(result)
     # Build within-page weights *before* summing pages. Redrawing one document
     # must add all its page matrices again, not collapse repeated page IDs.
     entries = [_build_win_matrix(groups[key]) for key in sorted(groups)]
@@ -680,10 +694,10 @@ def _rank_ranges(
     fail the test for that pair (A tests clearly above C and D, C and D test
     clearly above B, and the difference between A and B is still not clear).
 
-    A model on fewer than ``MIN_PAGES_FOR_RANK_RANGE`` pages is not tested
-    against any model, which can only widen the other ranges. There are no
-    ranges when fewer than two models have that many pages (no pair can be
-    tested), or with fewer than ``MIN_REPLICATES_FOR_RANK_RANGE`` replicates.
+    A model on fewer than ``MIN_PAGES_FOR_RANK_RANGE`` bootstrap units (pages
+    or documents) is not tested against any model. There are no ranges when
+    fewer than two models have that many units (no pair can be tested), or
+    with fewer than ``MIN_REPLICATES_FOR_RANK_RANGE`` replicates.
 
     The tests are one per pair at the 95% level, with no correction for the
     number of pairs. The rate at which equally good models are called apart
@@ -721,7 +735,7 @@ def rankings_resolved(board: Leaderboard) -> bool:
     Returns True when the ranking order is statistically resolved — i.e. for
     every pair of adjacent models in the ranking, the higher-ranked model's
     CI lower bound exceeds the lower-ranked model's CI upper bound and both
-    models rest on enough distinct pages.
+    models rest on enough distinct bootstrap units (pages or documents).
     """
     if not board.elo_ci:
         return False
@@ -816,6 +830,12 @@ def compute_elo(
     if results:
         board.pages_by_model = {name: len(pages) for name, pages in pages_seen.items()}
 
+        if doc_ids is not None:
+            board.documents_by_model = {
+                name: len({_document_id(doc_ids, idx) for idx in pages})
+                for name, pages in pages_seen.items()
+            }
+
     # Fit regularized BT log-strengths
     win_counts, _ = _build_win_matrix(results)
     log_theta = _bt_mle(win_counts, model_names)
@@ -827,6 +847,6 @@ def compute_elo(
             results, model_names, n_bootstrap=n_bootstrap, seed=seed, doc_ids=doc_ids
         )
         board.elo_ci = _intervals(replicates, model_names)
-        board.rank_range = _rank_ranges(board.elo, replicates, board.pages_by_model)
+        board.rank_range = _rank_ranges(board.elo, replicates, board._bootstrap_counts)
 
     return board

@@ -23,6 +23,7 @@ from ocr_bench.workspace import Row, Workspace
 GT_NORMALIZE_VERSION = "v1"
 NormalizeMode = Literal["diplomatic", "reading", "raw"]
 _READING = str.maketrans({"ſ": "s", "ﬁ": "fi", "ﬂ": "fl", "ﬀ": "ff", "ﬃ": "ffi", "ﬄ": "ffl"})
+_LONG_S_KEY = str.maketrans({"ſ": "s", "f": "s"})
 _WORD = re.compile(r"[^\W_]+")
 _DIGITS = re.compile(r"\d+")
 
@@ -156,7 +157,7 @@ def bootstrap_ratio(
     if len(totals) == 1:
         rate = ratio(*next(iter(totals.values())))
         return rate, rate
-    values = np.asarray(list(totals.values()), dtype=np.int64)
+    values = np.asarray([totals[doc] for doc in sorted(totals)], dtype=np.int64)
     rng = np.random.default_rng(seed)
     n = len(values)
     rates = []
@@ -176,11 +177,16 @@ def _long_s_f_count(gt: list[str], ocr: list[str]) -> int:
     """Count affected words, not substitutions, allowing token insertions/deletions."""
     if not any("f" in word for word in ocr):
         return 0
+    # Anchor probable substitutions before aligning insertions and deletions.
+    alignment = Levenshtein.editops(
+        [word.translate(_LONG_S_KEY) for word in gt],
+        [word.translate(_LONG_S_KEY) for word in ocr],
+    )
     count = 0
-    for op in Levenshtein.editops(gt, ocr):
-        if op.tag == "replace":
-            source, target = gt[op.src_pos], ocr[op.dest_pos]
-            if len(source) == len(target) and all(
+    for block in alignment.as_matching_blocks():
+        for offset in range(block.size):
+            source, target = gt[block.a + offset], ocr[block.b + offset]
+            if source != target and all(
                 a == b or (a in "sſ" and b == "f") for a, b in zip(source, target, strict=True)
             ):
                 count += 1

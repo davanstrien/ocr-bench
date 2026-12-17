@@ -9,10 +9,12 @@ import unicodedata
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
-from itertools import chain, islice
+from io import StringIO
+from itertools import islice
 from pathlib import Path
 from typing import NamedTuple
 
+from ocr_bench._rule_regex import MAX_REGEX_CHARS, compile_rule_regex
 from ocr_bench.agent_io import SchemaValidationError, WorkspaceError
 from ocr_bench.elo import DEFAULT_FAILURE_POLICY
 from ocr_bench.score import (
@@ -28,7 +30,47 @@ from ocr_bench.score import (
 from ocr_bench.workspace import Row, Workspace
 
 RULES_NORMALIZE_VERSION = "v1"
-_FRONTMATTER = re.compile(r"^---\s*\n.*primary_language:", re.DOTALL)
+_LONG_S_OR_ESCAPE = re.compile(
+    r"(?P<long_s>ſ|\\ſ|\\u017[fF]|\\U0000017[fF]|\\N\{(?i:LATIN SMALL LETTER LONG S)\})|\\."
+)
+
+
+def _has_frontmatter(text: str) -> bool:
+    text = text.lstrip().removeprefix("\ufeff").lstrip()
+    if not text.startswith("---"):
+        return False
+    lines = StringIO(text, newline=None)
+    return lines.readline().rstrip() == "---" and any(
+        line.lstrip().startswith("primary_language:") for line in islice(lines, 39)
+    )
+
+
+def _protect_long_s(
+    text: str, patterns: dict[str, re.Pattern[str]], rule_id: str
+) -> tuple[str, dict[str, re.Pattern[str]]]:
+    """Keep Unicode IGNORECASE for other letters without equating ſ with s."""
+    if "ſ" not in text and not any(
+        m.lastgroup for p in patterns.values() for m in _LONG_S_OR_ESCAPE.finditer(p.pattern)
+    ):
+        return text, patterns
+    used = set(text)
+    for pattern in patterns.values():
+        used.update(pattern.pattern)
+    sentinel = next((chr(i) for i in range(0xE000, 0xF900) if chr(i) not in used), None)
+    if sentinel is None:
+        raise SchemaValidationError(
+            "No unused private-use character for long-s protection.",
+            hint="Use a literal rule, case_sensitive or fold_long_s.",
+        )
+    protected = {}
+    for key, pattern in patterns.items():
+        source = _LONG_S_OR_ESCAPE.sub(lambda m: sentinel if m.lastgroup else m[0], pattern.pattern)
+        protected[key] = (
+            pattern
+            if source == pattern.pattern
+            else compile_rule_regex(source, pattern.flags, rule_id, key)
+        )
+    return text.replace("ſ", sentinel), protected
 
 
 def normalize_for_rule(
@@ -56,25 +98,21 @@ class AuthoredRule:
     rule_type: str
     params: Row
     patterns: dict[str, re.Pattern[str]]
+    rule_id: str
 
     @classmethod
     def from_row(cls, row: Row) -> AuthoredRule:
         """Compile once per validated rule, never casefold regex syntax."""
         params = json.loads(row["params_json"])
         kind = row["rule_type"]
-        rule = cls(row["category"], kind, params, {})
+        rule = cls(row["category"], kind, params, {}, row["rule_id"])
         if kind in ("blank_expect_empty", "length_range"):
             return rule
         for key in ("before", "after") if kind == "order" else ("pattern",):
             pattern = params[key]
             if params.get("regex"):
                 flags = 0 if params.get("case_sensitive") else re.IGNORECASE
-                try:
-                    rule.patterns[key] = re.compile(pattern, flags)
-                except (re.error, OverflowError, RecursionError) as exc:
-                    raise SchemaValidationError(
-                        f"Invalid {key} regex on rule {row['rule_id']!r}."
-                    ) from exc
+                rule.patterns[key] = compile_rule_regex(pattern, flags, row["rule_id"], key)
             else:
                 literal = rule._normalize(pattern)
                 if not literal:
@@ -101,13 +139,22 @@ class AuthoredRule:
             return len(text) <= self.params.get("max_chars", 0)
         if self.rule_type == "length_range":
             return self.params["min_chars"] <= len(text) <= self.params["max_chars"]
+        patterns = self.patterns
+        if self.params.get("regex"):
+            if len(text) > MAX_REGEX_CHARS:
+                raise SchemaValidationError(
+                    f"{context}: regex input exceeds {MAX_REGEX_CHARS} characters.",
+                    hint="Use literal rules or shorten the page; regex checks need the full text.",
+                )
+            if not self.params.get("fold_long_s") and not self.params.get("case_sensitive"):
+                text, patterns = _protect_long_s(text, patterns, self.rule_id)
         if self.rule_type == "order":
-            before = list(islice(self.patterns["before"].finditer(text), 2))
-            after = list(islice(self.patterns["after"].finditer(text), 2))
+            before = list(islice(patterns["before"].finditer(text), 2))
+            after = list(islice(patterns["after"].finditer(text), 2))
             if len(before) > 1 or len(after) > 1:
                 warnings.append(f"{context}: multiple order matches; using first occurrence.")
             return bool(before and after and before[0].start() < after[0].start())
-        pattern = self.patterns["pattern"]
+        pattern = patterns["pattern"]
         if self.rule_type == "max_occurrences":
             return sum(1 for _ in pattern.finditer(text)) <= self.params.get("max_count", 1)
         found = pattern.search(text) is not None
@@ -134,7 +181,7 @@ def check_page(
                 RuleCheck(
                     "hygiene",
                     "hygiene_no_artifact_leak",
-                    valid and ">>UNUSED_" not in raw and not _FRONTMATTER.search(raw),
+                    valid and ">>UNUSED_" not in raw and not _has_frontmatter(raw),
                 ),
             ]
         )
@@ -216,7 +263,7 @@ def evaluate_rules(
             pid: check_page(
                 page,
                 outputs[pid],
-                list(chain(authored.get("*", []), authored.get(pid, []))),
+                authored.get("*", []) + (authored.get(pid, []) if pid != "*" else []),
                 include_hygiene=include_hygiene,
                 warnings=warnings,
                 run=model["output_run_id"],

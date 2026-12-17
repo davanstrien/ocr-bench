@@ -1228,3 +1228,44 @@ def test_document_bootstrap_preserves_each_page_and_draw_multiplicity():
     assert board.elo_ci["a"] == pytest.approx((min(expected), max(expected)))
     with pytest.raises(ValueError, match="sample_idx 1"):
         compute_elo(rows, models, 1, doc_ids={0: "book"})
+
+
+def test_document_bootstrap_resolution_and_ranges_count_documents_not_pages():
+    rows = [ComparisonResult(i, "a", "b", "A") for i in range(20)]
+    one_doc = compute_elo(rows, ["a", "b"], 100, doc_ids=dict.fromkeys(range(20), "book"))
+    assert one_doc.pages_by_model == {"a": 20, "b": 20}
+    assert one_doc.elo_ci["a"][0] > one_doc.elo_ci["b"][1]
+    assert not one_doc.has_enough_pages_to_resolve("a")
+    assert not rankings_resolved(one_doc) and one_doc.rank_range == {}
+    many_docs = compute_elo(rows, ["a", "b"], 100, doc_ids={i: str(i) for i in range(20)})
+    assert rankings_resolved(many_docs) and many_docs.rank_range == {"a": (1, 1), "b": (2, 2)}
+
+
+def test_document_bootstrap_per_model_counts_gate_only_thin_models():
+    rows = [ComparisonResult(i, "a", "b", "A") for i in range(40)]
+    rows.extend(ComparisonResult(i, "b", "rare", "A") for i in range(20))
+    docs = {i: "book" if i < 20 else str(i) for i in range(40)}
+    board = compute_elo(rows, ["a", "b", "rare"], 100, doc_ids=docs)
+    assert board.pages_by_model == {"a": 40, "b": 40, "rare": 20}
+    assert board.has_enough_pages_to_resolve("a") and not board.has_enough_pages_to_resolve("rare")
+    assert board.rank_range["rare"] == (1, 3) and not rankings_resolved(board)
+
+
+def test_partition_separated_models_uses_only_effective_page_pair_votes():
+    rows = [
+        ComparisonResult(0, "a", "b", "tie", agreement="auto"),
+        ComparisonResult(0, "b", "a", "A"),  # legacy vote without order
+        ComparisonResult(0, "a", "b", "A", shown_first="A"),
+        ComparisonResult(0, "b", "a", "A", shown_first="A", swapped=True),
+        ComparisonResult(1, "b", "a", "B"),  # no judged order on this page
+        ComparisonResult(0, "a", "c", "A", agreement="auto"),  # different pair
+    ]
+    wins, _ = _build_win_matrix(rows)
+    assert wins["a", "b"] == 2 and wins["b", "a"] == 0
+    part = partition_separated_models(["a", "b", "c"], iter(rows))
+    assert part.separated_top == ["a"] and part.separated_bottom == ["b", "c"]
+    assert part.observed_records == {
+        "a": {"wins": 4, "losses": 0, "ties": 0},
+        "b": {"wins": 0, "losses": 3, "ties": 0},
+        "c": {"wins": 0, "losses": 1, "ties": 0},
+    }

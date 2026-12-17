@@ -237,3 +237,108 @@ def test_external_rules_override_validate_and_warn(tmp_path, monkeypatch, capsys
     path.write_text("\n".join([json.dumps(external)] * 2))
     with pytest.raises(SchemaValidationError, match="Duplicate rule_id"):
         evaluate_rules(ws, rules_file=path)
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        r"(a+)+$",
+        r"(a|aa)+$",
+        r"(?:.*.*)+",
+        r"(?=(a+)+$)",
+        r"(?>a+)+",
+        r"(?:a(?=b))+",
+        r"(a)\1",
+        r"(?P<name>a)(?P=name)",
+        r".*.*",
+        r".*a.*a.*b",
+        r"(?:a|aa){100}",
+        r"(?:){100000000}",
+        r".+.+",
+        r"(\w*)\w+",
+        r"a?" * 30 + "a" * 30,
+    ],
+)
+def test_unsafe_regex_rejected_at_ingestion_and_compilation(tmp_path, pattern):
+    row = rule("order", before="start", after=pattern, regex=True)
+    with pytest.raises(SchemaValidationError, match="regex.*after") as exc:
+        make_workspace(tmp_path, [row])
+    assert exc.value.hint and "literal" in exc.value.hint
+    with pytest.raises(SchemaValidationError, match="regex.*after") as exc:
+        AuthoredRule.from_row(row)
+    assert exc.value.hint
+
+
+@pytest.mark.parametrize(
+    "pattern,raw",
+    [(r"\w+\s+\w+", "École Française"), (r"Chapter\s+\d+", "chapter 15"), (r"a+b+", "aaabb")],
+)
+def test_disjoint_regex_repeats_allowed(tmp_path, pattern, raw):
+    ws = make_workspace(tmp_path, [rule("present", pattern=pattern, regex=True)], n=1)
+    add(ws, ("ok", raw))
+    assert evaluate_rules(ws, include_hygiene=False)["overall"][0]["pass_rate"] == 1
+
+
+def test_regex_input_limit_does_not_pass_negative_rule_on_truncated_text():
+    authored = AuthoredRule.from_row(rule("absent", pattern="end", regex=True))
+    with pytest.raises(SchemaValidationError, match="regex input") as exc:
+        authored.matches("x" * 200_000 + "end", [], "run")
+    assert exc.value.hint
+
+
+@pytest.mark.parametrize(
+    "pattern,raw,fold,expected",
+    [
+        ("s", "ſ", False, False),
+        ("[A-Z]", "ſ", False, False),
+        ("ſ", "S", False, False),
+        (r"\u017f", "s", False, False),
+        ("ſ", "ſ", False, True),
+        ("ſ", "\ue000", False, False),
+        ("\ue000", "ſ", False, False),
+        ("ÉÜАſ", "éüаſ", False, True),
+        ("s", "ſ", True, True),
+    ],
+)
+def test_regex_long_s_folding_is_opt_in(pattern, raw, fold, expected):
+    authored = AuthoredRule.from_row(rule("present", pattern=pattern, regex=True, fold_long_s=fold))
+    assert authored.matches(raw, [], "run") is expected
+
+
+@pytest.mark.parametrize(
+    "raw,leaked",
+    [
+        ("\ufeff   --- \r\n  primary_language: en", True),
+        (" \n\ufeff\t---\nprimary_language: en", True),
+        ("---\n" + "other: value\n" * 38 + "primary_language: en", True),
+        ("---\n" + "other: value\n" * 39 + "primary_language: en", False),
+        ("--- title\nprimary_language: en", False),
+        ("---\na note about primary_language: en", False),
+        ("---" + " \n" * 50_000, False),
+    ],
+)
+def test_hygiene_frontmatter_requires_header_and_early_key_line(raw, leaked):
+    artifact = next(c for c in checks(raw, "ok") if c.rule_type == "hygiene_no_artifact_leak")
+    assert artifact.passed is not leaked
+
+
+def test_literal_star_page_applies_each_wildcard_rule_once(tmp_path):
+    page = dict(SCHEMAS["pages"]["example"], page_id="*")
+    ws = Workspace.create(
+        open_store(tmp_path), pa.Table.from_pylist([page]), rules=pa.Table.from_pylist(RULES[:2])
+    )
+    ws.add_output(
+        "run",
+        pa.Table.from_pylist([{"page_id": "*", "status": "ok", "raw_text": "ab"}]),
+        model_name="model",
+    )
+    row = evaluate_rules(ws, include_hygiene=False)["overall"][0]
+    assert row["n_checks"] == row["n_passed"] == 2
+
+
+def test_rules_seeded_document_interval_ignores_parquet_page_order(tmp_path):
+    ws = make_workspace(tmp_path, [rule("present", pattern="yes")], n=3)
+    add(ws, ("ok", "yes"), ("ok", "no"), ("ok", "no"))
+    before = evaluate_rules(ws, include_hygiene=False, n_bootstrap=5)["overall"]
+    pq.write_table(ws.read_pages().take([2, 1, 0]), tmp_path / "pages/metadata.parquet")
+    assert evaluate_rules(ws, include_hygiene=False, n_bootstrap=5)["overall"] == before
