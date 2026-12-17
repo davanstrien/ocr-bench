@@ -23,6 +23,7 @@ from ocr_bench.backends import (
     default_judge_spec,
     has_endpoint_or_credentials,
     parse_judge_spec,
+    unsafe_model_label,
 )
 from ocr_bench.elo import (
     DEFAULT_FAILURE_POLICY,
@@ -224,12 +225,12 @@ def validate_epoch_votes(inputs: JudgeInputs, epoch: Row, votes: list[Row]) -> N
 def _with_models(argv: list[str], specs: Sequence[str]) -> str:
     command = shlex.join(argv)
     configured = os.environ.get("OCR_BENCH_JUDGE", "").strip()
-    explicit_endpoints = [s for s in specs if s != configured and has_endpoint_or_credentials(s)]
+    explicit_endpoints = [s for s in specs if s != configured and unsafe_model_label(s)]
     endpoint_idx = 0
     for spec in specs:
         if spec == configured:
             command += ' --model "$OCR_BENCH_JUDGE"'
-        elif has_endpoint_or_credentials(spec):
+        elif unsafe_model_label(spec):
             endpoint_idx += 1
             placeholder = (
                 f"<judge-endpoint-{endpoint_idx}>"

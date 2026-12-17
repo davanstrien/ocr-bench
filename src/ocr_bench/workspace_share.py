@@ -17,7 +17,7 @@ from huggingface_hub import HfApi
 
 from ocr_bench import __version__
 from ocr_bench.agent_io import COMMITMENT_SCHEME, SCHEMAS, PrivacyError, WorkspaceError
-from ocr_bench.backends import has_endpoint_or_credentials
+from ocr_bench.backends import has_endpoint_or_credentials, unsafe_model_label
 from ocr_bench.elo import FailurePolicy
 from ocr_bench.rules import evaluate_rules
 from ocr_bench.score import NormalizeMode, sample_size, score_workspace, select_pages
@@ -63,9 +63,21 @@ def _project(row: Row, fields: Row) -> Row:
     return {k: row[k] for k in fields}
 
 
-def _check_public_labels(labels: Iterable[str]) -> None:
-    if any(map(has_endpoint_or_credentials, labels)):
-        raise PrivacyError("Board cannot contain endpoint URLs or credentials.")
+def _privacy_error(message: str, check: str) -> PrivacyError:
+    return PrivacyError(
+        message,
+        details={"check": check},
+        hint=(
+            "Inspect the dry-run inputs. Rename alias, model or slice labels that echo "
+            "private identifiers, authored rule snippets, text or credentials."
+        ),
+    )
+
+
+def _check_public_labels(labels: Iterable[str], *, models: bool = False) -> None:
+    unsafe = unsafe_model_label if models else has_endpoint_or_credentials
+    if any(map(unsafe, labels)):
+        raise _privacy_error("Board cannot contain endpoint URLs or credentials.", "credentials")
 
 
 def _judge_lane(
@@ -95,10 +107,9 @@ def _judge_lane(
     if epoch.get("split", split) != split:
         raise epoch_mismatch("split")
     models = epoch["judge_models"]
+    _check_public_labels([*models, "".join(models)], models=True)
     _check_public_labels(
         [
-            *models,
-            "".join(models),
             epoch["criteria"],
             epoch["reasoning_effort"] or "",
             epoch["prompt_hash"],
@@ -229,18 +240,18 @@ def _render_card(board: Row, tables: dict[str, list[Row]]) -> bytes:
                     cells.append(" / ".join("—" if v is None else str(v) for v in record))
                 lines.append("| " + " | ".join(map(_md, cells)) + " |")
             lines.append("")
-    example = _PREFIX[board["lanes"][0]] + "_overall"
+    examples = [_PREFIX[lane] + "_overall" for lane in board["lanes"]]
     lines.extend(
         [
             "## Load the board",
             "",
             "```python",
             "from datasets import load_dataset",
-            f'board = load_dataset("{repo}", "{example}", split="train")',
+            *(f'{name} = load_dataset("{repo}", "{name}", split="train")' for name in examples),
             "```",
             "",
             "```sql",
-            f"SELECT * FROM read_json_auto('hf://datasets/{repo}/{example}.jsonl');",
+            f"SELECT * FROM read_json_auto('hf://datasets/{repo}/{examples[0]}.jsonl');",
             "```",
             "",
         ]
@@ -341,16 +352,23 @@ def _scan_identifiers(workspace: Workspace, fields: set[str], public: str) -> No
         for identifier in page.values():
             value = _nfc(identifier).casefold()
             if value in fields or (len(value) >= 8 and value in public):
-                raise PrivacyError("Board contains a private page or document identifier.")
+                raise _privacy_error(
+                    "Board contains a private page or document identifier.", "page_or_document_id"
+                )
     rules = workspace.read_rules()
     if rules is None:
         return
-    # A copied substring of any length >= 8 contains at least one such window.
-    windows = {s[i : i + 8] for s in fields for i in range(len(s) - 7)}
+    # Include JSON escapes but not fixed keys or card prose. Rule IDs must match
+    # in full: an eight-character suffix can be an ordinary public category.
+    labels = fields | {json.dumps(s, ensure_ascii=False)[1:-1] for s in fields}
+    content = "\0".join(labels)
+    windows = {s[i : i + 8] for s in labels for i in range(len(s) - 7)}
     for rule in rules.to_pylist():
+        identifier = _nfc(rule["rule_id"]).casefold()
+        if identifier in content:
+            raise _privacy_error("Board contains a private rule identifier.", "rule_id")
         params = json.loads(rule["params_json"])
         for text in (
-            rule["rule_id"],
             params.get("pattern"),
             params.get("before"),
             params.get("after"),
@@ -358,7 +376,9 @@ def _scan_identifiers(workspace: Workspace, fields: set[str], public: str) -> No
             if isinstance(text, str):
                 value = _nfc(text).casefold()
                 if any(value[i : i + 8] in windows for i in range(len(value) - 7)):
-                    raise PrivacyError("Board contains a private authored rule fragment.")
+                    raise _privacy_error(
+                        "Board contains a private authored rule fragment.", "rule_fragment"
+                    )
 
 
 def _scan_private_values(
@@ -376,6 +396,16 @@ def _scan_private_values(
         for s in _file_views(path, data)
     ]
     _check_public_labels(views)
+    _check_public_labels(
+        (
+            value
+            for rows in tables.values()
+            for row in rows
+            for key in ("model_name", "model_id")
+            if isinstance(value := row.get(key), str)
+        ),
+        models=True,
+    )
     # Include rendered labels, but do not treat fixed card prose as copied
     # identifiers or the SQL example's public dataset URI as an endpoint.
     serialized = "\0".join(views).casefold()
@@ -397,7 +427,10 @@ def _scan_private_values(
     else:
         forbidden.append(store.location)
     if any(s and _nfc(s).casefold() in public for s in forbidden):
-        raise PrivacyError("Board contains a private workspace identifier or commitment secret.")
+        raise _privacy_error(
+            "Board contains a private workspace identifier or commitment secret.",
+            "workspace_identity",
+        )
     windows = {piece for view in views for piece in _windows(view.casefold())}
     for text in _private_texts(workspace, epochs):
         text = _nfc(text)
@@ -416,8 +449,9 @@ def _scan_private_values(
                 else text[offsets[i] : offsets[i + CHUNK - 1] + 1]
             )
             if len({c for c in piece if c.isalnum()}) >= MIN_DISTINCT_ALNUM:
-                raise PrivacyError(
-                    "Board contains a private OCR, ground truth or judge reason fragment."
+                raise _privacy_error(
+                    "Board contains a private OCR, ground truth or judge reason fragment.",
+                    "text_fragment",
                 )
 
 

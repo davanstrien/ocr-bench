@@ -337,21 +337,24 @@ def test_run_workspace_judge_scores_slice_peers_and_separated_runs(tmp_path, mon
     assert b["status"] == c["status"] == "ranked" and b["rating"] == c["rating"] == 1500
 
 
-def test_missing_split_remediation_keeps_budget_and_redacts_endpoint(tmp_path):
+@pytest.mark.parametrize(
+    "spec", ["https://secret.host/v1", "org/model#token=PRIVATE", "provider:org/model?sig=PRIVATE"]
+)
+def test_missing_split_remediation_keeps_budget_and_redacts_endpoint(tmp_path, spec):
     ws = make_workspace(tmp_path, [None, None], splits=["dev", "test"])
     for judge in (plan_workspace_judge, run_workspace_judge):
         with pytest.raises(WorkspaceError) as exc:
             judge(
                 ws,
                 runs=["a", "b"],
-                judge_models=["https://secret.host/v1", "org/m"],
+                judge_models=[spec, "org/m"],
                 max_comparisons=3,
             )
         cmd = exc.value.remediation_command
         assert ("--dry-run" in cmd) == (judge is plan_workspace_judge)
         assert "--split dev" in cmd and "--max-comparisons 3" in cmd and "--runs a b" in cmd
         assert "--model <judge-endpoint> --model org/m" in cmd and "secret.host" not in cmd
-        assert "$OCR_BENCH_JUDGE" not in cmd
+        assert "$OCR_BENCH_JUDGE" not in cmd and "PRIVATE" not in cmd
 
 
 def test_endpoint_in_fatal_error_and_environment_never_echoed_in_commands(tmp_path, monkeypatch):
@@ -381,12 +384,16 @@ def test_judge_model_suffix_rejects_credentials(tmp_path):
         "https://secret.host/v1/:org/m?api-key=private",
         "https://secret.host/v1/:org/m?access_token=private",
         "https://secret.host/v1/:org/m#fragment",
+        "org/model#token=PRIVATE",
+        "org/model?sig=PRIVATE",
+        "novita:org/model#fragment",
+        "novita:org/model?sig=PRIVATE",
     ):
         with pytest.raises(ValueError, match="credentials"):
             parse_judge_spec(spec)
         with pytest.raises(WorkspaceError, match="credentials") as exc:
             plan_workspace_judge(ws, judge_models=[spec])
-        assert "private" not in str(exc.value)
+        assert "private" not in str(exc.value).lower()
 
 
 def test_multiple_explicit_endpoints_use_distinct_placeholders(tmp_path, monkeypatch):

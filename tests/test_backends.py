@@ -6,6 +6,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
+import stamina
+from structlog.testing import capture_logs
 
 from ocr_bench.backends import (
     _JSON_OBJECT_RESPONSE_FORMAT,
@@ -57,6 +59,34 @@ def test_provider_spec_preserves_requested_concurrency(spec):
         backend = parse_judge_spec(spec, concurrency=8)
     assert isinstance(backend, InferenceProviderJudge)
     assert backend.concurrency == 8
+
+
+@pytest.mark.parametrize("spec", ["org/model", "https://private.host/v1/:org/model"])
+@pytest.mark.parametrize("status", [429, 503])
+def test_stamina_retry_logs_never_include_comparison_or_provider_body(spec, status, caplog):
+    comp = _make_comparison()
+    comp.text_a, comp.text_b = "PRIVATE OCR A", "PRIVATE OCR B"
+    image = "data:image/png;base64,cHJpdmF0ZSBwYWdl"
+    comp.messages = [{"role": "user", "content": [comp.text_a, comp.text_b, image]}]
+    error = _StatusError(status)
+    error.args = (f"Bearer PRIVATE_TOKEN {image} {comp.text_a}",)
+    response = MagicMock()
+    response.choices[0].message.content = '{"winner": "A", "reason": "ok"}'
+    response.choices[0].finish_reason = "stop"
+    with patch("ocr_bench.backends.InferenceClient"), patch("ocr_bench.backends.OpenAI"):
+        backend = parse_judge_spec(spec)
+    send = (
+        backend.client.chat_completion
+        if isinstance(backend, InferenceProviderJudge)
+        else backend.client.chat.completions.create
+    )
+    send.side_effect = [error, response]
+    with stamina.set_testing(True, attempts=2), capture_logs() as logs:
+        assert backend.judge([comp])[0]["winner"] == "A"
+    assert send.call_count == 2
+    assert any(record["event"] == "stamina.retry_scheduled" for record in logs)
+    for secret in (comp.text_a, comp.text_b, image, "PRIVATE_TOKEN"):
+        assert secret not in repr(comp) + repr(logs) + caplog.text
 
 
 # ---------------------------------------------------------------------------

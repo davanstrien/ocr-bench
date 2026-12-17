@@ -898,6 +898,12 @@ class Comparison:
     truncated_a: bool = False
     truncated_b: bool = False
 
+    def __repr__(self) -> str:
+        return (
+            f"Comparison(sample_idx={self.sample_idx!r}, model_a={self.model_a!r}, "
+            f"model_b={self.model_b!r}, swapped={self.swapped!r})"
+        )
+
 
 def build_prompt(
     text_a: str,

@@ -180,6 +180,28 @@ def _extract_finish_reason(response: Any) -> str:
     return reason if isinstance(reason, str) else ""
 
 
+class _TransientJudgeError(Exception):
+    def __init__(self, status: int | None):
+        super().__init__(status)
+        self.status_code = status
+
+
+def _request_with_retries(request_fn: Callable[[], Any]) -> Any:
+    # Stamina logs both call arguments and the exception repr. Give its hooks
+    # neither the comparison nor a provider exception (which may echo the request).
+    for attempt in stamina.retry_context(
+        on=_TransientJudgeError, attempts=_RETRY_ATTEMPTS, timeout=None
+    ):
+        with attempt:
+            try:
+                return request_fn()
+            except Exception as exc:
+                if not _is_retryable(exc):
+                    raise
+                status = _http_status(exc)
+            raise _TransientJudgeError(status)
+
+
 def _parse_with_one_retry(
     *,
     backend_name: str,
@@ -200,7 +222,7 @@ def _parse_with_one_retry(
     otherwise.
     """
     for attempt in range(2):
-        response = request_fn()
+        response = _request_with_retries(request_fn)
         finish_reason = _extract_finish_reason(response)
         if finish_reason == "length":
             logger.warning(
@@ -415,7 +437,6 @@ class InferenceProviderJudge(JudgeBackend):
             self.extra_body = None
         self.client = InferenceClient(model=model, provider=provider, timeout=DEFAULT_TIMEOUT)  # ty: ignore[invalid-argument-type]
 
-    @stamina.retry(on=_is_retryable, attempts=_RETRY_ATTEMPTS, timeout=None)
     def _request_completion(self, comp: Comparison) -> Any:
         using_json_schema = self._use_json_schema
         kwargs: dict[str, Any] = {
@@ -478,7 +499,6 @@ class OpenAICompatibleJudge(JudgeBackend):
             timeout=DEFAULT_TIMEOUT,
         )
 
-    @stamina.retry(on=_is_retryable, attempts=_RETRY_ATTEMPTS, timeout=None)
     def _request_completion(self, comp: Comparison) -> Any:
         has_guided_json = bool(self.extra_body and "guided_json" in self.extra_body)
         using_json_schema = not has_guided_json and self._use_json_schema
@@ -535,6 +555,10 @@ def has_endpoint_or_credentials(text: str) -> bool:
     return _ENDPOINT_OR_CREDENTIAL.search(text) is not None
 
 
+def unsafe_model_label(text: str) -> bool:
+    return "?" in text or "#" in text or has_endpoint_or_credentials(text)
+
+
 def parse_judge_spec(
     spec: str,
     max_tokens: int = DEFAULT_MAX_TOKENS,
@@ -562,12 +586,7 @@ def parse_judge_spec(
             url_part, model_name = spec.split("/v1/:", 1)
             url_part += "/v1"
 
-        if (
-            not model_name.strip()
-            or "?" in model_name
-            or "#" in model_name
-            or has_endpoint_or_credentials(model_name)
-        ):
+        if not model_name.strip() or unsafe_model_label(model_name):
             raise ValueError("Expected a judge model name without endpoint URLs or credentials.")
 
         # Authenticate only actual HTTPS HF serving hosts, never substring matches
@@ -620,7 +639,7 @@ def parse_judge_spec(
             reasoning_effort=reasoning_effort,
         )
 
-    if has_endpoint_or_credentials(spec):
+    if unsafe_model_label(spec):
         raise ValueError("Expected a judge model name without endpoint URLs or credentials.")
     if ":" in spec:
         # provider:model format — colon must come before first slash

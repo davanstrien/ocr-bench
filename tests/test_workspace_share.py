@@ -96,6 +96,10 @@ def test_exact_schema_lane_separation_and_commitment(tmp_path, lanes, monkeypatc
         if lane not in lanes:
             continue
         prefix = "elo" if lane == "judge" else lane
+        assert (
+            f'load_dataset("{REPO}", "{prefix}_overall", split="train")'
+            in plan.files["README.md"].decode()
+        )
         for scope in ("overall", "slices"):
             name = f"{prefix}_{scope}.jsonl"
             expected.add(name)
@@ -190,6 +194,7 @@ def test_separated_10_to_0_slice_keeps_ranked_peers_and_failed_runs(tmp_path):
         "location",
         PAGE_ID,
         DOC_ID.upper(),
+        "prefix-R2-suffix",
         PATTERN.upper(),
         "before123",
         "after456",
@@ -411,6 +416,8 @@ def test_public_epoch_settings_use_only_allowlisted_values(tmp_path):
         {"prompt_hash": "Bearer private"},
         {"judge_models": ["https:", "//private.host"]},
         {"judge_models": ["hf_123", "456"]},
+        {"judge_models": ["org/model#token=PRIVATE"]},
+        {"judge_models": ["provider:org/model?sig=PRIVATE"]},
     ],
 )
 def test_epoch_endpoint_or_credentials_rejected_before_projection(tmp_path, fields):
@@ -425,6 +432,8 @@ def test_epoch_endpoint_or_credentials_rejected_before_projection(tmp_path, fiel
     [
         "hf_Ab1234",
         "?token=x",
+        "org/model#token=PRIVATE",
+        "org/model?sig=PRIVATE",
         "API_KEY=x",
         "authorization=x",
         "Bearer x",
@@ -440,6 +449,30 @@ def test_public_model_id_rejects_credentials_and_urls(tmp_path, secret):
     )
     with pytest.raises(PrivacyError, match="credentials"):
         _plan(ws, lanes=["gt"])
+
+
+def test_rule_id_suffix_can_overlap_public_category_but_not_leak(tmp_path):
+    rule = dict(
+        RULE,
+        rule_id="r_footnote",
+        category="footnotes",
+        params_json=json.dumps({"pattern": PATTERN}),
+    )
+    ws = Workspace.create(open_store(tmp_path), table(PAGE), gt=table(GT), rules=table(rule))
+    ws.add_output("a", table(OUTPUT), model_name="First model")
+    lanes = ["gt", "rules"]
+    plan = _plan(ws, lanes=lanes)
+    assert "footnotes" in _rows(plan, "rules_overall.jsonl")[0]["pass_rate_by_category"]
+    for name in ("gt_overall", "rules_overall"):
+        assert (
+            f'load_dataset("{REPO}", "{name}", split="train")' in plan.files["README.md"].decode()
+        )
+    for value, check in [("R_FOOTNOTE", "rule_id"), (PATTERN, "rule_fragment")]:
+        with pytest.raises(PrivacyError) as exc:
+            _plan(ws, lanes=lanes, alias=f"prefix-{value}-suffix")
+        assert exc.value.details["check"] == check
+        assert "alias" in exc.value.hint
+        assert value not in str(vars(exc.value))
 
 
 @pytest.mark.parametrize("pattern", ["document", "coverage"])
