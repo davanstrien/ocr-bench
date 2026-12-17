@@ -264,6 +264,21 @@ def test_workspace_evaluation_gates_and_usage(tmp_path, monkeypatch, capsys, com
             assert error["type"] == "UsageError"
 
 
+def test_audit_min_coverage_gate_and_hint(tmp_path):
+    ws = make_workspace(tmp_path, ["abc", "def"])
+    add(ws, "abc", "def", run="complete")
+    add(ws, "abc", None, run="partial")
+    error = invoke("audit", tmp_path, code=1)["error"]
+    assert "0.90" in error["hint"] and "--min-coverage" in error["hint"]
+    assert error["details"]["settings"]["min_coverage"] == 0.9
+    data = invoke("audit", tmp_path, "--min-coverage", "0.5")["data"]
+    assert data["settings"]["min_coverage"] == 0.5
+    assert [row["status"] for row in data["overall"]] == ["ranked", "ranked"]
+    assert (
+        invoke("audit", tmp_path, "--min-coverage", "1.1", code=2)["error"]["type"] == "UsageError"
+    )
+
+
 def test_score_usage_and_runtime_envelopes(tmp_path):
     assert (
         invoke("score", tmp_path, "--min-coverage", "nan", code=2)["error"]["type"] == "UsageError"

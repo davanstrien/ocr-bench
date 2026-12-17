@@ -413,6 +413,7 @@ def _evaluate_workspace(
             workspace,
             split=args.split if getattr(args, "explicit_split", False) else None,
             runs=args.runs,
+            min_coverage=args.min_coverage,
             screen=args.screen,
             max_ocr_text_len=args.max_ocr_text_len,
             normalize=args.judge_text_mode == "normalized",
@@ -448,7 +449,12 @@ def _evaluate_workspace(
     if ranked < required:
         raise WorkspaceError(
             f"{args.command} requires at least {required} rankable run(s); found {ranked}.",
-            hint="Inspect the imported runs and add outputs with sufficient coverage.",
+            hint=(
+                f"Provide at least two runs with coverage >= {args.min_coverage:.2f} "
+                "or adjust --min-coverage."
+                if args.command == "audit"
+                else "Inspect the imported runs and add outputs with sufficient coverage."
+            ),
             remediation_command=f"ocr-bench inspect {path} --json",
             details={**data, "warnings": messages},
         )
@@ -1071,6 +1077,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     audit.add_argument(
         "--runs", nargs="+", metavar="RUN", help="Workspace output run IDs (default: all)"
+    )
+    audit.add_argument(
+        "--min-coverage",
+        type=_coverage,
+        default=DEFAULT_FAILURE_POLICY.min_coverage,
+        help="Minimum ranked workspace coverage (default: 0.90)",
     )
     audit.add_argument(
         "--judge-text-mode",

@@ -313,6 +313,7 @@ def audit_workspace(
     *,
     split: str | None = None,
     runs: Sequence[str] | None = None,
+    min_coverage: float = DEFAULT_FAILURE_POLICY.min_coverage,
     screen: bool = False,
     max_ocr_text_len: int = MAX_OCR_TEXT_LENGTH,
     normalize: bool = True,
@@ -322,7 +323,6 @@ def audit_workspace(
     overall, warnings = [], []
     texts: dict[str, list] = {}
     names = {}
-    min_coverage = DEFAULT_FAILURE_POLICY.min_coverage
     for model, outputs in iter_runs(workspace, pages, runs):
         overall.append(
             {
