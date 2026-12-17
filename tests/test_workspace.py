@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -15,8 +17,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from huggingface_hub import HfApi
+from huggingface_hub import errors as hub_errors
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from PIL import Image
 
 from ocr_bench import cli
 from ocr_bench.agent_io import (
@@ -43,10 +47,13 @@ from ocr_bench.workspace import (
     canonicalize_vote_row,
     compute_salted_commitment,
     open_store,
+    read_input,
     verify_salted_commitment,
 )
 
 PAGE = SCHEMAS["pages"]["example"]
+PAGE2 = PAGE | {"page_id": "p2", "image_relpath": "d1/p2.png"}
+RULE = SCHEMAS["rules"]["example"]
 OUTPUT = SCHEMAS["outputs"]["example"]
 GT = SCHEMAS["gt"]["example"]
 VOTE = SCHEMAS["votes"]["example"]
@@ -55,6 +62,14 @@ EPOCH = {k: v for k, v in SCHEMAS["votes"]["epoch"]["example"].items() if k != "
 
 def table(*rows):
     return pa.Table.from_pylist(list(rows))
+
+
+def make_image(root):
+    path = root / PAGE["image_relpath"]
+    path.parent.mkdir(parents=True)
+    Image.new("RGB", (PAGE["width"], PAGE["height"])).save(path)
+    data = path.read_bytes()
+    return data, PAGE | {"image_sha256": hashlib.sha256(data).hexdigest()}
 
 
 def make_epoch(root):
@@ -92,8 +107,9 @@ def test_unsafe_paths_rejected_before_io(tmp_path, path):
         for operation in [store.read_bytes, store.exists, store.list_files]:
             with pytest.raises(SchemaValidationError):
                 operation(path)
-        with pytest.raises(SchemaValidationError):
-            store.write_bytes(path, b"secret")
+        for write in (store.write_bytes, store.write_bytes_exclusive):
+            with pytest.raises(SchemaValidationError):
+                write(path, b"secret")
     assert not api.method_calls
 
 
@@ -132,7 +148,6 @@ def fake_bucket():
 
     def listing(bucket_id, prefix=None, *, recursive):
         assert bucket_id == "ns/demo"
-        assert "pages/images/" not in (prefix or "")
         return [
             SimpleNamespace(type="file", path=k)
             for k in files
@@ -152,12 +167,15 @@ def test_mocked_bucket_private_prefix_and_lazy_reads(tmp_path):
     with pytest.raises(WorkspaceNotFoundError):
         Workspace(store)
     api.create_bucket.assert_not_called()
-    (tmp_path / "d1").mkdir()
-    (tmp_path / "d1/p1.png").write_bytes(b"page")
-    workspace = Workspace.create(store, table(PAGE), images_dir=tmp_path)
+    image, page = make_image(tmp_path)
+    workspace = Workspace.create(store, table(page), images_dir=tmp_path)
+    api.list_bucket_tree.reset_mock()
     workspace.add_output("a", table(OUTPUT), model_name="demo")
     assert workspace.inspect()["outputs"][0]["output_run_id"] == "a"
-    assert files["shared/work/pages/images/d1/p1.png"] == b"page"
+    assert files["shared/work/pages/images/d1/p1.png"] == image
+    assert all(
+        "pages/images/" not in call.kwargs["prefix"] for call in api.list_bucket_tree.call_args_list
+    )
     assert all(key.startswith("shared/work/") for key in files)
     api.create_bucket.assert_called_once_with("ns/demo", private=True, exist_ok=True)
     assert api.batch_bucket_files.called and api.bucket_info.called
@@ -194,7 +212,7 @@ def test_commitment_domain_and_tamper_detection(salt, manifest):
 
 
 def test_manifest_order_slice_values_and_optional_fields(tmp_path):
-    a, b = PAGE | {"lang": "en"}, PAGE | {"page_id": "p2", "lang": None}
+    a, b = PAGE | {"lang": "en"}, PAGE2 | {"lang": None}
     first = table(a, b)
     second = table(b, a).select(first.column_names[::-1])
     manifest = canonical_page_manifest_bytes(first)
@@ -229,6 +247,8 @@ def test_manifest_order_slice_values_and_optional_fields(tmp_path):
         {"width": 1.0},
         {"is_blank": 0},
         {"render_dpi": "300"},
+        {"render_dpi": 0},
+        {"render_dpi": -1},
         {"unexpected": "bad"},
     ],
 )
@@ -261,7 +281,7 @@ def test_missing_columns_duplicate_ids_and_policy(tmp_path):
     with pytest.raises(SchemaValidationError, match="split_policy"):
         Workspace.create(store, table(PAGE), split_policy="oops")
     workspace = Workspace.create(
-        store, table(PAGE, PAGE | {"page_id": "p2", "split": "reserve"}), split_policy="none"
+        store, table(PAGE, PAGE2 | {"split": "reserve"}), split_policy="none"
     )
     assert workspace.inspect()["split_counts"] == {"public_dev": 1, "reserve": 1}
 
@@ -272,7 +292,7 @@ nonempty_text = st.text(min_size=1, max_size=10).filter(lambda text: bool(text.s
 @given(nonempty_text, st.lists(nonempty_text, unique=True, min_size=2, max_size=5))
 def test_document_disjoint_rejects_all_overlaps(document, splits):
     rows = [
-        PAGE | {"page_id": str(i), "split": s, "document_id": document}
+        PAGE | {"page_id": str(i), "image_relpath": f"{i}.jpg", "split": s, "document_id": document}
         for i, s in enumerate(splits)
     ]
     with TemporaryDirectory() as root, pytest.raises(DocumentSplitOverlapError) as err:
@@ -300,11 +320,10 @@ def test_invalid_gt(tmp_path, rows):
 
 def test_images_lazy_gt_separate_and_inspect_allowlist(tmp_path, monkeypatch):
     src = tmp_path / "images"
-    (src / "d1").mkdir(parents=True)
-    (src / "d1/p1.png").write_bytes(b"page")
+    image, page = make_image(src)
     store = open_store(tmp_path / "work")
-    ws = Workspace.create(store, table(PAGE), gt=table(GT), images_dir=src)
-    assert ws.read_page_image_bytes("p1") == b"page"
+    ws = Workspace.create(store, table(page), gt=table(GT), images_dir=src)
+    assert ws.read_page_image_bytes("p1") == image
     with pytest.raises(SchemaValidationError, match="absent"):
         ws.read_page_image_bytes("absent")
     assert ws.read_gt().to_pylist() == [GT]
@@ -344,6 +363,11 @@ def test_images_lazy_gt_separate_and_inspect_allowlist(tmp_path, monkeypatch):
         {"finish_reason": 42},
         {"output_tokens": False},
         {"input_tokens": 1.0},
+        {"input_tokens": -1},
+        {"output_tokens": -10},
+        {"blocks_json": "{}"},
+        {"blocks_json": "[NaN]"},
+        {"blocks_json": "not-json"},
         {"gt_text": "secret"},
     ],
 )
@@ -360,8 +384,8 @@ def test_invalid_run_ids(workspace, run_id):
         workspace.add_output(run_id, table(OUTPUT), model_name="a")
 
 
-def test_output_hash_and_overwrite_guard(tmp_path):
-    ws = Workspace.create(open_store(tmp_path), table(PAGE, PAGE | {"page_id": "p2"}))
+def test_output_hash_idempotent_or_immutable(tmp_path):
+    ws = Workspace.create(open_store(tmp_path), table(PAGE, PAGE2))
     second = OUTPUT | {"page_id": "p2", "status": "empty", "raw_text": ""}
     with pytest.raises(SchemaValidationError, match="producer_kind"):
         ws.add_output("a", table(OUTPUT), model_name="a", producer_kind="bad")
@@ -370,15 +394,18 @@ def test_output_hash_and_overwrite_guard(tmp_path):
     first = ws.add_output("a", table(OUTPUT, second), model_name="demo")
     assert first["status_counts"] == {"ok": 1, "empty": 1}
     assert ws.read_outputs("a").to_pylist() == [OUTPUT, second]
-    for changed, rows in [(False, table(second, OUTPUT)), (True, table(second))]:
-        with pytest.raises(WorkspaceError) as err:
-            ws.add_output("a", rows, model_name="a")
-        assert err.value.details["content_sha256_matches"] is not changed
-        assert "--overwrite" in err.value.hint and "--run-id" in err.value.hint
-        assert ws.read_output_manifest("a") == first
-    updated = ws.add_output("a", table(second), model_name="a", overwrite=True)
-    assert updated["content_sha256"] != first["content_sha256"]
-    assert ws.read_outputs("a").to_pylist() == [second]
+    with pytest.warns(UserWarning, match="identical content_sha256; skipped rewrite"):
+        assert ws.add_output("a", table(second, OUTPUT), model_name="a") == first
+    with pytest.raises(WorkspaceError, match="immutable") as err:
+        ws.add_output("a", table(second), model_name="a")
+    assert err.value.exit_code == 1 and "--run-id" in err.value.remediation_command
+    assert ws.read_output_manifest("a") == first
+    assert ws.read_outputs("a").to_pylist() == [OUTPUT, second]
+    ws.store.write_bytes("outputs/a/manifest.json", b"{bad")
+    with pytest.raises(WorkspaceError, match="immutable") as err:
+        ws.add_output("a", table(OUTPUT, second), model_name="a")
+    assert err.value.exit_code == 1 and "--run-id" in err.value.remediation_command
+    assert ws.store.read_bytes("outputs/a/manifest.json") == b"{bad"
 
 
 @pytest.mark.parametrize(
@@ -502,6 +529,9 @@ def test_epoch_union_permutations_associativity_and_conflicts(rows, data):
     "changes",
     [
         {"winner": "unknown"},
+        {"judge_model": ""},
+        {"judge_model": "   "},
+        {"judge_model": "\t", "is_auto_tie": True},
         {"shown_first": "tie"},
         {"output_run_b": "a"},
         {"page_id": "missing"},
@@ -559,7 +589,7 @@ def test_agent_io_partial_and_typed_error(capsys):
     assert error["type"] == "WorkspaceNotFoundError" and error["details"] == {"path": "a"}
 
 
-def run_cli(capsys, *argv, code=0, as_json=True):
+def run_cli(capsys, *argv, code=0, as_json=True, envelope=False):
     args = ["ocr-bench", *map(str, argv)]
     if as_json:
         args.append("--json")
@@ -587,11 +617,16 @@ def run_cli(capsys, *argv, code=0, as_json=True):
             )
             assert isinstance(payload["error"]["details"], dict)
             return payload["error"]
+        if envelope:
+            return payload
         assert payload["status"] == "ok" and payload["warnings"] == []
-        step = payload["next_steps"][0]
-        assert step["command"].startswith("ocr-bench ") and step["reason"]
+        if argv[0] in ("doctor", "schema"):
+            assert payload["next_steps"] == []
+        else:
+            step = payload["next_steps"][0]
+            assert step["command"].startswith("ocr-bench ") and step["reason"]
         return payload["data"]
-    assert "Hint: ocr-bench " in err
+    assert ("Hint: ocr-bench " in err) == (argv[0] not in ("doctor", "schema"))
     return out
 
 
@@ -602,10 +637,9 @@ def test_cli_workflow_csv_jsonl_and_hints(tmp_path, capsys, as_json, monkeypatch
     gt = tmp_path / "gt.parquet"
     source = tmp_path / "outputs.jsonl"
     pages.write_text(
-        "page_id,document_id,split,image_relpath,image_sha256,width,height,lang,is_blank\n"
-        "001,012,test,a.jpg,abc,1,2,en,false\n"
+        "page_id,document_id,split,image_relpath,lang,is_blank\n001,012,test,a.jpg,en,false\n"
     )
-    (tmp_path / "a.jpg").write_bytes(b"image bytes")
+    Image.new("RGB", (1, 2)).save(tmp_path / "a.jpg")
     pq.write_table(table(GT | {"page_id": "001"}), gt)
     source.write_text(json.dumps({"id": "001", "ocr": "transcript", "s": "ok", "input_tokens": 10}))
     init = run_cli(
@@ -660,9 +694,12 @@ def test_cli_workflow_csv_jsonl_and_hints(tmp_path, capsys, as_json, monkeypatch
     if as_json:
         assert added["producer_kind"] == "organizer" and added["recipe_sha"] == "xyz"
         assert added["model_id"] == "some/model" and added["status_counts"] == {"ok": 1}
-        err = run_cli(capsys, *add_args, code=1)
-        assert err["details"]["content_sha256_matches"] and "--overwrite" in err["hint"]
-        added = run_cli(capsys, *add_args, "--overwrite")
+        rerun = run_cli(capsys, *add_args, envelope=True)
+        assert rerun["data"] == added
+        assert rerun["warnings"] == [
+            "Output run 'test' already exists with identical content_sha256; skipped rewrite."
+        ]
+        assert run_cli(capsys, *add_args, "--overwrite", code=2)["type"] == "UsageError"
     for name in ["inspect", "doctor"]:
         data = run_cli(capsys, name, work, as_json=as_json)
         assert salt not in str(data) and "transcript" not in str(data)
@@ -725,7 +762,7 @@ def test_cli_typed_validation_errors_and_large_file_failures(tmp_path, capsys):
     init = ["init", ws, "--metadata", pages]
     pages.write_bytes(b"not parquet")
     assert run_cli(capsys, *init, code=1)["type"] == "SchemaValidationError"
-    pq.write_table(table(PAGE, PAGE | {"page_id": "p2", "split": "test"}), pages)
+    pq.write_table(table(PAGE, PAGE2 | {"split": "test"}), pages)
     overlap = run_cli(capsys, *init, code=1)
     assert overlap["type"] == "DocumentSplitOverlapError"
     assert overlap["details"] == {"document_id": "d1", "splits": ["public_dev", "test"]}
@@ -782,8 +819,9 @@ def test_orphaned_output_is_not_silently_overwritten(workspace, tmp_path, capsys
     assert "manifest.json" in run_cli(capsys, "doctor", tmp_path, code=2)["message"]
     with pytest.raises(WorkspaceError, match="Incomplete"):
         workspace.add_output("a", table(OUTPUT), model_name="a")
-    workspace.add_output("a", table(OUTPUT), model_name="a", overwrite=True)
     (tmp_path / "outputs/a/outputs.parquet").unlink()
+    workspace.add_output("b", table(OUTPUT), model_name="b")
+    (tmp_path / "outputs/b/outputs.parquet").unlink()
     assert "outputs.parquet" in run_cli(capsys, "doctor", tmp_path, code=2)["message"]
 
 
@@ -806,3 +844,491 @@ def test_bucket_network_failure_returns_json_without_secrets(capsys):
         error = run_cli(capsys, "inspect", "hf://buckets/ns/demo", code=2)
     assert "secret" not in str(error)
     assert "ConnectError" in error["message"]
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_local_exclusive_write_has_exactly_one_winner(tmp_path, fallback, monkeypatch):
+    store = LocalWorkspaceStore(tmp_path)
+    if fallback:
+
+        def unsupported(*args):
+            raise OSError(errno.ENOTSUP, "no links")
+
+        monkeypatch.setattr("ocr_bench.workspace.os.link", unsupported)
+
+    def compete(data):
+        try:
+            store.write_bytes_exclusive("dir/shard", data)
+        except WorkspaceError as exc:
+            assert exc.exit_code == 1 and "already exists" in exc.message
+            return None
+        return data
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        results = list(executor.map(compete, [bytes([i]) * 1024 for i in range(12)]))
+    assert [r for r in results if r] == [store.read_bytes("dir/shard")]
+    assert store.list_files("dir") == ["dir/shard"]
+
+
+def test_workspace_artifacts_use_exclusive_writes(tmp_path, monkeypatch):
+    def no_replace(*args):
+        pytest.fail("An immutable artifact used os.replace")
+
+    monkeypatch.setattr("ocr_bench.workspace.os.replace", no_replace)
+    ws = make_epoch(tmp_path)
+    ws.write_vote_shard("e1", "judge", "one", [VOTE])
+    assert ws.load_epoch_votes("e1", "judge").to_pylist() == [VOTE]
+
+
+def test_bucket_write_exclusive_and_no_public_bypass():
+    api, files = fake_bucket()
+    with pytest.raises(TypeError):
+        BucketWorkspaceStore("ns/demo", api=api, allow_public=True)
+    store = BucketWorkspaceStore("ns/demo", api=api)
+    store.write_bytes_exclusive("artifact", b"first")
+    with pytest.raises(WorkspaceError, match="already exists"):
+        store.write_bytes_exclusive("artifact", b"second")
+    api.bucket_info.return_value = SimpleNamespace(private=None)
+    with pytest.raises(PrivacyError):
+        store.read_bytes("artifact")
+    assert files == {"artifact": b"first"}
+
+
+@pytest.mark.parametrize("link", ["loop", "cycle", "missing"])
+def test_symlink_components_and_recursive_listing_fail_closed(tmp_path, link):
+    store = LocalWorkspaceStore(tmp_path)
+    directory = tmp_path / "outputs/a"
+    directory.mkdir(parents=True)
+    (directory / "loop").symlink_to(link)
+    if link == "cycle":
+        (directory / "cycle").symlink_to("loop")
+    for path in ("outputs/a/loop", "outputs/a/loop/file"):
+        for method in (store.exists, store.read_bytes, store.list_files):
+            with pytest.raises(SchemaValidationError, match="Symlinks"):
+                method(path)
+        for write in (store.write_bytes, store.write_bytes_exclusive):
+            with pytest.raises(SchemaValidationError, match="Symlinks"):
+                write(path, b"no")
+    with pytest.raises(SchemaValidationError, match="Symlinks"):
+        store.list_files("outputs")
+    assert (directory / "loop").is_symlink()
+
+
+@pytest.mark.parametrize("image", ["d1/p1.png", "D1/p1.png", "d1/P1.PNG"])
+def test_case_insensitive_image_aliases_refused_before_io(tmp_path, image):
+    pages = table(PAGE, PAGE2 | {"image_relpath": image})
+    with pytest.raises(SchemaValidationError, match="image_relpath"):
+        Workspace.create(open_store(tmp_path), pages, images_dir=tmp_path / "missing")
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("suffix", ["csv", "parquet"])
+def test_init_images_dir_derivation_verification_and_next_step(tmp_path, capsys, suffix):
+    image, page = make_image(tmp_path)
+    work = tmp_path / "my work"
+    metadata = tmp_path / f"meta.{suffix}"
+    minimal = table(page).drop_columns(["image_sha256", "width", "height"])
+    if suffix == "csv":
+        metadata.write_text("page_id,document_id,split,image_relpath\np1,d1,public_dev,d1/p1.png\n")
+    else:
+        pq.write_table(minimal, metadata)
+    args = ["init", work, "--metadata", metadata]
+    assert run_cli(capsys, *args, code=1)["type"] == "SchemaValidationError"
+    payload = run_cli(capsys, *args, "--images-dir", tmp_path, envelope=True)
+    assert payload["next_steps"][0]["command"] == (
+        f"ocr-bench add-output '{work}' --run-id <run-id> --model-name <model-name> "
+        "--input <path> --json"
+    )
+    ws = Workspace(open_store(work))
+    assert ws.read_pages().to_pylist() == [page]
+    assert ws.read_page_image_bytes("p1") == image
+    (work / "pages/images/d1/p1.png").write_bytes(b"tampered")
+    with pytest.raises(WorkspaceError, match="image_sha256"):
+        ws.read_page_image_bytes("p1")
+
+
+@pytest.mark.parametrize("name,value", [("image_sha256", "0" * 64), ("width", 42), ("height", 1)])
+def test_init_images_dir_rejects_mismatched_metadata(tmp_path, name, value):
+    _, page = make_image(tmp_path)
+    with pytest.raises(SchemaValidationError, match=name):
+        Workspace.create(
+            open_store(tmp_path / "work"), table(page | {name: value}), images_dir=tmp_path
+        )
+    assert not (tmp_path / "work").exists()
+
+
+def test_epoch_pins_output_digests_and_checks_on_write_and_load(tmp_path):
+    ws = make_epoch(tmp_path)
+    digests = {run: ws.read_output_manifest(run)["content_sha256"] for run in "abc"}
+    assert ws.read_epoch("e1", "judge")["output_digests"] == digests
+    ws.write_vote_shard("e1", "judge", "original", [VOTE])
+    ws.add_output("late", table(OUTPUT), model_name="new")
+    with pytest.raises(SchemaValidationError, match="output_digests"):
+        ws.write_vote_shard("e1", "judge", "late", [VOTE | {"output_run_b": "late"}])
+    with pytest.raises(SchemaValidationError, match="output_digests"):
+        ws.write_epoch("e2", "judge", EPOCH | {"epoch_id": "e2", "output_digests": {"a": "0" * 64}})
+    for file in ("manifest.json", "outputs.parquet"):
+        path = tmp_path / "outputs/b" / file
+        original = path.read_bytes()
+        path.unlink()
+        with pytest.raises(SchemaValidationError, match="Unknown"):
+            ws.load_epoch_votes("e1", "judge")
+        with pytest.raises(SchemaValidationError, match="Unknown"):
+            ws.write_vote_shard("e1", "judge", "new", [VOTE])
+        path.write_bytes(original)
+    manifest = ws.read_output_manifest("a") | {"content_sha256": "f" * 64}
+    ws.store.write_bytes("outputs/a/manifest.json", json.dumps(manifest).encode())
+    with pytest.raises(SchemaValidationError, match="output_digests"):
+        ws.load_epoch_votes("e1", "judge")
+    with pytest.raises(SchemaValidationError, match="output_digests"):
+        ws.write_vote_shard("e1", "judge", "new", [VOTE])
+    assert not ws.store.exists("judgments/e1/judge/runs/new.parquet")
+
+
+def test_load_epoch_votes_only_unions_direct_slug_children(tmp_path):
+    ws = make_epoch(tmp_path)
+    ws.write_vote_shard("e1", "judge", "first", [VOTE])
+    for name in ("archive/old.parquet", "folder/nested/x.parquet", "-bad.parquet", ".parquet"):
+        ws.store.write_bytes(f"judgments/e1/judge/runs/{name}", b"not a shard")
+    assert ws.load_epoch_votes("e1", "judge").to_pylist() == [VOTE]
+    auto = VOTE | {"judge_model": "", "is_auto_tie": True, "winner": "tie"}
+    assert canonicalize_vote_row(auto) == auto
+
+
+def test_salt_redacted_by_value_in_workspace_reports_and_errors(workspace, tmp_path, capsys):
+    config = json.loads(workspace.store.read_bytes("workspace.json"))
+    salt = config["commitment_salt"]
+    with pytest.raises(SchemaValidationError) as err:
+        workspace.read_page_image_bytes(f"unknown-{salt}")
+    assert salt not in str(err.value) + str(err.value.details)
+    config.update(created_at=f"prefix-{salt}", active_epoch_id=f"x{salt}")
+    workspace.store.write_bytes("workspace.json", json.dumps(config).encode())
+    workspace.add_output("a", table(OUTPUT), model_name=f"model-{salt}")
+    assert salt not in json.dumps(Workspace(workspace.store).inspect())
+    for command in ("inspect", "doctor"):
+        assert salt not in json.dumps(run_cli(capsys, command, tmp_path))
+        assert salt not in run_cli(capsys, command, tmp_path, as_json=False)
+    config.update(active_epoch_id=f"invalid/{salt}")
+    workspace.store.write_bytes("workspace.json", json.dumps(config).encode())
+    for command in ("inspect", "doctor"):
+        error = run_cli(capsys, command, tmp_path, code=1)
+        assert salt not in json.dumps(error)
+        assert "[REDACTED]" in error["details"]["active_epoch_id"]
+        with (
+            patch.object(sys, "argv", ["ocr-bench", command, str(tmp_path)]),
+            pytest.raises(SystemExit),
+        ):
+            cli.main()
+        assert salt not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "error",
+    [hub_errors.XetAuthorizationError, hub_errors.XetRefreshTokenError, hub_errors.HfHubHTTPError],
+)
+def test_bucket_authorization_errors_stay_in_json_without_tokens(capsys, error):
+    kwargs = (
+        {"response": httpx.Response(403, request=httpx.Request("GET", "https://invalid"))}
+        if error is hub_errors.HfHubHTTPError
+        else {}
+    )
+    with patch.object(HfApi, "bucket_info", side_effect=error("secret token", **kwargs)):
+        result = run_cli(capsys, "inspect", "hf://buckets/ns/demo", code=2)
+    assert result["type"] == "WorkspaceError"
+    assert error.__name__ in result["message"] and "secret token" not in str(result)
+
+
+def test_arrow_overflow_stays_in_json_on_init_and_output(tmp_path, capsys, workspace):
+    source = tmp_path / "overflow.parquet"
+    invalid = pa.array([2**63 - 1], type=pa.timestamp("us"))
+    pq.write_table(table(PAGE).append_column("render_dpi", invalid), source)
+    error = run_cli(capsys, "init", tmp_path / "new", "--metadata", source, code=1)
+    assert error["type"] == "SchemaValidationError"
+    pq.write_table(table(OUTPUT).append_column("input_tokens", invalid), source)
+    error = run_cli(
+        capsys,
+        "add-output",
+        tmp_path,
+        "--run-id",
+        "r",
+        "--model-name",
+        "m",
+        "--input",
+        source,
+        code=1,
+    )
+    assert error["type"] == "SchemaValidationError"
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "hf://buckets/",
+        "hf://buckets/ns",
+        "hf://buckets/ns/demo/../other",
+        "hf://buckets/ns/demo//",
+        "hf://buckets/ns/demo//prefix",
+    ],
+)
+def test_cli_bad_bucket_uri_is_usage_error(uri, capsys):
+    assert run_cli(capsys, "inspect", uri, code=2)["type"] == "WorkspaceError"
+
+
+@pytest.mark.parametrize("args", [[""], ["--judge-url", ""]])
+def test_doctor_rejects_explicit_empty_values(capsys, args):
+    assert run_cli(capsys, "doctor", *args, code=2)["type"] == "WorkspaceError"
+
+
+@pytest.mark.parametrize("status", [401, 500])
+def test_doctor_distinguishes_reachable_from_usable(capsys, status):
+    with patch("httpx.head", return_value=SimpleNamespace(status_code=status)):
+        result = run_cli(capsys, "doctor", "--judge-url", "https://judge.invalid", code=2)
+        assert result["details"] == {
+            "reachable": True,
+            "usable": False,
+            "judge_http_status": status,
+        }
+    with (
+        patch("httpx.head", return_value=SimpleNamespace(status_code=405)),
+        patch("httpx.get", return_value=SimpleNamespace(status_code=200)) as get,
+    ):
+        result = run_cli(capsys, "doctor", "--judge-url", "https://judge.invalid")
+        get.assert_called_once_with("https://judge.invalid/models", timeout=5.0)
+        assert result["reachable"] and result["usable"]
+
+
+def test_global_json_success_and_argparse_failures(workspace, tmp_path, capsys):
+    for args, code in [
+        (["inspect", str(tmp_path)], 0),
+        (["inspect"], 2),
+        (["inspect", str(tmp_path), "--bad"], 2),
+        (["wrong"], 2),
+        ([], 2),
+    ]:
+        with patch.object(sys, "argv", ["ocr-bench", "--json", *args]):
+            if code:
+                with pytest.raises(SystemExit) as err:
+                    cli.main()
+                assert err.value.code == code
+            else:
+                cli.main()
+        out, err_text = capsys.readouterr()
+        assert not err_text
+        payload = json.loads(out)
+        assert payload["ok"] is (not code)
+        if code:
+            assert payload["error"]["type"] == "UsageError"
+        else:
+            assert payload["data"]["snapshot_id"] == workspace.snapshot_id
+
+
+def test_add_output_saturate_shards_blocks_and_status_inference(tmp_path, capsys):
+    pages = [PAGE | {"page_id": str(i), "image_relpath": f"{i}.png"} for i in range(5)]
+    work = tmp_path / "work"
+    ws = Workspace.create(open_store(work), table(*pages))
+    directory = tmp_path / "saturate"
+    directory.mkdir()
+    blocks = [{"label": "body", "text": "hello"}]
+    pq.write_table(
+        pa.table(
+            {
+                "id": ["0", "1"],
+                "markdown": ["hello", "[OCR ERROR]"],
+                "layout_blocks": [blocks, None],
+                "image": [b"not needed", b"not needed"],
+                "finish_reason": [None, "length"],
+            }
+        ),
+        directory / "part-000.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "page_id": ["2", "3", "4"],
+                "text": ["", "fragment", "  "],
+                "error": ["boom", "", None],
+                "finish_reason": ["length", "length", None],
+            }
+        ),
+        directory / "second.parquet",
+    )
+    args = ["add-output", work, "--run-id", "ocr", "--model-name", "m", "--input", directory]
+    with patch.object(
+        pq.ParquetFile, "iter_batches", autospec=True, side_effect=pq.ParquetFile.iter_batches
+    ) as stream:
+        result = run_cli(capsys, *args, envelope=True)
+    assert stream.call_count == 2 and "image" not in stream.call_args_list[0].kwargs["columns"]
+    assert len(result["warnings"]) == 1 and "inferred status" in result["warnings"][0]
+    assert result["data"]["status_counts"] == {"ok": 1, "error": 2, "truncated": 1, "empty": 1}
+    rows = ws.read_outputs("ocr").to_pylist()
+    assert [row["status"] for row in rows] == ["ok", "error", "error", "truncated", "empty"]
+    assert json.loads(rows[0]["blocks_json"]) == blocks
+    assert all(row["blocks_json"] is None for row in rows[1:])
+    assert "error" not in rows[0] and "image" not in rows[0]
+    with pytest.raises(SchemaValidationError, match="No Parquet"):
+        read_input(work, "outputs")
+
+
+@pytest.mark.parametrize("suffix", ["csv", "jsonl", "parquet"])
+def test_output_aliases_single_file_and_explicit_status(workspace, tmp_path, suffix):
+    source = tmp_path / f"output.{suffix}"
+    row = {"id": "p1", "markdown": "", "layout_blocks": {"kind": "heading"}}
+    if suffix == "csv":
+        source.write_text("id,markdown,layout_blocks\np1,,[]\n")
+    elif suffix == "jsonl":
+        source.write_text(json.dumps(row))
+    else:
+        pq.write_table(table(row), source)
+    with pytest.warns(UserWarning, match="inferred status"):
+        outputs = read_input(source, "outputs")
+    workspace.add_output("one", outputs, model_name="m")
+    stored = workspace.read_outputs("one").to_pylist()[0]
+    assert stored["status"] == "empty"
+    assert json.loads(stored["blocks_json"]) == ([] if suffix == "csv" else [row["layout_blocks"]])
+    explicit = table(
+        OUTPUT | {"error": "not empty", "finish_reason": "length", "blocks_json": None}
+    )
+    assert workspace.add_output("two", explicit, model_name="m")["status_counts"] == {"ok": 1}
+
+
+@given(st.sampled_from(["ok", "error", "empty", "truncated"]), st.booleans())
+def test_output_inference_respects_explicit_status(status, explicit):
+    raw = {"ok": "Hello", "error": "[OCR ERROR]", "empty": "  ", "truncated": "cut"}[status]
+    row = {
+        "page_id": "p1",
+        "raw_text": raw,
+        "finish_reason": "length" if status == "truncated" else None,
+    }
+    if explicit:
+        row["status"] = "timeout"
+    with TemporaryDirectory() as root:
+        workspace = Workspace.create(open_store(root), table(PAGE))
+        messages = []
+        manifest = workspace.add_output("one", table(row), model_name="m", messages=messages)
+        assert manifest["status_counts"] == {("timeout" if explicit else status): 1}
+        assert bool(messages) is not explicit
+
+
+@pytest.mark.parametrize("suffix", ["csv", "jsonl", "parquet"])
+def test_init_rules_contract_hashes_and_privacy(tmp_path, capsys, suffix):
+    import csv
+
+    metadata, gt = tmp_path / "pages.parquet", tmp_path / "gt.parquet"
+    pq.write_table(table(PAGE), metadata)
+    pq.write_table(table(GT), gt)
+    rules = tmp_path / f"rules.{suffix}"
+    second = RULE | {"rule_id": "r2", "page_id": "*", "rule_type": "absent", "severity": "soft"}
+    rows = [RULE, second, RULE | {"rule_id": "r3"}]
+    if suffix == "csv":
+        with rules.open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(RULE))
+            writer.writeheader()
+            writer.writerows(rows)
+    elif suffix == "jsonl":
+        rules.write_text("\n".join(map(json.dumps, rows)))
+    else:
+        pq.write_table(table(*rows), rules)
+    work = tmp_path / "work"
+    report = run_cli(capsys, "init", work, "--metadata", metadata, "--gt", gt, "--rules", rules)
+    assert report["rules_rows"] == 3 and "Hello" not in str(report)
+    assert run_cli(capsys, "schema", "rules")["rules"] == SCHEMAS["rules"]
+    ws = Workspace(open_store(work))
+    assert ws.read_rules().to_pylist() == rows
+    config = json.loads(ws.store.read_bytes("workspace.json"))
+    for name in ("rules", "gt"):
+        path = f"{name}/{name}.parquet"
+        original = ws.store.read_bytes(path)
+        assert config[name + "_sha256"] == hashlib.sha256(original).hexdigest()
+        ws.store.write_bytes(path, b"changed")
+        with pytest.raises(SchemaValidationError, match=name + "_sha256"):
+            ws.inspect()
+        ws.store.write_bytes(path, original)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"page_id": "unknown"},
+        {"rule_id": " "},
+        {"rule_id": "r1"},
+        {"rule_type": "unsafe"},
+        {"category": " "},
+        {"severity": "high"},
+        {"params_json": "[1]"},
+        {"params_json": "{bad"},
+        {"params_json": json.dumps({"regex": True, "pattern": "["})},
+        {"params_json": json.dumps({"regex": True, "pattern": "X" * 501})},
+        {"params_json": json.dumps({"regex": "true", "pattern": "X"})},
+        {"rule_type": "order", "params_json": json.dumps({"before": "abc"})},
+        {
+            "rule_type": "max_occurrences",
+            "params_json": json.dumps({"pattern": "a", "max_count": -1}),
+        },
+        {"rule_type": "length_range", "params_json": json.dumps({"min_chars": 5, "max_chars": 0})},
+    ],
+)
+def test_private_rules_validation(tmp_path, change):
+    invalid = RULE | {"rule_id": "other"} | change
+    with pytest.raises(SchemaValidationError):
+        Workspace.create(open_store(tmp_path), table(PAGE), rules=table(RULE, invalid))
+    assert not list(tmp_path.iterdir())
+
+
+def test_rule_types_and_default_hard_severity(tmp_path):
+    params = {
+        "present": {"regex": True, "pattern": "a" * 500},
+        "absent": {"pattern": "b"},
+        "order": {"before": "first", "after": "second"},
+        "max_occurrences": {"pattern": "one"},
+        "blank_expect_empty": {},
+        "length_range": {"min_chars": 1, "max_chars": 10},
+    }
+    rows = [
+        RULE | {"rule_id": kind, "rule_type": kind, "params_json": json.dumps(obj)}
+        for kind, obj in params.items()
+    ]
+    rules = table(*rows).drop_columns(["severity"])
+    ws = Workspace.create(open_store(tmp_path), table(PAGE), rules=rules)
+    assert ws.read_rules().to_pylist() == rows
+
+
+def test_human_inspect_prints_full_sibling_names(workspace, tmp_path, capsys):
+    models = ["lighton3_08b", "lighton3_4b"]
+    for name in models:
+        workspace.add_output(name, table(OUTPUT), model_name=name)
+    text = run_cli(capsys, "inspect", tmp_path, as_json=False)
+    assert all(f'{name}: "{name}"' in text for name in models)
+    assert len(text.splitlines()) <= 7
+
+
+@pytest.mark.parametrize("path", ["pages/images", ".../p.png", "%2e%2e/x.png", "~x/p.png"])
+def test_allowed_image_relpaths_with_verified_png_bytes(tmp_path, path):
+    source = tmp_path / "src"
+    target = source / path
+    target.parent.mkdir(parents=True)
+    Image.new("RGB", (1, 2)).save(target, format="PNG")
+    metadata = table(PAGE | {"image_relpath": path}).drop_columns(
+        ["image_sha256", "width", "height"]
+    )
+    ws = Workspace.create(open_store(tmp_path / "work"), metadata, images_dir=source)
+    assert ws.read_page_image_bytes("p1") == target.read_bytes()
+
+
+def test_immutable_output_rejects_mismatched_snapshot_and_removed_overwrite(workspace):
+    original = workspace.add_output("a", table(OUTPUT), model_name="m")
+    manifest = json.dumps(original | {"snapshot_id": "f" * 64}).encode()
+    workspace.store.write_bytes("outputs/a/manifest.json", manifest)
+    with pytest.raises(WorkspaceError, match="immutable") as err:
+        workspace.add_output("a", table(OUTPUT), model_name="m")
+    assert err.value.exit_code == 1 and "--run-id" in err.value.remediation_command
+    with pytest.raises(TypeError, match="overwrite"):
+        workspace.add_output("a", table(OUTPUT), model_name="m", overwrite=True)
+    assert workspace.store.read_bytes("outputs/a/manifest.json") == manifest
+
+
+def test_output_alias_precedence_and_native_list_blocks(workspace):
+    row = OUTPUT | {"id": "other", "markdown": "fallback", "blocks_json": [{"type": "title"}]}
+    workspace.add_output("a", table(row), model_name="model")
+    assert workspace.read_outputs("a").to_pylist() == [
+        OUTPUT | {"blocks_json": '[{"type":"title"}]'}
+    ]

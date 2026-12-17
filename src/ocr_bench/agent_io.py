@@ -14,6 +14,19 @@ EXIT_RUNTIME_OR_USAGE = 2
 EXIT_PARTIAL = 3
 
 
+def redact_secret(obj: Any, secret: str | None) -> Any:
+    """Redact values and keys, including secrets embedded in otherwise public fields."""
+    if not secret:
+        return obj
+    if isinstance(obj, str):
+        return obj.replace(secret, "[REDACTED]")
+    if isinstance(obj, dict):
+        return {redact_secret(k, secret): redact_secret(v, secret) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [redact_secret(v, secret) for v in obj]
+    return obj
+
+
 class OcrBenchError(Exception):
     default_exit_code = EXIT_VALIDATION_OR_GATE
 
@@ -32,6 +45,13 @@ class OcrBenchError(Exception):
         self.remediation_command = remediation_command
         self.details = details or {}
         self.exit_code = self.default_exit_code if exit_code is None else exit_code
+
+    def redact(self, secret: str | None) -> None:
+        self.message = redact_secret(self.message, secret)
+        self.args = (self.message,)
+        self.hint = redact_secret(self.hint, secret)
+        self.remediation_command = redact_secret(self.remediation_command, secret)
+        self.details = redact_secret(self.details, secret)
 
 
 class WorkspaceError(OcrBenchError):
@@ -253,11 +273,37 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "gt_version": "v1",
         },
     },
+    "rules": {
+        "fields": {
+            **_fields("rule_id page_id"),
+            "rule_type": _field(
+                enum=[
+                    "present",
+                    "absent",
+                    "order",
+                    "max_occurrences",
+                    "blank_expect_empty",
+                    "length_range",
+                ]
+            ),
+            **_fields("params_json category"),
+            "severity": {**_field(enum=["hard", "soft"]), "default": "hard"},
+        },
+        "example": {
+            "rule_id": "r1",
+            "page_id": "p1",
+            "rule_type": "present",
+            "params_json": '{"pattern":"Hello"}',
+            "category": "hygiene",
+            "severity": "hard",
+        },
+    },
     "outputs": {
         "fields": {
             **_fields("page_id raw_text"),
             "status": _field(enum=OUTPUT_STATUSES),
             "finish_reason": _field(optional=True),
+            "blocks_json": _field(optional=True),
             **_fields("input_tokens output_tokens", "int64", optional=True),
         },
         "example": {"page_id": "p1", "raw_text": "Hello", "status": "ok"},
@@ -308,9 +354,14 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "is_auto_tie": False,
         },
         "epoch": {
-            "fields": {**_JUDGE_FIELDS, **_fields("snapshot_id judge_slug created_at")},
+            "fields": {
+                **_JUDGE_FIELDS,
+                **_fields("snapshot_id judge_slug created_at"),
+                "output_digests": _field("object"),
+            },
             "example": {
                 **_JUDGE_EXAMPLE,
+                "output_digests": {},
                 "snapshot_id": "a" * 64,
                 "judge_slug": "judge",
                 "created_at": _CREATED_AT,
