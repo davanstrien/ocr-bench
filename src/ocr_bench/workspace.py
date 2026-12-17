@@ -196,7 +196,7 @@ class BucketWorkspaceStore:
             )
 
     def _check_visibility(self) -> None:
-        # Local workspaces and legacy commands also support pre-bucket Hub clients.
+        # Keep local workspaces usable with pre-Bucket Hub clients.
         from huggingface_hub.errors import BucketNotFoundError
 
         try:

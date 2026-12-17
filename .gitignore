@@ -13,3 +13,7 @@ dist/
 .playwright-mcp/
 NEXT_SESSION_PROMPT.md
 *.json.bak
+
+# Lean sources and dependency manifest only
+formal/lean/.lake/
+!formal/lean/lake-manifest.json

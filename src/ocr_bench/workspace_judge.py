@@ -22,6 +22,7 @@ from ocr_bench.backends import (
     JudgeBackend,
     default_judge_spec,
     has_endpoint_or_credentials,
+    hash_judge_specs,
     parse_judge_spec,
     unsafe_model_label,
 )
@@ -44,6 +45,7 @@ from ocr_bench.judge import (
     DEFAULT_MIN_CHARS,
     MAX_IMAGE_DIM,
     MAX_OCR_TEXT_LENGTH,
+    PREPROCESSING_VERSION,
     Comparison,
     build_messages,
     build_prompt,
@@ -53,7 +55,6 @@ from ocr_bench.judge import (
     normalize_for_judge,
     prompt_hash,
 )
-from ocr_bench.publish import PREPROCESSING_VERSION, hash_judge_specs
 from ocr_bench.score import (
     PageOutput,
     iter_runs,

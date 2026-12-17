@@ -7,10 +7,8 @@ import copy
 import hashlib
 import os
 import re
-from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from itertools import zip_longest
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -19,7 +17,6 @@ import structlog
 from huggingface_hub import InferenceClient
 from openai import APIConnectionError, OpenAI
 
-from ocr_bench.elo import VALID_WINNERS
 from ocr_bench.judge import JUDGE_SCHEMA, Comparison, parse_judge_output
 
 logger = structlog.get_logger()
@@ -537,6 +534,11 @@ class OpenAICompatibleJudge(JudgeBackend):
 DEFAULT_JUDGE = "Qwen/Qwen3.8-27B"
 
 
+def hash_judge_specs(judge_specs: list[str]) -> list[str]:
+    """Pin potentially sensitive judge specs in an epoch without storing endpoint URLs."""
+    return [hashlib.sha256(spec.encode()).hexdigest() for spec in judge_specs]
+
+
 def default_judge_spec() -> str:
     """Return the active default judge spec (``OCR_BENCH_JUDGE`` or ``DEFAULT_JUDGE``)."""
     return os.environ.get("OCR_BENCH_JUDGE", "").strip() or DEFAULT_JUDGE
@@ -661,70 +663,3 @@ def parse_judge_spec(
         concurrency=concurrency,
         reasoning_effort=reasoning_effort,
     )
-
-
-# ---------------------------------------------------------------------------
-# Jury aggregation
-# ---------------------------------------------------------------------------
-
-
-def aggregate_jury_votes(
-    all_results: list[list[dict[str, str]]],
-    judge_names: list[str],
-) -> list[dict[str, Any]]:
-    """Aggregate votes from multiple judges using strict-majority voting.
-
-    Requires a strict majority of *valid* votes (``> len(votes) / 2``); splits
-    (e.g. A/B with one failed judge) and mere pluralities (e.g. 2-1-1) resolve
-    to ``"tie"``. ``agreement`` is always reported as
-    ``"<verdict_votes>/<total_judges>"`` so failed judges stay visible in the
-    denominator (for example ``"0/3"`` on an A/B split with one failed judge,
-    or ``"1/3"`` when only one of three judges returned a valid verdict).
-
-    Args:
-        all_results: List of result lists, one per judge. Each inner list
-            has one dict per comparison.
-        judge_names: Names of the judges (same order as *all_results*).
-
-    Returns:
-        One dict per comparison with ``winner``, ``reason``, and ``agreement``,
-        or ``{}`` if no judge produced a valid verdict.
-    """
-    if not all_results:
-        return []
-
-    n_judges = len(judge_names)
-    aggregated: list[dict[str, Any]] = []
-
-    # Transpose judge-major results to comparison-major; a judge that
-    # returned a short list pads out with failures.
-    for judge_results in zip_longest(*all_results, fillvalue={}):
-        votes: list[str] = []
-        reasons: list[str] = []
-        for name, result in zip(judge_names, judge_results, strict=True):
-            winner = result.get("winner", "")
-            if winner in VALID_WINNERS:
-                votes.append(winner)
-                reasons.append(f"{name}: {result.get('reason', '')}")
-
-        if not votes:
-            aggregated.append({})
-            continue
-
-        counter = Counter(votes)
-        top_winner, top_count = counter.most_common(1)[0]
-        # Require a strict majority of valid votes (> 50%); splits and mere
-        # pluralities (e.g. 2-1-1) resolve to "tie".
-        verdict = top_winner if top_count > len(votes) / 2 else "tie"
-        verdict_votes = counter.get(verdict, 0)
-        agreement = f"{verdict_votes}/{n_judges}"
-
-        aggregated.append(
-            {
-                "winner": verdict,
-                "reason": "; ".join(reasons),
-                "agreement": agreement,
-            }
-        )
-
-    return aggregated

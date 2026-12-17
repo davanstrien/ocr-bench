@@ -1,0 +1,5 @@
+name = "ocr-bench"
+defaultTargets = ["OcrBench"]
+
+[[lean_lib]]
+name = "OcrBench"

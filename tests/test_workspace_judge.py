@@ -413,4 +413,4 @@ def test_multiple_explicit_endpoints_use_distinct_placeholders(tmp_path, monkeyp
 def test_workspace_judge_rejects_dataset_flags(tmp_path, flag):
     ws = _images(tmp_path)
     error = invoke("judge", ws.store.location, flag, "--dry-run", code=2)["error"]
-    assert "Dataset-only" in error["message"] and "--runs" in error["hint"]
+    assert error["type"] == "UsageError" and flag in error["message"]

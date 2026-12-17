@@ -20,6 +20,10 @@ from PIL import Image
 
 logger = logging.getLogger(__name__)
 
+# Bump for changes to judge-visible preprocessing, pair filtering or auto-ties.
+# Workspace epochs pin this version and refuse incompatible resumes.
+PREPROCESSING_VERSION = 3
+
 # --- Error sentinels ---
 #
 # OCR scripts write a placeholder string when a page fails (e.g. an image that
@@ -254,7 +258,7 @@ def prompt_hash(prompt_template: str) -> str:
 
     Hashes the template (with its ``{ocr_text_a}`` placeholders intact), not a
     formatted instance, so every run using the same profile yields the same
-    hash. Recorded in the results metadata for provenance.
+    hash. Recorded in the judge epoch for provenance.
     """
     return hashlib.sha256(prompt_template.encode()).hexdigest()[:12]
 
@@ -266,7 +270,6 @@ def validate_prompt_template(template: str) -> None:
     no other format fields — any unknown ``{field}`` or a stray unescaped brace
     would crash ``str.format`` at judge time. This mirrors how ``build_prompt``
     formats the template, so a template that passes here is safe to judge with.
-    Used to vet user-supplied ``--criteria-file`` templates before a run starts.
     """
     try:
         template.format(ocr_text_a="A", ocr_text_b="B")
@@ -987,10 +990,8 @@ def sample_indices(dataset_len: int, max_samples: int | None = None, seed: int =
     With ``max_samples`` below the dataset length, this is a seeded random sample.
     Otherwise it is every row, in dataset order.
 
-    The page and OCR fingerprints hash rows in this order, and ``share`` recomputes
-    it from the results metadata, so the output must stay the same for the same
-    arguments. The order in which ``judge`` visits the rows is separate: see
-    :func:`judging_order`.
+    Selection is independent of the order in which the judge visits the rows:
+    see :func:`judging_order`.
 
     Args:
         dataset_len: Total number of rows in the dataset.
@@ -1011,13 +1012,9 @@ def sample_indices(dataset_len: int, max_samples: int | None = None, seed: int =
 def judging_order(indices: list[int], seed: int = 42) -> list[int]:
     """Return ``indices`` in a seeded random order for judging.
 
-    ``judge`` visits the sample in this order. A ``--max-comparisons`` budget or
-    adaptive stopping can end a run before every row is visited, and datasets are
-    often sorted (by collection, decade or document). In dataset order, an early
-    stop would leave out whole groups. In a random order, the judged rows are a
-    random subset of the sample.
-
-    The sample itself, and so the fingerprints, does not change.
+    A ``--max-comparisons`` budget can end judging before every row is visited.
+    Shuffling avoids systematically omitting whole groups when the page manifest
+    is sorted by collection, decade or document. Page indices remain unchanged.
 
     The shuffle uses its own random stream, derived from ``seed``. Reusing the
     stream that drew the sample would correlate the two: in a 2-page sample of
@@ -1114,8 +1111,7 @@ def build_comparisons(
     col_names = list(ocr_columns.keys())
     model_names = list(ocr_columns.values())
     # Comparisons, display order and ratings are keyed by model name. Two
-    # columns with one name cannot be told apart (the dataset loaders rename
-    # such columns before they get here).
+    # columns with one name cannot be told apart.
     if len(set(model_names)) != len(model_names):
         repeated = sorted({name for name in model_names if model_names.count(name) > 1})
         raise ValueError(f"Two OCR columns have the same model name: {', '.join(repeated)}")

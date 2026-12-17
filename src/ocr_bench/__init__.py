@@ -1,4 +1,4 @@
-"""OCR model evaluation toolkit — VLM-as-judge with per-dataset leaderboards."""
+"""Evaluate OCR outputs in private workspaces with ground truth, rules or VLM judges."""
 
 from importlib.metadata import PackageNotFoundError, version
 

@@ -7,35 +7,27 @@ import json
 import math
 import re
 import unicodedata
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from huggingface_hub import HfApi
+from huggingface_hub import CommitOperationAdd, CommitOperationDelete, DatasetCard, HfApi
+from huggingface_hub.errors import RepositoryNotFoundError
+from huggingface_hub.utils import HFValidationError, validate_repo_id
 
 from ocr_bench import __version__
 from ocr_bench.agent_io import COMMITMENT_SCHEME, SCHEMAS, PrivacyError, WorkspaceError
-from ocr_bench.backends import has_endpoint_or_credentials, unsafe_model_label
+from ocr_bench.backends import (
+    REASONING_EFFORT_CHOICES,
+    has_endpoint_or_credentials,
+    unsafe_model_label,
+)
 from ocr_bench.elo import FailurePolicy
+from ocr_bench.judge import CRITERIA_PROFILES
 from ocr_bench.rules import evaluate_rules
 from ocr_bench.score import NormalizeMode, sample_size, score_workspace, select_pages
-from ocr_bench.share import (
-    CHUNK,
-    MIN_DISTINCT_ALNUM,
-    SHARE_TAG,
-    PushResult,
-    ShareError,
-    _check_alias,
-    _check_dest,
-    _file_views,
-    _md,
-    _public_criteria,
-    _public_reasoning_effort,
-    _push_board,
-    _windows,
-)
 from ocr_bench.workspace import LocalWorkspaceStore, Row, Workspace
 from ocr_bench.workspace_judge import (
     JudgeInputs,
@@ -44,6 +36,12 @@ from ocr_bench.workspace_judge import (
     validate_epoch_votes,
 )
 
+SHARE_TAG = "ocr-bench-share"
+LINE_BREAKS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+MARKDOWN_SPECIAL = "\\`*_[]<>|"
+MAX_LABEL_LENGTH = 64
+CHUNK = 32
+MIN_DISTINCT_ALNUM = 4
 _BOARD = SCHEMAS["board"]
 _PREFIX = {"gt": "gt", "rules": "rules", "judge": "elo"}
 _ALLOWED = ("README.md", *_BOARD)
@@ -57,6 +55,49 @@ class SharePlan:
     files: dict[str, bytes]
     # Retain only a seal of the verified bytes, never the private texts or salt.
     _verified_digests: frozenset[tuple[str, bytes]] = field(repr=False)
+
+
+def _share_error(message: str) -> WorkspaceError:
+    return WorkspaceError(message, remediation_command="ocr-bench share --help")
+
+
+def _validate_board_repo(dest: str) -> None:
+    # A bare name would be created under the token's namespace, then not found again
+    # under the bare name, leaving an empty repo behind. The card shows the id, so it
+    # must be a valid Hub repo id; validate_repo_id lets a trailing newline through.
+    try:
+        validate_repo_id(dest)
+        # validate_repo_id's \w also matches non-ASCII letters, which the Hub refuses.
+        valid = dest.count("/") == 1 and dest == dest.strip() and dest.isascii()
+    except HFValidationError:
+        valid = False
+    if not valid:
+        raise _share_error(
+            f"Give the board repo as namespace/name (for example me/board), not {dest!r}."
+        )
+
+
+def _check_alias(alias: str) -> str:
+    alias = alias.strip()
+    if not alias or len(alias) > MAX_LABEL_LENGTH or any(char in LINE_BREAKS for char in alias):
+        raise _share_error(f"--alias must be 1–{MAX_LABEL_LENGTH} characters on one line.")
+    return alias
+
+
+def _public_criteria(criteria: str) -> str:
+    """Publish only built-in criteria profile names; map anything else to ``custom``."""
+    return criteria if criteria in CRITERIA_PROFILES else "custom"
+
+
+def _public_reasoning_effort(value: object) -> str | None:
+    """Publish only known ``--reasoning-effort`` choices; drop unexpected values."""
+    return value if isinstance(value, str) and value in REASONING_EFFORT_CHOICES else None
+
+
+def _md(value: object) -> str:
+    """A value as plain text in a markdown table cell."""
+    text = "".join(" " if char in LINE_BREAKS else char for char in str(value))
+    return "".join("\\" + char if char in MARKDOWN_SPECIAL else char for char in text)
 
 
 def _project(row: Row, fields: Row) -> Row:
@@ -306,6 +347,40 @@ def _check_row(row: Row, fields: Row) -> bool:
     )
 
 
+def _strings(value: object) -> Iterator[str]:
+    """Every string in a decoded JSON value: dict keys and string leaves."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield str(key)
+            yield from _strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+
+
+def _windows(text: str) -> set[str]:
+    return {text[i : i + CHUNK] for i in range(len(text) - CHUNK + 1)}
+
+
+def _file_views(path: str, data: bytes) -> list[str]:
+    """The texts to search in a file: its raw text plus every decoded JSON string.
+
+    JSON escapes newlines and quotes, so a copied fragment can be absent from
+    the raw text and present in a decoded value.
+    """
+    text = data.decode("utf-8")
+    views = [text]
+    if path.endswith(".jsonl"):
+        for line in text.split("\n"):
+            if line:
+                views.extend(_strings(json.loads(line)))
+    elif path.endswith(".json"):
+        views.extend(_strings(json.loads(text)))
+    return views
+
+
 def _private_texts(workspace: Workspace, epochs: list[Row]) -> Iterable[str]:
     for manifest in workspace.output_manifests():
         yield from workspace.read_outputs(manifest["output_run_id"])["raw_text"].to_pylist()
@@ -516,11 +591,8 @@ def plan_workspace_share(
     """Plan entirely offline from workspace metadata, outputs and completed votes."""
     pages = select_pages(workspace, split, "share")
     split = next(iter(pages.values()))["split"]
-    try:
-        _check_dest(board_repo)
-        alias = _check_alias(alias)
-    except ShareError as exc:
-        raise WorkspaceError(str(exc), remediation_command="ocr-bench share --help") from exc
+    _validate_board_repo(board_repo)
+    alias = _check_alias(alias)
     epochs = workspace.epochs()
     epoch_id = epoch_id or workspace.active_epoch_id
     if lanes is None:
@@ -609,13 +681,113 @@ def write_share_dry_run(plan: SharePlan, output_dir: Path) -> list[Path]:
     return [directory / name for name in plan.files]
 
 
+@dataclass
+class PushResult:
+    repo_id: str
+    created: bool
+    private: bool
+
+
+def _is_share_card(readme: str) -> bool:
+    try:
+        tags = DatasetCard(readme).data.to_dict().get("tags") or []
+    except Exception:
+        return False
+    return isinstance(tags, list) and SHARE_TAG in tags
+
+
+def _destination_files(
+    api: HfApi, dest: str, alias: str, replace: bool
+) -> tuple[str, list[str], bool] | None:
+    """(revision, files, is_private) of an existing destination, or None when missing.
+
+    Refuses a repo with files that share does not write, or whose card lacks the
+    ``ocr-bench-share`` tag. Refuses a board of another alias unless ``replace``.
+    """
+    try:
+        info = api.repo_info(dest, repo_type="dataset")
+    except RepositoryNotFoundError:
+        return None
+    repo_id = getattr(info, "id", None)
+    if isinstance(repo_id, str) and repo_id.casefold() != dest.casefold():
+        raise _share_error(f"Expected board_repo {dest}, got {repo_id}.")
+    revision = info.sha
+    if not revision:
+        raise _share_error(f"Could not read the current revision of {dest}.")
+    is_private = bool(info.private)
+    files = api.list_repo_files(dest, repo_type="dataset", revision=revision)
+    content = [path for path in files if path != ".gitattributes"]
+    if not content:
+        return revision, files, is_private
+    foreign = sorted(set(content) - set(_ALLOWED))
+    readme = ""
+    if "README.md" in content:
+        readme = Path(
+            api.hf_hub_download(dest, "README.md", repo_type="dataset", revision=revision)
+        ).read_text()
+    if foreign or not _is_share_card(readme):
+        raise _share_error(
+            f"{dest} has files that `ocr-bench share` did not write. Choose a new or empty repo."
+        )
+    if "board.json" in content:
+        path = api.hf_hub_download(dest, "board.json", repo_type="dataset", revision=revision)
+        try:
+            board = json.loads(Path(path).read_text())
+        except (ValueError, RecursionError) as exc:
+            raise _share_error(f"Invalid board.json in {dest}.") from exc
+        # Legacy boards recorded only the alias. Never override a declared identity.
+        if (
+            not isinstance(board, dict)
+            or not isinstance(board.get("alias"), str)
+            or not board["alias"].strip()
+            or any(board[key] != dest for key in ("repo", "board_repo") if key in board)
+        ):
+            raise _share_error(f"Invalid board.json or mismatched board_repo for {dest}.")
+        current = board["alias"]
+        if current != alias and not replace:
+            raise _share_error(
+                f"{dest} holds the board of '{current}'. Pass --replace to replace it "
+                f"with '{alias}', or choose another repo."
+            )
+    return revision, files, is_private
+
+
 def push_workspace_share(
     plan: SharePlan, *, public: bool = False, replace: bool = False, api: HfApi | None = None
 ) -> PushResult:
+    """Commit verified bytes against the exact revision that passed the destination guards."""
     verify_workspace_share_privacy(plan)
-    try:
-        return _push_board(
-            plan.board_repo, plan.alias, plan.files.copy(), _ALLOWED, public, replace, api
+    dest, alias, files = plan.board_repo, plan.alias, plan.files.copy()
+    api = api or HfApi()
+    existing = _destination_files(api, dest, alias, replace)
+    created = existing is None
+    if existing is None:
+        api.create_repo(dest, repo_type="dataset", private=not public, exist_ok=False)
+        # Check the new repo too: another writer could commit before this read.
+        existing = _destination_files(api, dest, alias, replace)
+        if existing is None:
+            raise _share_error(f"{dest} was not found after it was created.")
+    revision, present, checked_private = existing
+    if not public and not checked_private:
+        state = "is public after creation" if created else "exists and is public"
+        raise _share_error(
+            f"{dest} {state}, and --public was not passed. Nothing was written. "
+            "Pass --public to write to a public board repo, or choose a private repo."
         )
-    except ShareError as exc:
-        raise WorkspaceError(str(exc), remediation_command="ocr-bench share --help") from exc
+    operations: list[CommitOperationAdd | CommitOperationDelete] = [
+        CommitOperationAdd(path_in_repo=path, path_or_fileobj=data) for path, data in files.items()
+    ]
+    operations += [
+        CommitOperationDelete(path_in_repo=path)
+        for path in _ALLOWED
+        if path in present and path not in files
+    ]
+    api.create_commit(
+        dest,
+        repo_type="dataset",
+        operations=operations,
+        commit_message=f"ocr-bench share: {alias}",
+        parent_commit=revision,
+    )
+    is_private = bool(api.repo_info(dest, repo_type="dataset").private)
+    return PushResult(repo_id=dest, created=created, private=is_private)

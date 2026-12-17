@@ -853,7 +853,7 @@ def test_doctor_no_implicit_probe_and_no_token_leak(capsys, monkeypatch, tmp_pat
 
 def test_help_workflow_exit_legend_and_examples(capsys):
     parser = cli.build_parser()
-    assert "init → add-output → audit → score | judge → share" in parser.format_help()
+    assert "init → add-output → audit → score | rules | judge → share" in parser.format_help()
     for text in ("0 success", "1 validation", "2 runtime", "3 partial"):
         assert text in parser.format_help()
     for command in ["init", "add-output", "inspect", "schema", "doctor"]:

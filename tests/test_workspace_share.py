@@ -6,8 +6,10 @@ import unicodedata
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 import pytest
+from huggingface_hub.errors import RepositoryNotFoundError
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -21,7 +23,6 @@ from ocr_bench.workspace_share import (
     write_share_dry_run,
 )
 from tests.test_score import add, invoke, make_workspace
-from tests.test_share import RecordingApi, _existing
 from tests.test_workspace import EPOCH, GT, OUTPUT, PAGE, RULE, VOTE, table
 
 REPO = "me/board"
@@ -282,6 +283,65 @@ def test_rolling_reason_fragments_all_offsets_rejected(start):
         ws = _hybrid(Path(tmp))
         with pytest.raises(PrivacyError, match="fragment"):
             _plan(ws, alias="x" + REASON[start : start + 32] + "y")
+
+
+SHARE_CARD = "---\ntags:\n  - ocr-bench\n  - ocr-bench-share\n---\n# OCR board\n"
+
+
+def _missing(repo_id):
+    response = SimpleNamespace(status_code=404, headers={}, request=None)
+    return RepositoryNotFoundError(f"{repo_id} not found", response=response)
+
+
+class RecordingApi:
+    """Records every Hub call. ``repos`` maps id -> {"private", "files", "readme", ...}."""
+
+    def __init__(self, repos=None):
+        self.repos = repos or {}
+        self.calls: list[tuple] = []
+
+    def repo_info(self, repo_id, repo_type=None):
+        self.calls.append(("repo_info", repo_id))
+        if repo_id not in self.repos:
+            raise _missing(repo_id)
+        repo = self.repos[repo_id]
+        return SimpleNamespace(private=repo["private"], sha=repo.get("sha", "sha-1"))
+
+    def list_repo_files(self, repo_id, repo_type=None, revision=None):
+        self.calls.append(("list_repo_files", repo_id, revision))
+        return list(self.repos[repo_id]["files"])
+
+    def hf_hub_download(self, repo_id, filename, repo_type=None, revision=None):
+        self.calls.append(("hf_hub_download", repo_id, filename, revision))
+        repo = self.repos[repo_id]
+        path = repo["tmp"] / filename
+        if filename == "README.md":
+            path.write_text(repo["readme"])
+        else:
+            path.write_text(json.dumps({"alias": repo.get("alias", "gov-scans-v1")}))
+        return str(path)
+
+    def create_repo(self, repo_id, repo_type=None, private=None, exist_ok=False):
+        self.calls.append(("create_repo", repo_id, private))
+        self.repos[repo_id] = {"private": bool(private), "files": [".gitattributes"]}
+
+    def create_commit(
+        self, repo_id, repo_type=None, operations=(), commit_message="", parent_commit=None
+    ):
+        self.calls.append(("create_commit", repo_id, list(operations), parent_commit))
+
+
+def _existing(tmp_path, files, readme=SHARE_CARD, private=True, alias="gov-scans-v1"):
+    return {
+        "me/board": {
+            "private": private,
+            "sha": "sha-checked",
+            "files": [".gitattributes", *files],
+            "readme": readme,
+            "alias": alias,
+            "tmp": tmp_path,
+        }
+    }
 
 
 def test_push_creates_private_atomic_and_guards_public_foreign_alias(tmp_path):

@@ -8,6 +8,11 @@ from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from typing import Any
 
+import httpx
+from rich.console import Console
+from rich.table import Table
+from rich.text import Text
+
 EXIT_OK = 0
 EXIT_VALIDATION_OR_GATE = 1
 EXIT_RUNTIME_OR_USAGE = 2
@@ -151,6 +156,111 @@ def emit_json_error(
 def emit_human_hints(next_steps: Iterable[NextStep]) -> None:
     for step in next_steps:
         print(f"Hint: {step.command}  # {step.reason}", file=sys.stderr)
+
+
+def emit_human_success(
+    command: str, data: dict, messages: Iterable[str], steps: Iterable[NextStep], status: str
+) -> None:
+    print(f"{command}: {status.upper()}")
+    if command == "inspect":
+        _print_inspect(data)
+    elif command in ("score", "rules", "audit"):
+        print_evaluation(command, data)
+    else:
+        for key, value in data.items():
+            print(f"{key}: {json.dumps(value, indent=2, ensure_ascii=False)}")
+    for warning in messages:
+        print(f"Warning: {warning}", file=sys.stderr)
+    emit_human_hints(steps)
+
+
+def print_evaluation(command: str, data: dict) -> None:
+    table = Table(title=Text(f"{command} — {data['split']} ({data['settings']['n_pages']} pages)"))
+    table.add_column("Output run", overflow="fold")
+    table.add_column("Model", overflow="fold")
+    table.add_column("Status", overflow="fold")
+    metrics = {
+        "score": ("cer_all", "bwer"),
+        "rules": ("pass_rate",),
+        "audit": ("error_rate", "loop_rate"),
+    }[command]
+    columns = ("coverage", *metrics)
+    for key in columns:
+        table.add_column(key, justify="right", overflow="fold")
+    for row in data["overall"]:
+        table.add_row(
+            Text(row["output_run_id"]),
+            Text(row["model_name"]),
+            row["status"],
+            *(f"{row[key]:.2%}" if row[key] is not None else "—" for key in columns),
+        )
+    Console().print(table)
+    if screen := data.get("screen"):
+        for model in screen["models"]:
+            peer = model["peer_agreement"]
+            agreement = "—" if peer is None else f"{peer:.2%}"
+            print(f"{model['name']}: {len(model['flagged'])} flagged; peer agreement {agreement}")
+
+
+def _print_inspect(data: dict) -> None:
+    print(f"Snapshot: {data['snapshot_id']}")
+    print(
+        f"{data['n_pages']} pages, {data['n_documents']} documents; "
+        f"splits: {json.dumps(data['split_counts'])}"
+    )
+    print(
+        f"GT: {data['gt_rows'] or 0} rows; rules: {data['rules_rows'] or 0}; "
+        f"epochs: {len(data['epochs'])}"
+    )
+    for run in data["outputs"]:
+        print(
+            f"{run['output_run_id']}: {json.dumps(run['model_name'], ensure_ascii=False)} "
+            f"({run['row_count']} pages) {json.dumps(run['status_counts'])}"
+        )
+
+
+def check_environment(judge_url: str | None) -> dict:
+    """Report dependency versions; only probe an explicitly requested judge URL."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        deps = {name: version(name) for name in ("huggingface-hub", "pyarrow", "datasets")}
+    except PackageNotFoundError as exc:
+        raise WorkspaceError(
+            f"Missing dependency: {exc.name}",
+            exit_code=EXIT_RUNTIME_OR_USAGE,
+            hint="Install ocr-bench and its dependencies.",
+            remediation_command="ocr-bench doctor --json",
+        ) from exc
+    data = {"python": sys.version.split()[0], "dependencies": deps}
+    if judge_url is not None:
+        if not judge_url.strip():
+            raise WorkspaceError(
+                "Expected a non-empty --judge-url.", exit_code=EXIT_RUNTIME_OR_USAGE
+            )
+        try:
+            response = httpx.head(judge_url, timeout=5.0)
+            if response.status_code in (404, 405):
+                response = httpx.get(judge_url.rstrip("/") + "/models", timeout=5.0)
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            raise WorkspaceError(
+                "Could not reach --judge-url.",
+                hint="Check the URL and network.",
+                remediation_command="ocr-bench doctor --help",
+                details={"reachable": False, "usable": False},
+                exit_code=EXIT_RUNTIME_OR_USAGE,
+            ) from exc
+        status = response.status_code
+        if not 200 <= status < 300:
+            raise WorkspaceError(
+                f"Judge reachable but not usable (HTTP {status}).",
+                details={"reachable": True, "usable": False, "judge_http_status": status},
+                hint="Check the judge endpoint, credentials and service health.",
+                remediation_command="ocr-bench doctor --help",
+                exit_code=EXIT_RUNTIME_OR_USAGE,
+            )
+        data.update(judge_http_status=status, reachable=True, usable=True)
+    return data
 
 
 SPLIT_POLICIES = ["document-disjoint", "none"]
