@@ -177,19 +177,30 @@ def _long_s_f_count(gt: list[str], ocr: list[str]) -> int:
     """Count affected words, not substitutions, allowing token insertions/deletions."""
     if not any("f" in word for word in ocr):
         return 0
-    # Anchor probable substitutions before aligning insertions and deletions.
-    alignment = Levenshtein.editops(
-        [word.translate(_LONG_S_KEY) for word in gt],
-        [word.translate(_LONG_S_KEY) for word in ocr],
-    )
+    # Match exact tokens first so insertions like ("see" vs "fee see" / "see fee")
+    # never consume an exact match as a false s->f substitution.
+    exact_blocks = Levenshtein.editops(gt, ocr).as_matching_blocks()
     count = 0
-    for block in alignment.as_matching_blocks():
-        for offset in range(block.size):
-            source, target = gt[block.a + offset], ocr[block.b + offset]
-            if source != target and all(
-                a == b or (a in "sſ" and b == "f") for a, b in zip(source, target, strict=True)
-            ):
-                count += 1
+    gt_pos = 0
+    ocr_pos = 0
+    for block in exact_blocks:
+        gt_gap = gt[gt_pos : block.a]
+        ocr_gap = ocr[ocr_pos : block.b]
+        if gt_gap and ocr_gap:
+            folded = Levenshtein.editops(
+                [word.translate(_LONG_S_KEY) for word in gt_gap],
+                [word.translate(_LONG_S_KEY) for word in ocr_gap],
+            )
+            for match in folded.as_matching_blocks():
+                for offset in range(match.size):
+                    source, target = gt_gap[match.a + offset], ocr_gap[match.b + offset]
+                    if source != target and all(
+                        a == b or (a in "sſ" and b == "f")
+                        for a, b in zip(source, target, strict=True)
+                    ):
+                        count += 1
+        gt_pos = block.a + block.size
+        ocr_pos = block.b + block.size
     return count
 
 

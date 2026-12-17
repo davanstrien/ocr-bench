@@ -44,7 +44,7 @@ def _characters(op: Any, arg: Any) -> frozenset[str]:
     if op is sre.IN:
         return frozenset().union(*(_characters(*item) for item in arg))
     if op is sre.SUBPATTERN:
-        return _characters(*arg[-1][0]) if arg[-1] else _ALL
+        return frozenset().union(*(_characters(*item) for item in arg[-1])) if arg[-1] else _ALL
     return _ALL
 
 
@@ -68,6 +68,8 @@ def _check_regex(
                 raise ValueError("repeats of empty matches")
             chars = _characters(*body[0])
             if maximum == sre.MAXREPEAT:
+                if body.getwidth() != (1, 1):
+                    raise ValueError("multi-character unbounded repeats")
                 if previous & chars:
                     raise ValueError("overlapping unbounded repeats")
                 previous = chars if minimum else previous | chars

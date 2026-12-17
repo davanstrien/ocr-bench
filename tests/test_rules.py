@@ -257,6 +257,7 @@ def test_external_rules_override_validate_and_warn(tmp_path, monkeypatch, capsys
         r".+.+",
         r"(\w*)\w+",
         r"a?" * 30 + "a" * 30,
+        r"^(?:ab)*ab(?:ab)*ab(?:ab)*z",
     ],
 )
 def test_unsafe_regex_rejected_at_ingestion_and_compilation(tmp_path, pattern):
@@ -271,7 +272,13 @@ def test_unsafe_regex_rejected_at_ingestion_and_compilation(tmp_path, pattern):
 
 @pytest.mark.parametrize(
     "pattern,raw",
-    [(r"\w+\s+\w+", "École Française"), (r"Chapter\s+\d+", "chapter 15"), (r"a+b+", "aaabb")],
+    [
+        (r"\w+\s+\w+", "École Française"),
+        (r"Chapter\s+\d+", "chapter 15"),
+        (r"a+b+", "aaabb"),
+        (r"\bſun\b", "The ſun rises"),
+        (r"\w+", "ſun"),
+    ],
 )
 def test_disjoint_regex_repeats_allowed(tmp_path, pattern, raw):
     ws = make_workspace(tmp_path, [rule("present", pattern=pattern, regex=True)], n=1)

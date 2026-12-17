@@ -294,6 +294,8 @@ def test_score_human_names_not_ellipsized(tmp_path, monkeypatch, capsys):
         ("soft fast", "soft sast", 0),
         ("supposed", "fuppofed fuppofed", 1),
         ("supposed", "fuppofing", 0),
+        ("see", "fee see", 0),
+        ("see", "see fee", 0),
     ],
 )
 def test_long_s_f_count_aligns_around_token_insertions_and_deletions(gt, ocr, expected):

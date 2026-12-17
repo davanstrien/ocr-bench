@@ -56,10 +56,12 @@ def _protect_long_s(
     used = set(text)
     for pattern in patterns.values():
         used.update(pattern.pattern)
-    sentinel = next((chr(i) for i in range(0xE000, 0xF900) if chr(i) not in used), None)
+    # Pick an unused caseless Unicode Lo letter (Vai syllables U+A500..U+A60B) so
+    # \w and \b still treat long-s as a word character without folding ſ to s.
+    sentinel = next((chr(i) for i in range(0xA500, 0xA60C) if chr(i) not in used), None)
     if sentinel is None:
         raise SchemaValidationError(
-            "No unused private-use character for long-s protection.",
+            "No unused caseless letter sentinel for long-s protection.",
             hint="Use a literal rule, case_sensitive or fold_long_s.",
         )
     protected = {}
