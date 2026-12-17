@@ -391,6 +391,26 @@ def test_invalid_outputs(workspace, changes):
     assert not workspace.store.exists("outputs/a/manifest.json")
 
 
+def test_invalid_jsonl_ocr_does_not_echo_payload(tmp_path):
+    source = tmp_path / "invalid.jsonl"
+    source.write_text('{"page_id": "p1", "raw_text": ["PRIVATE OCR TEXT"]}')
+    with pytest.raises(SchemaValidationError, match="raw_text.*p1.*string") as err:
+        read_input(source, "outputs", messages=[])
+    assert "PRIVATE OCR TEXT" not in str(err.value)
+    assert err.value.details == {"column": "raw_text", "page_id": "p1"}
+
+
+@pytest.mark.parametrize(
+    ("schema", "row", "column"), [("gt", GT, "gt_text"), ("rules", RULE, "params_json")]
+)
+def test_invalid_private_layer_does_not_echo_payload(tmp_path, schema, row, column):
+    layer = table(row | {column: ["PRIVATE PAYLOAD"]})
+    with pytest.raises(SchemaValidationError, match=column) as err:
+        Workspace.create(open_store(tmp_path), table(PAGE), **{schema: layer})
+    assert "PRIVATE PAYLOAD" not in str(err.value)
+    assert "PRIVATE PAYLOAD" not in str(err.value.details)
+
+
 @pytest.mark.parametrize("run_id", ["", ".", "..", "-bad", "a/b", "a b", "a" * 129, "雪"])
 def test_invalid_run_ids(workspace, run_id):
     with pytest.raises(SchemaValidationError, match="output_run_id"):
@@ -427,7 +447,7 @@ def test_output_hash_idempotent_or_immutable(tmp_path):
         ([OUTPUT, OUTPUT], "Duplicate"),
         ([OUTPUT | {"page_id": "unknown"}], "unknown"),
         ([OUTPUT | {"raw_text": "changed"}], "content_sha256"),
-        ([OUTPUT | {"status": "failed"}], "failed"),
+        ([OUTPUT | {"status": "failed"}], "status"),
     ],
 )
 def test_read_outputs_revalidates_foreign_keys_and_digest(workspace, tmp_path, rows, match):
@@ -797,7 +817,8 @@ def test_cli_typed_validation_errors_and_large_file_failures(tmp_path, capsys):
     args = ["add-output", ws, "--run-id", "a", "--model-name", "m", "--input"]
     out.write_text("page_id,raw_text,status\np1,,failed\n")
     err = run_cli(capsys, *args, out, code=1)
-    for term in ["p1", "failed", "error", "empty", "timeout", "ok", "truncated"]:
+    assert "failed" not in err["message"]
+    for term in ["p1", "status", "error", "empty", "timeout", "ok", "truncated"]:
         assert term in err["message"]
     out.write_text("page_id,raw_text,status\np1,,empty\n")
     assert run_cli(capsys, *args, out)["row_count"] == 1

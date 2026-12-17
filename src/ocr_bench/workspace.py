@@ -386,12 +386,14 @@ def _check_row(schema: str, row: Row, fields: Row) -> None:
             )
             expected = "non-empty string"
         if not valid:
-            page = f" on page_id {row['page_id']!r}" if "page_id" in row else ""
+            page_id = row.get("page_id")
+            has_page = name != "page_id" and isinstance(page_id, str)
+            page = f" on page_id {page_id!r}" if has_page else ""
             raise _invalid(
                 schema,
-                f"Invalid {name} {value!r}{page}; expected {expected}",
+                f"Invalid {name}{page}; expected {expected} (got {type(value).__name__})",
                 column=name,
-                **({"page_id": str(row["page_id"])} if "page_id" in row else {}),
+                **({"page_id": page_id} if has_page else {}),
             )
 
 
@@ -406,7 +408,7 @@ def _table(schema: str, rows: list[Row], fields: Row, columns: Sequence[str]) ->
     try:
         return pa.Table.from_pylist(rows, schema=arrow_schema)
     except (pa.ArrowException, ValueError, OverflowError, TypeError) as exc:
-        raise _invalid(schema, f"Invalid {schema} table: {exc}") from exc
+        raise _invalid(schema, f"Invalid {schema} table.") from exc
 
 
 def _check_blocks(value: str) -> None:
@@ -540,9 +542,7 @@ def _decode_object(data: bytes, source: str) -> Row:
         obj: Row = {}
         for key, value in pairs:
             if key in obj:
-                if source == "workspace.json":
-                    raise SchemaValidationError("Duplicate JSON key in workspace.json")
-                raise SchemaValidationError(f"Duplicate JSON key {key!r} in {source}")
+                raise SchemaValidationError(f"Duplicate JSON key in {source}")
             obj[key] = value
         return obj
 
@@ -807,7 +807,7 @@ def _validate_manifest(manifest: Row, run_id: str, snapshot_id: str) -> None:
         if status not in OUTPUT_STATUSES or type(count) is not int or count < 0:
             raise _invalid(
                 "outputs",
-                f"Invalid status_counts entry {status!r}: {count!r} "
+                "Invalid status_counts entry "
                 f"for {run_id!r}; expected nonnegative counts for {OUTPUT_STATUSES}",
             )
     if manifest["row_count"] != sum(counts.values()):
