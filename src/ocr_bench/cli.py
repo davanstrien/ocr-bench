@@ -5,12 +5,15 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
+import shlex
 import sys
 from collections import Counter
 from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
+import httpx
 import structlog
 from datasets.exceptions import DatasetsError
 from openai import OpenAIError
@@ -18,6 +21,18 @@ from rich.console import Console
 from rich.table import Table
 
 from ocr_bench import __version__
+from ocr_bench.agent_io import (
+    EXIT_RUNTIME_OR_USAGE,
+    PRODUCER_KINDS,
+    SCHEMAS,
+    SPLIT_POLICIES,
+    NextStep,
+    OcrBenchError,
+    WorkspaceError,
+    emit_human_hints,
+    emit_json_error,
+    emit_json_success,
+)
 from ocr_bench.backends import (
     DEFAULT_JUDGE,
     DEFAULT_MAX_TOKENS,
@@ -84,6 +99,7 @@ from ocr_bench.publish import (
     publish_results,
 )
 from ocr_bench.screen import ScreenReport
+from ocr_bench.workspace import BucketWorkspaceStore, Workspace, open_store, read_input
 
 if TYPE_CHECKING:
     from ocr_bench.run import JobRun
@@ -108,12 +124,223 @@ def _non_negative_int(value: str) -> int:
     return ivalue
 
 
+_WORKSPACE_COMMANDS = ("init", "add-output", "inspect", "schema", "doctor")
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        # argparse can reject a command before it produces a Namespace.
+        argv = sys.argv[1:]
+        if argv and argv[0] in _WORKSPACE_COMMANDS and "--json" in argv:
+            workspace = (
+                argv[1]
+                if argv[0] != "schema" and len(argv) > 1 and not argv[1].startswith("-")
+                else None
+            )
+            emit_json_error(
+                argv[0],
+                workspace,
+                message,
+                error_type="UsageError",
+                hint="Check command options and required arguments.",
+                remediation_command=f"ocr-bench {argv[0]} --help",
+            )
+            self.exit(EXIT_RUNTIME_OR_USAGE)
+        super().error(message)
+
+
+def _workspace_parsers(sub: argparse._SubParsersAction) -> None:
+    def command(name: str, summary: str, example: str) -> argparse.ArgumentParser:
+        parser = sub.add_parser(
+            name,
+            help=summary,
+            description=summary,
+            epilog=f"Example: ocr-bench {name} {example} --json",
+            allow_abbrev=False,
+        )
+        if name != "schema":
+            parser.add_argument(
+                "workspace",
+                nargs="?" if name == "doctor" else None,
+                help="Local directory or hf://buckets/namespace/bucket[/prefix]",
+            )
+        parser.add_argument("--json", action="store_true", help="Emit one JSON object on stdout")
+        return parser
+
+    init = command("init", "Create a private OCR workspace snapshot", "./work --metadata pages.csv")
+    init.add_argument(
+        "--metadata", required=True, type=Path, help="Page metadata (.csv or .parquet)"
+    )
+    init.add_argument("--images-dir", type=Path, help="Root for image_relpath values to copy")
+    init.add_argument("--gt", type=Path, help="Optional ground truth (.csv or .parquet)")
+    init.add_argument("--slice-columns", nargs="+", default=[], metavar="COL")
+    init.add_argument("--split-policy", choices=SPLIT_POLICIES, default="document-disjoint")
+
+    add = command(
+        "add-output",
+        "Import a model output run",
+        "./work --run-id demo --model-name demo --input outputs.jsonl",
+    )
+    add.add_argument("--run-id", required=True)
+    add.add_argument("--model-name", required=True)
+    add.add_argument("--input", required=True, type=Path, help="Outputs (.jsonl, .csv or .parquet)")
+    for option in ("model-id", "model-sha", "recipe-url", "recipe-sha"):
+        add.add_argument("--" + option)
+    add.add_argument("--producer-kind", choices=PRODUCER_KINDS, default="byo")
+    add.add_argument("--page-id-col", default="page_id")
+    add.add_argument("--text-col", default="raw_text")
+    add.add_argument("--status-col", default="status")
+    add.add_argument("--overwrite", action="store_true", help="Replace an existing output run")
+
+    command("inspect", "Inspect workspace metadata without reading images or OCR text", "./work")
+    schema = command("schema", "Show data contracts and example rows", "pages")
+    schema.add_argument("schema", nargs="?", choices=[*SCHEMAS, "all"], default="all")
+    doctor = command("doctor", "Check dependencies and optional workspace health", "./work")
+    doctor.add_argument("--judge-url", help="Explicitly probe this judge URL with HTTP HEAD (5 s)")
+
+
+def _doctor(args: argparse.Namespace) -> dict:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        deps = {name: version(name) for name in ("huggingface-hub", "pyarrow", "datasets")}
+    except PackageNotFoundError as exc:
+        raise WorkspaceError(
+            f"Missing dependency: {exc.name}",
+            exit_code=EXIT_RUNTIME_OR_USAGE,
+            hint="Install ocr-bench and its dependencies.",
+            remediation_command="ocr-bench doctor --json",
+        ) from exc
+    data = {"python": sys.version.split()[0], "dependencies": deps}
+    if args.workspace:
+        store = open_store(args.workspace)
+        if isinstance(store, BucketWorkspaceStore):
+            if not os.getenv("HF_TOKEN"):
+                raise WorkspaceError(
+                    "HF_TOKEN missing for bucket workspace.",
+                    hint="Set HF_TOKEN before checking the private bucket.",
+                    remediation_command=f"ocr-bench doctor {shlex.quote(args.workspace)} --json",
+                    exit_code=EXIT_RUNTIME_OR_USAGE,
+                )
+            data["has_hf_token"] = True
+        data["workspace"] = Workspace(store).inspect()
+    if args.judge_url:
+        try:
+            response = httpx.head(args.judge_url, timeout=5.0)
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            raise WorkspaceError(
+                "Could not reach --judge-url.",
+                hint="Check the URL and network.",
+                remediation_command="ocr-bench doctor --help",
+                exit_code=EXIT_RUNTIME_OR_USAGE,
+            ) from exc
+        data["judge_http_status"] = response.status_code
+    return data
+
+
+def _workspace_result(args: argparse.Namespace) -> tuple[dict, NextStep]:
+    if args.command == "schema":
+        schemas = SCHEMAS if args.schema == "all" else {args.schema: SCHEMAS[args.schema]}
+        return schemas, NextStep("ocr-bench doctor --json", "Check local dependencies")
+    if args.command == "doctor":
+        return _doctor(args), NextStep("ocr-bench schema all --json", "Review workspace contracts")
+    store = open_store(args.workspace)
+    path = shlex.quote(args.workspace)
+    inspect = NextStep(f"ocr-bench inspect {path} --json", "Check workspace metadata")
+    if args.command == "init":
+        pages = read_input(args.metadata, "pages", slices=args.slice_columns)
+        gt = read_input(args.gt, "gt") if args.gt else None
+        workspace = Workspace.create(
+            store,
+            pages,
+            images_dir=args.images_dir,
+            gt=gt,
+            split_policy=args.split_policy,
+            slice_columns=args.slice_columns,
+        )
+        return workspace.inspect(), NextStep(
+            f"ocr-bench add-output {path} --run-id demo --model-name demo "
+            "--input outputs.jsonl --json",
+            "Add model OCR outputs before auditing or scoring",
+        )
+    workspace = Workspace(store)
+    if args.command == "add-output":
+        rename = {args.page_id_col: "page_id", args.text_col: "raw_text", args.status_col: "status"}
+        if len(rename) != 3:
+            raise WorkspaceError(
+                "Expected distinct --page-id-col, --text-col and --status-col.",
+                exit_code=EXIT_RUNTIME_OR_USAGE,
+                remediation_command="ocr-bench add-output --help",
+            )
+        manifest = workspace.add_output(
+            args.run_id,
+            read_input(args.input, "outputs", rename=rename),
+            model_name=args.model_name,
+            model_id=args.model_id,
+            model_sha=args.model_sha,
+            recipe_url=args.recipe_url,
+            recipe_sha=args.recipe_sha,
+            producer_kind=args.producer_kind,
+            overwrite=args.overwrite,
+        )
+        return manifest, inspect
+    return workspace.inspect(), NextStep(
+        f"ocr-bench doctor {path} --json", "Check workspace health"
+    )
+
+
+def _cmd_workspace(args: argparse.Namespace) -> None:
+    path = getattr(args, "workspace", None)
+    try:
+        with contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext():
+            data, step = _workspace_result(args)
+    except OcrBenchError as exc:
+        error = exc
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        error = WorkspaceError(
+            f"Bucket request failed ({type(exc).__name__}).",
+            exit_code=EXIT_RUNTIME_OR_USAGE,
+            hint="Check bucket access, authentication and network connectivity.",
+            remediation_command="ocr-bench doctor --json",
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        error = WorkspaceError(
+            str(exc),
+            exit_code=EXIT_RUNTIME_OR_USAGE,
+            hint="Check input paths, permissions and bucket access.",
+            remediation_command=f"ocr-bench {args.command} --help",
+        )
+    else:
+        if args.json:
+            emit_json_success(args.command, path, data, next_steps=[step])
+        else:
+            print(f"{args.command}: OK")
+            for key, value in data.items():
+                print(f"{key}: {json.dumps(value, indent=2, ensure_ascii=False)}")
+            emit_human_hints([step])
+        return
+    if args.json:
+        emit_json_error(args.command, path, error)
+    else:
+        print(f"Error: {error.message}", file=sys.stderr)
+        if error.remediation_command:
+            emit_human_hints([NextStep(error.remediation_command, error.hint or "Review options")])
+    sys.exit(error.exit_code)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _ArgumentParser(
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Workflow: init → add-output → audit → score | judge → share\n"
+            "Workspace exit codes: 0 success; 1 validation/gate refusal; "
+            "2 runtime/usage error;\n3 partial, budget-stopped or unresolved failures."
+        ),
         prog="ocr-bench",
         description="OCR model evaluation toolkit — VLM-as-judge with per-dataset leaderboards",
     )
     sub = parser.add_subparsers(dest="command")
+    _workspace_parsers(sub)
 
     judge = sub.add_parser("judge", help="Run pairwise VLM judge on OCR outputs")
 
@@ -3073,7 +3300,9 @@ def main() -> None:
         sys.exit(0)
 
     try:
-        if args.command == "judge":
+        if args.command in _WORKSPACE_COMMANDS:
+            _cmd_workspace(args)
+        elif args.command == "judge":
             cmd_judge(args)
         elif args.command == "run":
             jobs = cmd_run(args) or []

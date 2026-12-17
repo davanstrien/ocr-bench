@@ -1,0 +1,382 @@
+"""Machine-readable contracts shared by workspace commands and their validators."""
+
+from __future__ import annotations
+
+import json
+import sys
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass
+from typing import Any
+
+EXIT_OK = 0
+EXIT_VALIDATION_OR_GATE = 1
+EXIT_RUNTIME_OR_USAGE = 2
+EXIT_PARTIAL = 3
+
+
+class OcrBenchError(Exception):
+    default_exit_code = EXIT_VALIDATION_OR_GATE
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        hint: str | None = None,
+        remediation_command: str | None = None,
+        details: dict[str, Any] | None = None,
+        exit_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.hint = hint
+        self.remediation_command = remediation_command
+        self.details = details or {}
+        self.exit_code = self.default_exit_code if exit_code is None else exit_code
+
+
+class WorkspaceError(OcrBenchError):
+    def __init__(self, message: str, **kwargs: Any) -> None:
+        kwargs.setdefault("hint", "Check the workspace path and input contracts.")
+        kwargs.setdefault("remediation_command", "ocr-bench schema all --json")
+        super().__init__(message, **kwargs)
+
+
+class SchemaValidationError(WorkspaceError):
+    pass
+
+
+class DocumentSplitOverlapError(WorkspaceError):
+    pass
+
+
+class ShardConflictError(WorkspaceError):
+    pass
+
+
+class PrivacyError(WorkspaceError):
+    pass
+
+
+class WorkspaceNotFoundError(WorkspaceError):
+    default_exit_code = EXIT_RUNTIME_OR_USAGE
+
+
+@dataclass(frozen=True)
+class NextStep:
+    command: str
+    reason: str
+
+
+def emit_json_success(
+    command: str,
+    workspace: str | None,
+    data: dict[str, Any],
+    *,
+    warnings: Iterable[str] = (),
+    next_steps: Iterable[NextStep] = (),
+    status: str = "ok",
+    ok: bool = True,
+) -> None:
+    print(
+        json.dumps(
+            {
+                "ok": ok and status != "partial",
+                "status": status,
+                "command": command,
+                "workspace": workspace,
+                "data": data,
+                "warnings": list(warnings),
+                "next_steps": [asdict(step) for step in next_steps],
+            },
+            allow_nan=False,
+        )
+    )
+
+
+def emit_json_error(
+    command: str,
+    workspace: str | None,
+    exc_or_message: OcrBenchError | str,
+    *,
+    error_type: str | None = None,
+    hint: str | None = None,
+    remediation_command: str | None = None,
+    details: dict[str, Any] | None = None,
+) -> None:
+    exc = (
+        exc_or_message
+        if isinstance(exc_or_message, OcrBenchError)
+        else OcrBenchError(exc_or_message)
+    )
+    print(
+        json.dumps(
+            {
+                "ok": False,
+                "status": "error",
+                "command": command,
+                "workspace": workspace,
+                "error": {
+                    "type": error_type or type(exc).__name__,
+                    "message": exc.message,
+                    "hint": hint or exc.hint,
+                    "remediation_command": remediation_command or exc.remediation_command,
+                    "details": exc.details if details is None else details,
+                },
+            },
+            allow_nan=False,
+        )
+    )
+
+
+def emit_human_hints(next_steps: Iterable[NextStep]) -> None:
+    for step in next_steps:
+        print(f"Hint: {step.command}  # {step.reason}", file=sys.stderr)
+
+
+SPLIT_POLICIES = ["document-disjoint", "none"]
+PRODUCER_KINDS = ["byo", "organizer"]
+GT_SCOPES = ["all-text", "body-text", "diplomatic"]
+OUTPUT_STATUSES = ["empty", "error", "ok", "timeout", "truncated"]
+COMMITMENT_SCHEME = "sha256-salted-v1"
+
+
+def _field(
+    kind: str = "string",
+    *,
+    optional: bool = False,
+    nullable: bool = False,
+    enum: list[str] | None = None,
+) -> dict[str, Any]:
+    field = {"type": kind, "required": not optional, "nullable": nullable or optional}
+    if enum is not None:
+        field["enum"] = enum
+    return field
+
+
+def _fields(names: str, kind: str = "string", **kwargs: Any) -> dict[str, Any]:
+    return {name: _field(kind, **kwargs) for name in names.split()}
+
+
+_JUDGE_FIELDS = {
+    **_fields("epoch_id criteria prompt_hash"),
+    "judge_models": _field("list[string]"),
+    **_fields("preprocessing_version max_ocr_text_len judge_image_dim", "int64"),
+    "spread_image_dim": _field("int64", nullable=True),
+    "reasoning_effort": _field(nullable=True),
+    "both_orders": _field("bool"),
+    "failure_policy": _field(),
+}
+_JUDGE_EXAMPLE = {
+    "epoch_id": "e1",
+    "judge_models": ["judge"],
+    "criteria": "default",
+    "prompt_hash": "abc",
+    "preprocessing_version": 3,
+    "max_ocr_text_len": 8000,
+    "judge_image_dim": 1536,
+    "spread_image_dim": None,
+    "reasoning_effort": None,
+    "both_orders": True,
+    "failure_policy": "exclude",
+}
+_CREATED_AT = "2026-01-01T00:00:00Z"
+
+
+def _board_rows(lane: str, slices: bool) -> dict[str, Any]:
+    metrics = "coverage loop_rate truncation_rate error_rate "
+    statuses = ["ranked", "below_min_coverage", "failed"]
+    if lane == "gt":
+        metrics += (
+            "cer_all cer_all_ci_low cer_all_ci_high med_cer bwer content_recall "
+            "digit_recall blank_hallucination_rate"
+        )
+    else:
+        metrics += "rating ci_low ci_high wins losses ties"
+        statuses += ["separated_top", "separated_bottom"]
+    fields = {
+        "model_name": _field(),
+        "model_id": _field(nullable=True),
+        "producer_kind": _field(enum=PRODUCER_KINDS),
+        **_fields("n_pages n_documents", "int64"),
+        **_fields(metrics, "float64", nullable=True),
+        "status": _field(enum=statuses),
+    }
+    example = {
+        "model_name": "demo",
+        "model_id": None,
+        "producer_kind": "byo",
+        "n_pages": 1,
+        "n_documents": 1,
+        **dict.fromkeys(metrics.split(), 0.0),
+        "coverage": 1.0,
+        "status": "ranked",
+    }
+    if lane == "elo":
+        fields.update(_fields("rank_low rank_high", "int64", nullable=True))
+        example.update(rank_low=1, rank_high=1)
+    if slices:
+        fields.update(_fields("slice_column slice_value"))
+        example.update(slice_column="language", slice_value="en")
+    return {"fields": fields, "example": example}
+
+
+SCHEMAS: dict[str, dict[str, Any]] = {
+    "pages": {
+        "fields": {
+            **_fields("page_id document_id split image_relpath image_sha256"),
+            **_fields("width height", "int64"),
+            "render_dpi": _field("int64", optional=True),
+            "is_blank": _field("bool", optional=True),
+        },
+        "slice_columns": _field(nullable=True),
+        "split_policy": _field(enum=SPLIT_POLICIES),
+        "example": {
+            "page_id": "p1",
+            "document_id": "d1",
+            "split": "public_dev",
+            "image_relpath": "d1/p1.png",
+            "image_sha256": "a" * 64,
+            "width": 800,
+            "height": 1200,
+        },
+    },
+    "gt": {
+        "fields": {
+            **_fields("page_id gt_text gt_version"),
+            "gt_scope": _field(enum=GT_SCOPES),
+            "source_license": _field(optional=True),
+        },
+        "example": {
+            "page_id": "p1",
+            "gt_text": "Hello",
+            "gt_scope": "all-text",
+            "gt_version": "v1",
+        },
+    },
+    "outputs": {
+        "fields": {
+            **_fields("page_id raw_text"),
+            "status": _field(enum=OUTPUT_STATUSES),
+            "finish_reason": _field(optional=True),
+            **_fields("input_tokens output_tokens", "int64", optional=True),
+        },
+        "example": {"page_id": "p1", "raw_text": "Hello", "status": "ok"},
+        "manifest": {
+            "fields": {
+                **_fields("snapshot_id output_run_id model_name content_sha256 created_at"),
+                **_fields("model_id model_sha recipe_url recipe_sha", nullable=True),
+                "producer_kind": _field(enum=PRODUCER_KINDS),
+                "row_count": _field("int64"),
+                "status_counts": _field("object"),
+                "extra": _field("object", optional=True),
+            },
+            "example": {
+                "snapshot_id": "a" * 64,
+                "output_run_id": "demo",
+                "model_name": "demo",
+                "model_id": None,
+                "model_sha": None,
+                "recipe_url": None,
+                "recipe_sha": None,
+                "producer_kind": "byo",
+                "content_sha256": "b" * 64,
+                "row_count": 1,
+                "status_counts": {"ok": 1},
+                "created_at": _CREATED_AT,
+            },
+        },
+    },
+    "votes": {
+        "fields": {
+            **_fields("page_id output_run_a output_run_b judge_model reason"),
+            "shown_first": _field(enum=["A", "B", ""]),
+            "winner": _field(enum=["A", "B", "tie"]),
+            "finish_reason": _field(nullable=True),
+            **_fields("truncated_a truncated_b is_auto_tie", "bool"),
+        },
+        "example": {
+            "page_id": "p1",
+            "output_run_a": "a",
+            "output_run_b": "b",
+            "judge_model": "judge",
+            "reason": "More accurate",
+            "shown_first": "A",
+            "winner": "A",
+            "finish_reason": "stop",
+            "truncated_a": False,
+            "truncated_b": False,
+            "is_auto_tie": False,
+        },
+        "epoch": {
+            "fields": {**_JUDGE_FIELDS, **_fields("snapshot_id judge_slug created_at")},
+            "example": {
+                **_JUDGE_EXAMPLE,
+                "snapshot_id": "a" * 64,
+                "judge_slug": "judge",
+                "created_at": _CREATED_AT,
+            },
+        },
+    },
+    "board": {
+        "board.json": {
+            "fields": {
+                "schema_version": {**_field("int64"), "const": 2},
+                **_fields("alias board_repo split ocr_bench_version created_at"),
+                "commitment": {**_field(), "pattern": "^[0-9a-f]{64}$"},
+                "commitment_scheme": _field(enum=[COMMITMENT_SCHEME]),
+                "split_policy": _field(enum=SPLIT_POLICIES),
+                "lanes": {**_field("list[string]"), "items": _field(enum=["gt", "judge"])},
+                **_fields("n_pages n_documents", "int64"),
+                "slice_columns": _field("list[string]"),
+                "gt_settings": {
+                    **_field("object", nullable=True),
+                    "fields": {
+                        "gt_scope": _field(enum=GT_SCOPES),
+                        **_fields("gt_version bootstrap_unit"),
+                        "n_bootstrap": _field("int64"),
+                    },
+                },
+                "judge_settings": {
+                    **_field("object", nullable=True),
+                    "fields": {
+                        **_JUDGE_FIELDS,
+                        **_fields("unique_pairs both_order_pairs", "int64"),
+                        **_fields(
+                            "order_consistency hard_flip_rate first_shown_win_rate",
+                            "float64",
+                            nullable=True,
+                        ),
+                        "bootstrap_unit": _field(),
+                    },
+                },
+            },
+            "example": {
+                "schema_version": 2,
+                "alias": "demo",
+                "board_repo": "demo/board",
+                "commitment": "a" * 64,
+                "commitment_scheme": COMMITMENT_SCHEME,
+                "split": "public_dev",
+                "split_policy": "document-disjoint",
+                "lanes": ["gt"],
+                "n_pages": 1,
+                "n_documents": 1,
+                "slice_columns": [],
+                "gt_settings": {
+                    "gt_scope": "all-text",
+                    "gt_version": "v1",
+                    "bootstrap_unit": "document",
+                    "n_bootstrap": 1000,
+                },
+                "judge_settings": None,
+                "ocr_bench_version": "0.1.0",
+                "created_at": _CREATED_AT,
+            },
+        },
+        **{
+            f"{lane}_{scope}.jsonl": _board_rows(lane, scope == "slices")
+            for lane in ("gt", "elo")
+            for scope in ("overall", "slices")
+        },
+    },
+}
