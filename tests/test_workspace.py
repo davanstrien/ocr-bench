@@ -768,6 +768,8 @@ def test_cli_schema_fields_enums_and_board_privacy(capsys):
         "board.json",
         "gt_overall.jsonl",
         "gt_slices.jsonl",
+        "rules_overall.jsonl",
+        "rules_slices.jsonl",
         "elo_overall.jsonl",
         "elo_slices.jsonl",
     }

@@ -24,6 +24,7 @@ from rich.text import Text
 
 from ocr_bench import __version__
 from ocr_bench.agent_io import (
+    EXIT_PARTIAL,
     EXIT_RUNTIME_OR_USAGE,
     PRODUCER_KINDS,
     SCHEMAS,
@@ -56,6 +57,7 @@ from ocr_bench.elo import (
     DEFAULT_FAILURE_POLICY,
     VALID_WINNERS,
     ComparisonResult,
+    FailurePolicy,
     Leaderboard,
     ShownFirst,
     Winner,
@@ -149,7 +151,8 @@ class _ArgumentParser(argparse.ArgumentParser):
         # argparse can reject a command before it produces a Namespace.
         argv = [arg for arg in sys.argv[1:] if arg != "--json"]
         if "--json" in sys.argv and (
-            sys.argv[1] == "--json" or (argv and argv[0] in (*_WORKSPACE_COMMANDS, "audit"))
+            sys.argv[1] == "--json"
+            or (argv and argv[0] in (*_WORKSPACE_COMMANDS, "audit", "judge", "share"))
         ):
             command = argv[0] if argv else "ocr-bench"
             workspace = (
@@ -388,11 +391,177 @@ def _workspace_result(
             messages=messages,
         )
         return manifest, [NextStep(f"ocr-bench inspect {path} --json", "Check workspace metadata")]
+    if args.command == "judge":
+        return _judge_workspace(args, workspace, messages)
+    if args.command == "share":
+        return _share_workspace(args, workspace)
     if args.command in ("audit", "score", "rules"):
         return _evaluate_workspace(args, workspace, messages)
     return workspace.inspect(), [
         NextStep(f"ocr-bench doctor {path} --json", "Check workspace health")
     ]
+
+
+def _judge_workspace(
+    args: argparse.Namespace, workspace: Workspace, messages: list[str]
+) -> tuple[dict, list[NextStep]]:
+    from ocr_bench.workspace_judge import plan_workspace_judge, run_workspace_judge
+
+    if any(
+        (
+            args.configs,
+            args.columns,
+            args.from_prs,
+            args.merge,
+            args.criteria_file,
+            args.max_samples,
+            args.save_results,
+            args.private,
+            args.public,
+            args.license,
+            args.full_rejudge,
+        )
+    ):
+        raise WorkspaceError(
+            "Dataset-only options cannot be used for a workspace judge.",
+            hint="Use --runs, --criteria, --split and a fresh --epoch-id for new settings.",
+            remediation_command="ocr-bench judge --help",
+            exit_code=EXIT_RUNTIME_OR_USAGE,
+        )
+    judge = plan_workspace_judge if args.dry_run else run_workspace_judge
+    data = judge(
+        workspace,
+        split=args.split if getattr(args, "explicit_split", False) else None,
+        runs=args.runs,
+        epoch_id=args.epoch_id or "default",
+        judge_slug=args.judge_slug or "default",
+        judge_models=args.models,
+        criteria=args.criteria or DEFAULT_CRITERIA,
+        seed=args.seed,
+        n_bootstrap=args.n_bootstrap,
+        both_orders=args.both_orders,
+        max_tokens=args.max_tokens,
+        max_ocr_text_len=args.max_ocr_text_len,
+        judge_image_dim=args.judge_image_dim,
+        spread_image_dim=args.spread_image_dim,
+        min_chars=args.min_chars,
+        concurrency=args.concurrency,
+        reasoning_effort=args.reasoning_effort,
+        normalize=args.judge_text_mode == "normalized",
+        max_comparisons=args.max_comparisons,
+        checkpoint_every=500 if args.checkpoint_every is None else args.checkpoint_every,
+        failure_policy=FailurePolicy(args.min_coverage, args.one_sided_failure),
+    )
+    if args.dry_run:
+        return data, [
+            NextStep(data["run_command"], "Confirm image disclosure and call budget before running")
+        ]
+    eligible = 0
+    for row in data["overall"]:
+        if row["status"] in ("below_min_coverage", "failed"):
+            messages.append(
+                f"{row['output_run_id']}: {row['status']} (coverage {row['coverage']:.1%})."
+            )
+        else:
+            eligible += 1
+    if data["status"] == "partial":
+        return data, [
+            NextStep(
+                data["resume_command"],
+                "Confirm another invocation's budget before retrying remaining votes",
+            )
+        ]
+    if eligible < 2:
+        raise WorkspaceError(
+            f"judge requires at least 2 runs meeting minimum coverage; found {eligible}.",
+            hint="Check coverage before adding new runs and starting a new epoch.",
+            remediation_command=shlex.join(
+                ["ocr-bench", "audit", args.workspace, "--split", data["split"], "--json"]
+            ),
+            details={**data, "warnings": messages},
+        )
+    return data, [
+        NextStep(
+            shlex.join(["ocr-bench", "inspect", args.workspace, "--json"]),
+            "Review the completed epoch before sharing",
+        )
+    ]
+
+
+def _share_workspace(args: argparse.Namespace, workspace: Workspace) -> tuple[dict, list[NextStep]]:
+    from ocr_bench.workspace_share import (
+        plan_workspace_share,
+        push_workspace_share,
+        write_share_dry_run,
+    )
+
+    if args.slice_column or (args.output_dir and not args.dry_run):
+        raise WorkspaceError(
+            "Workspaces use configured slices; --output-dir requires --dry-run.",
+            remediation_command="ocr-bench share --help",
+            exit_code=EXIT_RUNTIME_OR_USAGE,
+        )
+    plan = plan_workspace_share(
+        workspace,
+        board_repo=args.dest,
+        alias=args.alias,
+        split=args.split,
+        lanes=args.lanes,
+        epoch_id=args.epoch_id,
+        judge_slug=args.judge_slug,
+        normalize=args.normalize,
+        include_hygiene=args.include_hygiene,
+        min_coverage=args.min_coverage,
+        n_bootstrap=args.n_bootstrap,
+        seed=args.seed,
+    )
+    data = {
+        **plan.board,
+        "files": sorted(plan.files),
+        "public": args.public,
+        "privacy_disclosure": "Only metrics, settings, models, categories and slice labels "
+        "are shared. No images, OCR text, authored rules or judge reasons are sent.",
+    }
+    if args.dry_run:
+        slug = "".join(c if c.isalnum() or c in "._-" else "-" for c in plan.alias).strip(".")
+        directory = Path(args.output_dir or f"ocr-bench-share-{slug or 'board'}")
+        write_share_dry_run(plan, directory)
+        data["output_dir"] = str(directory)
+        argv = [
+            "ocr-bench",
+            "share",
+            args.workspace,
+            args.dest,
+            "--alias",
+            plan.alias,
+            "--split",
+            plan.board["split"],
+            "--lanes",
+            *plan.board["lanes"],
+            "--normalize",
+            args.normalize,
+            "--seed",
+            str(args.seed),
+            "--min-coverage",
+            str(args.min_coverage),
+            "--n-bootstrap",
+            str(args.n_bootstrap),
+            "--json",
+        ]
+        if plan.board["judge_settings"]:
+            argv.extend(["--epoch-id", plan.board["judge_settings"]["epoch_id"]])
+        if args.judge_slug:
+            argv.extend(["--judge-slug", args.judge_slug])
+        if not args.include_hygiene:
+            argv.append("--no-hygiene")
+        if args.public:
+            argv.append("--public")
+        if args.replace:
+            argv.append("--replace")
+        return data, [NextStep(shlex.join(argv), "Review labels and visibility before publishing")]
+    result = push_workspace_share(plan, public=args.public, replace=args.replace)
+    data.update(created=result.created, public=not result.private)
+    return data, []
 
 
 def _evaluate_workspace(
@@ -543,7 +712,7 @@ def _cmd_workspace(args: argparse.Namespace) -> None:
             hint="Check bucket access, authentication and network connectivity.",
             remediation_command="ocr-bench doctor --json",
         )
-    except (OSError, ValueError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError, OpenAIError) as exc:
         error = WorkspaceError(
             str(exc),
             exit_code=EXIT_RUNTIME_OR_USAGE,
@@ -554,10 +723,13 @@ def _cmd_workspace(args: argparse.Namespace) -> None:
         if workspace is not None:
             path, data, messages = workspace.redact([path, data, messages])
             steps = [NextStep(workspace.redact(step.command), step.reason) for step in steps]
+        status = "partial" if data.get("status") == "partial" else "ok"
         if args.json:
-            emit_json_success(args.command, path, data, warnings=messages, next_steps=steps)
+            emit_json_success(
+                args.command, path, data, warnings=messages, next_steps=steps, status=status
+            )
         else:
-            print(f"{args.command}: OK")
+            print(f"{args.command}: {status.upper()}")
             if args.command == "inspect":
                 _print_inspect(data)
             elif args.command in ("score", "rules", "audit"):
@@ -568,6 +740,8 @@ def _cmd_workspace(args: argparse.Namespace) -> None:
             for warning in messages:
                 print(f"Warning: {warning}", file=sys.stderr)
             emit_human_hints(steps)
+        if status == "partial":
+            sys.exit(EXIT_PARTIAL)
         return
     if workspace is not None:
         workspace.redact_error(error)
@@ -575,7 +749,7 @@ def _cmd_workspace(args: argparse.Namespace) -> None:
     if args.json:
         emit_json_error(args.command, path, error)
     else:
-        if "overall" in error.details:
+        if "overall" in error.details and args.command in ("audit", "score", "rules"):
             _print_evaluation(args.command, error.details)
         print(f"Error: {error.message}", file=sys.stderr)
         if error.remediation_command:
@@ -600,11 +774,30 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
     _workspace_parsers(sub)
 
-    judge = sub.add_parser("judge", help="Run pairwise VLM judge on OCR outputs")
+    judge = sub.add_parser(
+        "judge",
+        help="Run pairwise VLM judge on OCR outputs",
+        epilog="Example: ocr-bench judge ./work --max-comparisons 20 --dry-run --json",
+    )
+    judge.add_argument(
+        "--dry-run", action="store_true", help="Plan workspace votes without images or spend"
+    )
+    judge.add_argument("--runs", nargs="+", help="Workspace output run IDs (default: all)")
+    judge.add_argument(
+        "--spread-image-dim", type=_positive_int, help="Workspace image cap when width > height"
+    )
+    judge.add_argument("--one-sided-failure", choices=("loss", "exclude"), default="loss")
 
     # Dataset
-    judge.add_argument("dataset", help="HF dataset repo id")
-    judge.add_argument("--split", default="train", help="Dataset split (default: train)")
+    judge.add_argument(
+        "dataset", metavar="target", help="Workspace directory, bucket URI or HF dataset ID"
+    )
+    judge.add_argument(
+        "--split",
+        action=_AuditSplit,
+        default="train",
+        help="Required for multi-split workspaces; dataset default: train",
+    )
     judge.add_argument(
         "--columns",
         nargs="+",
@@ -671,7 +864,8 @@ def build_parser() -> argparse.ArgumentParser:
             "explicit row/column cell-preservation criterion for table-dense corpora. "
             "'body-text' counts only the main text, headings, footnotes and captions "
             "towards completeness; running headers, page numbers, signature marks and "
-            "catchwords are optional. Mutually exclusive with --criteria-file."
+            "catchwords are optional. historical-print adds the long-s (ſ) rule. "
+            "Mutually exclusive with --criteria-file."
         ),
     )
     judge.add_argument(
@@ -909,7 +1103,8 @@ def build_parser() -> argparse.ArgumentParser:
     # --- share subcommand ---
     share = sub.add_parser(
         "share",
-        help="Write a scores-only board from a results repo to a separate repo",
+        help="Write a scores-only board from a workspace or results repo",
+        epilog="Example: ocr-bench share ./work me/board --alias books --lanes gt --dry-run --json",
         description=(
             "Read a results repo written by judge (it may be private) and write "
             "ratings only to a separate dataset repo: no page text, OCR outputs or "
@@ -918,7 +1113,37 @@ def build_parser() -> argparse.ArgumentParser:
             "an existing public destination is refused without --public."
         ),
     )
-    share.add_argument("results", help="Results repo written by `ocr-bench judge`")
+    share.add_argument(
+        "results", metavar="target", help="Workspace directory, bucket URI or judge results repo"
+    )
+    for command in (judge, share):
+        command.add_argument(
+            "--json",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help="Workspace: emit one JSON object on stdout",
+        )
+        command.add_argument("--epoch-id", help="Workspace judge epoch ID")
+        command.add_argument("--judge-slug", help="Judge name within the workspace epoch")
+        command.add_argument(
+            "--min-coverage",
+            type=_coverage,
+            default=DEFAULT_FAILURE_POLICY.min_coverage,
+            help="Minimum workspace coverage (default: 0.90; judge boards use epoch policy)",
+        )
+        command.add_argument(
+            "--n-bootstrap",
+            type=_non_negative_int,
+            default=1000,
+            help="Workspace document resamples (default: 1000)",
+        )
+    share.add_argument("--split", help="Required for multi-split workspaces")
+    share.add_argument(
+        "--lanes", nargs="+", choices=["gt", "rules", "judge"], help="Independent workspace boards"
+    )
+    share.add_argument("--normalize", choices=("reading", "diplomatic", "raw"), default="reading")
+    share.add_argument("--no-hygiene", action="store_false", dest="include_hygiene")
+    share.add_argument("--seed", type=_non_negative_int, default=42)
     share.add_argument(
         "dest", help="Dataset repo for the board; not the results repo or the source"
     )
@@ -3586,6 +3811,21 @@ def main() -> None:
         sys.exit(0)
 
     try:
+        if args.command in ("judge", "share"):
+            target = args.dataset if args.command == "judge" else args.results
+            if (
+                target.startswith(("hf://buckets/", "/", "./", "../"))
+                or (Path(target) / "workspace.json").is_file()
+                or args.json
+                or args.epoch_id
+                or args.judge_slug
+                or (
+                    args.command == "judge" and (args.dry_run or args.runs or args.spread_image_dim)
+                )
+                or (args.command == "share" and (args.lanes or args.split))
+            ):
+                args.workspace = target
+                return _cmd_workspace(args)
         if args.command in _WORKSPACE_COMMANDS:
             _cmd_workspace(args)
         elif args.command == "judge":

@@ -231,10 +231,21 @@ if _DEFAULT_PROMPT.count(_DEFAULT_COMPLETENESS) != 1:
     raise RuntimeError("body-text profile: criterion 2 not found in the default prompt")
 _BODY_TEXT_PROMPT = _DEFAULT_PROMPT.replace(_DEFAULT_COMPLETENESS, _BODY_TEXT_COMPLETENESS)
 
+_HISTORICAL_PRINT_PROMPT = _BODY_TEXT_PROMPT.replace(
+    _BODY_TEXT_COMPLETENESS,
+    "Historical-print exception to the modernization rule: for the long-s (ſ), both "
+    "preserving Unicode ſ and modernizing ſ → s are acceptable. Misreading ſ as f "
+    "(e.g. fuppofed, fubduplicate, glafs) is a faithfulness and accuracy error. "
+    "Verify each ambiguous letter against the image.\n\n"
+    + _BODY_TEXT_COMPLETENESS.rstrip()
+    + " Page furniture must not decide a winner.\n",
+)
+
 CRITERIA_PROFILES: dict[str, str] = {
     "default": _DEFAULT_PROMPT,
     "table-fidelity": _TABLE_FIDELITY_PROMPT,
     "body-text": _BODY_TEXT_PROMPT,
+    "historical-print": _HISTORICAL_PRINT_PROMPT,
 }
 
 

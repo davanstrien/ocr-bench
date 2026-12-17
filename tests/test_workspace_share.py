@@ -1,0 +1,375 @@
+"""Salted projection, privacy non-interference, independent lanes and guarded Hub commits."""
+
+import json
+import string
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from ocr_bench.agent_io import SCHEMAS, PrivacyError, WorkspaceError
+from ocr_bench.workspace import Workspace, open_store
+from ocr_bench.workspace_share import (
+    plan_workspace_share,
+    push_workspace_share,
+    verify_workspace_share_privacy,
+    write_share_dry_run,
+)
+from tests.test_score import add, invoke, make_workspace
+from tests.test_share import RecordingApi, _existing
+from tests.test_workspace import EPOCH, GT, OUTPUT, PAGE, RULE, VOTE, table
+
+REPO = "me/board"
+ALIAS = "gov-scans-v1"
+OCR = 'Extra OCR text copied from "scans" with\nembedded characters in the page.'
+REFERENCE = "A reference string that should never appear on the public scoreboard."
+REASON = "The first candidate reproduced the page number from the manuscript incorrectly."
+PAGE_ID = "SECRET-page-426"
+DOC_ID = "SECRET-book-345"
+PATTERN = "rUle1234"
+
+
+def _hybrid(root, *, ocr=OCR, reason=REASON, pattern=PATTERN, model="First model"):
+    page = dict(PAGE, page_id=PAGE_ID, document_id=DOC_ID, genre="newspaper")
+    rules = [
+        dict(
+            RULE,
+            rule_id="private-rule-id",
+            page_id=PAGE_ID,
+            category="content",
+            params_json=json.dumps({"pattern": pattern}),
+        ),
+        dict(
+            RULE,
+            rule_id="r2",
+            rule_type="order",
+            page_id="*",
+            category="layout",
+            params_json=json.dumps({"before": "before123", "after": "after456"}),
+        ),
+        dict(RULE, rule_id="r3", page_id="*", params_json=json.dumps({"pattern": "the"})),
+    ]
+    ws = Workspace.create(
+        open_store(root),
+        table(page),
+        gt=table(dict(GT, page_id=PAGE_ID, gt_text=REFERENCE)),
+        rules=table(*rules),
+        slice_columns=["genre"],
+    )
+    for run, name in [("a", model), ("b", "Second model")]:
+        ws.add_output(
+            run, table(dict(OUTPUT, page_id=PAGE_ID, raw_text=ocr + run)), model_name=name
+        )
+    ws.write_epoch("e1", "judge", EPOCH)
+    ws.write_vote_shard(
+        "e1", "judge", "first", [dict(VOTE, page_id=PAGE_ID, reason=reason, winner="tie")]
+    )
+    return ws
+
+
+def _plan(ws, **kwargs):
+    return plan_workspace_share(ws, **dict(board_repo=REPO, alias=ALIAS, n_bootstrap=0) | kwargs)
+
+
+def _rows(plan, name):
+    return [json.loads(line) for line in plan.files[name].splitlines()]
+
+
+@pytest.mark.parametrize("lanes", [["gt"], ["rules"], ["judge"], ["gt", "rules", "judge"]])
+def test_exact_schema_lane_separation_and_commitment(tmp_path, lanes, monkeypatch):
+    ws = _hybrid(tmp_path)
+    monkeypatch.setattr(ws, "read_page_image_bytes", lambda p: pytest.fail(p))
+    plan = _plan(ws, lanes=lanes)
+    board = json.loads(plan.files["board.json"])
+    assert board["schema_version"] == 2 and board["lanes"] == lanes
+    assert board["commitment"] == ws.salted_commitment != ws.snapshot_id
+    assert board["commitment_scheme"] == "sha256-salted-v1"
+    assert board.keys() == SCHEMAS["board"]["board.json"]["fields"].keys()
+    expected = {"board.json", "README.md"}
+    for lane in ("gt", "rules", "judge"):
+        assert (board[lane + "_settings"] is not None) == (lane in lanes)
+        if lane not in lanes:
+            continue
+        prefix = "elo" if lane == "judge" else lane
+        for scope in ("overall", "slices"):
+            name = f"{prefix}_{scope}.jsonl"
+            expected.add(name)
+            rows = _rows(plan, name)
+            assert len(rows) == 2
+            for row in rows:
+                assert row.keys() == SCHEMAS["board"][name]["fields"].keys()
+                assert ("rating" in row) == (lane == "judge")
+                assert ("cer_all" in row) == (lane == "gt")
+                assert ("pass_rate" in row) == (lane == "rules")
+                if lane == "rules":
+                    assert set(row["pass_rate_by_category"]) == {"hygiene", "content", "layout"}
+    assert set(plan.files) == expected
+    all_files = b"".join(plan.files.values()).decode()
+    for secret in (
+        "source_fingerprint",
+        "snapshot_id",
+        "commitment_salt",
+        "seed",
+        ws.snapshot_id,
+        ws._config["commitment_salt"],
+        str(tmp_path),
+        PAGE_ID,
+        DOC_ID,
+        OCR,
+        REFERENCE,
+        REASON,
+        PATTERN,
+        "private-rule-id",
+        "before123",
+        "after456",
+    ):
+        assert secret not in all_files
+    card = plan.files["README.md"].decode()
+    assert f'load_dataset("{REPO}"' in card and f"hf://datasets/{REPO}/" in card
+    assert "Second model" in card and "Minimum coverage" in card
+    verify_workspace_share_privacy(plan)
+
+
+def test_lane_selection_defaults_ambiguity_and_no_lanes(tmp_path):
+    ws = _hybrid(tmp_path / "hybrid")
+    assert _plan(ws).board["lanes"] == ["gt", "rules"]
+    assert _plan(ws, judge_slug="judge").board["lanes"] == ["gt", "rules", "judge"]
+    ws.write_epoch("e2", "judge", EPOCH | {"epoch_id": "e2"})
+    with pytest.raises(WorkspaceError, match="available.*e1.*e2"):
+        _plan(ws, lanes=["judge"])
+    ws = make_workspace(tmp_path / "empty", [None])
+    add(ws, OCR)
+    with pytest.raises(WorkspaceError, match="No lanes"):
+        _plan(ws, include_hygiene=False)
+    assert _plan(ws).board["lanes"] == ["rules"]
+    ws = make_workspace(tmp_path / "splits", ["one", "two"], splits=["dev", "private"])
+    add(ws, OCR, OCR)
+    with pytest.raises(WorkspaceError, match="--split"):
+        _plan(ws)
+    assert _plan(ws, split="dev", include_hygiene=False).board["lanes"] == ["gt"]
+
+
+def test_separated_10_to_0_slice_keeps_ranked_peers_and_failed_runs(tmp_path):
+    ws = make_workspace(tmp_path, [None] * 10, slices=["book"] * 10)
+    for run in "abcd":
+        add(ws, *([OCR + run] * 10 if run != "d" else ["[OCR FAILED]"] * 10), run=run)
+    add(ws, *([OCR] * 8), run="e")
+    add(ws, *([OCR] * 10), run="f")
+    ws.write_epoch("e1", "judge", EPOCH)
+    rows = []
+    for i in range(10):
+        rows.extend(
+            [
+                dict(VOTE, page_id=str(i), winner="A"),
+                dict(VOTE, page_id=str(i), output_run_a="b", output_run_b="c", winner="tie"),
+                dict(VOTE, page_id=str(i), output_run_a="c", output_run_b="f", winner="A"),
+            ]
+        )
+    ws.write_vote_shard("e1", "judge", "s1", rows)
+    plan = _plan(ws, lanes=["judge"], n_bootstrap=2)
+    top, b, c, failed, weak, bottom = _rows(plan, "elo_slices.jsonl")
+    assert top["wins"] == 10 and top["losses"] == 0 and top["status"] == "separated_top"
+    assert top["rating"] is None
+    assert b["status"] == c["status"] == "ranked" and b["rating"] == c["rating"] == 1500
+    assert failed["status"] == "failed" and failed["rating"] is None
+    assert weak["status"] == "below_min_coverage" and weak["coverage"] == 0.8
+    assert bottom["status"] == "separated_bottom" and bottom["losses"] == 10
+    assert b"10 / 0 / 0" in plan.files["README.md"]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "salt",
+        "snapshot",
+        "location",
+        PAGE_ID,
+        DOC_ID.upper(),
+        PATTERN.upper(),
+        "before123",
+        "after456",
+        OCR[11:43],
+        REFERENCE[5:37],
+        REASON[7:39],
+    ],
+)
+def test_secret_scan_blocks_allowlisted_fields_even_in_other_lanes(tmp_path, value):
+    ws = _hybrid(tmp_path)
+    secret = {
+        "salt": ws._config["commitment_salt"],
+        "snapshot": ws.snapshot_id,
+        "location": str(tmp_path),
+    }.get(value, value)
+    ws.add_output("leak", table(dict(OUTPUT, page_id=PAGE_ID)), model_name=secret)
+    with pytest.raises(PrivacyError) as exc:
+        write_share_dry_run(_plan(ws, lanes=["rules"]), tmp_path / "board")
+    assert exc.value.exit_code == 1 and not (tmp_path / "board").exists()
+    assert secret not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "corruption", ["key", "nan", "duplicate", "file", "readme", "category", "model", "repo"]
+)
+def test_reverify_serialized_bytes_before_any_io(tmp_path, corruption):
+    plan = _plan(_hybrid(tmp_path), epoch_id="e1")
+    files = plan.files
+    if corruption == "file":
+        files["secret.txt"] = b"not allowed"
+    elif corruption == "readme":
+        files["README.md"] += b" "
+    elif corruption == "repo":
+        plan = replace(plan, board_repo="me/not-the-target")
+    elif corruption == "category":
+        files["rules_overall.jsonl"] = files["rules_overall.jsonl"].replace(
+            b'"content"', b'"unknown"'
+        )
+    elif corruption == "model":
+        files["gt_overall.jsonl"] = files["gt_overall.jsonl"].replace(
+            b"First model", b"private bytes"
+        )
+    else:
+        bad = {"key": b'"seed":42,', "nan": b'"rating":NaN,', "duplicate": b'"wins":0,'}[corruption]
+        files["elo_overall.jsonl"] = files["elo_overall.jsonl"].replace(b"{", b"{" + bad, 1)
+    with pytest.raises(PrivacyError):
+        write_share_dry_run(plan, tmp_path / "board")
+    api = RecordingApi()
+    with pytest.raises(PrivacyError):
+        push_workspace_share(plan, api=api)
+    assert not (tmp_path / "board").exists() and api.calls == []
+
+
+@settings(max_examples=8, deadline=None)
+@given(st.text(alphabet=string.ascii_letters + string.digits, min_size=8, max_size=24))
+def test_private_mutations_do_not_interfere_with_public_projection(token):
+    # Keep the verdict and aggregate checks fixed; only commitment and time can vary.
+    with TemporaryDirectory() as tmp:
+        plans = []
+        for i in (0, 1):
+            private = f"Private-{i}-{token}"
+            ws = _hybrid(
+                Path(tmp) / private,
+                ocr=OCR + private,
+                reason=private + REASON,
+                pattern=f"never{i}{token}",
+            )
+            plan = _plan(ws, lanes=["rules", "judge"])
+            assert private.encode() not in b"".join(plan.files.values())
+            plans.append(plan)
+        a, b = plans
+        assert a.board["commitment"] != b.board["commitment"]
+        assert {**a.board, "commitment": None, "created_at": None} == {
+            **b.board,
+            "commitment": None,
+            "created_at": None,
+        }
+        assert all(a.files[k] == b.files[k] for k in a.files if k != "board.json")
+
+
+@settings(max_examples=12, deadline=None)
+@given(st.integers(0, len(REASON) - 32))
+def test_rolling_reason_fragments_all_offsets_rejected(start):
+    with TemporaryDirectory() as tmp:
+        ws = _hybrid(Path(tmp))
+        with pytest.raises(PrivacyError, match="fragment"):
+            _plan(ws, alias="x" + REASON[start : start + 32] + "y")
+
+
+def test_push_creates_private_atomic_and_guards_public_foreign_alias(tmp_path):
+    plan = _plan(_hybrid(tmp_path / "work"), lanes=["gt"])
+    api = RecordingApi()
+    pushed = push_workspace_share(plan, api=api)
+    assert pushed.private and pushed.created and ("create_repo", REPO, True) in api.calls
+    commits = [call for call in api.calls if call[0] == "create_commit"]
+    assert len(commits) == 1 and commits[0][-1] == "sha-1"
+    assert {op.path_in_repo for op in commits[0][2]} == set(plan.files)
+    public = RecordingApi(_existing(tmp_path, list(plan.files), private=False))
+    with pytest.raises(WorkspaceError, match="--public"):
+        push_workspace_share(plan, api=public)
+    assert not any(c[0] == "create_commit" for c in public.calls)
+    assert not push_workspace_share(plan, public=True, api=public).private
+    foreign = RecordingApi(_existing(tmp_path, ["foreign.json"]))
+    with pytest.raises(WorkspaceError, match="did not write"):
+        push_workspace_share(plan, api=foreign, replace=True)
+    existing = RecordingApi(_existing(tmp_path, [*plan.files, "elo_overall.jsonl"], alias="other"))
+    with pytest.raises(WorkspaceError, match="--replace"):
+        push_workspace_share(plan, api=existing)
+    push_workspace_share(plan, api=existing, replace=True)
+    (commit,) = [call for call in existing.calls if call[0] == "create_commit"]
+    assert commit[-1] == "sha-checked" and commit[2][-1].path_in_repo == "elo_overall.jsonl"
+
+
+def test_cli_dry_run_pure_json_and_privacy_failure(tmp_path):
+    ws = _hybrid(tmp_path / "work")
+    directory = tmp_path / "board"
+    args = [
+        "share",
+        ws.store.location,
+        REPO,
+        "--dry-run",
+        "--output-dir",
+        directory,
+        "--lanes",
+        "gt",
+        "rules",
+        "judge",
+        "--epoch-id",
+        "e1",
+        "--n-bootstrap",
+        0,
+    ]
+    result = invoke(*args, "--alias", ALIAS, "--public", "--replace")
+    assert set(result["data"]["files"]) == {p.name for p in directory.iterdir()}
+    command = result["next_steps"][0]["command"]
+    assert "--dry-run" not in command and "--public" in command and "--replace" in command
+    before = {p: p.read_bytes() for p in directory.iterdir()}
+    refusal = invoke(*args, "--alias", PATTERN, code=1)
+    assert refusal["error"]["type"] == "PrivacyError"
+    assert before == {p: p.read_bytes() for p in directory.iterdir()}
+
+
+def test_bucket_auto_ties_share_active_epoch_without_images_or_endpoint_urls():
+    from ocr_bench.workspace_judge import plan_workspace_judge, run_workspace_judge
+    from tests.test_workspace import fake_bucket
+
+    api, files = fake_bucket()
+    uri = "hf://buckets/ns/demo/work"
+    store = open_store(uri, api=api)
+    workspace = Workspace.create(store, table(PAGE))
+    for name in ("one", "two"):
+        workspace.add_output(name, table(dict(OUTPUT, raw_text=OCR)), model_name=name)
+    opts = dict(judge_models=["https://private.hf.jobs/v1/:org/model"], n_bootstrap=0)
+    original = files.copy()
+    assert plan_workspace_judge(workspace, **opts)["calls_this_invocation"] == 0
+    assert files == original
+    result = run_workspace_judge(workspace, **opts)
+    assert result["completed_votes"] == 1
+    assert plan_workspace_judge(workspace, **opts)["already_completed_votes"] == 1
+    config = json.loads(files["work/workspace.json"])
+    config["active_epoch_id"] = result["epoch_id"]
+    files["work/workspace.json"] = json.dumps(config).encode()
+    plan = _plan(Workspace(store))
+    assert plan.board["lanes"] == ["rules", "judge"]
+    assert plan.board["judge_settings"]["judge_models"] == ["org/model"]
+    assert b"private.hf.jobs" not in b"".join(plan.files.values())
+    with pytest.raises(PrivacyError):
+        _plan(workspace, lanes=["rules"], alias=uri)
+
+
+def test_rejects_url_in_imported_judge_name(tmp_path):
+    ws = _hybrid(tmp_path)
+    path = next(tmp_path.rglob("epoch.json"))
+    epoch = json.loads(path.read_bytes())
+    epoch["judge_models"] = ["https://private.hf.jobs/v1"]
+    path.write_text(json.dumps(epoch))
+    with pytest.raises(PrivacyError, match="endpoint URLs"):
+        _plan(ws, lanes=["judge"])
+
+
+def test_private_chunk_diversity_measured_before_casefold(tmp_path):
+    private = "aAbB" * 8
+    ws = _hybrid(tmp_path, reason=private)
+    with pytest.raises(PrivacyError, match="fragment"):
+        _plan(ws, alias=private)

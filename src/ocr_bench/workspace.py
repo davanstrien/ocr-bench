@@ -926,6 +926,14 @@ class Workspace:
         self.split_policy: str = self._config["split_policy"]
         self._image_paths: dict[str, tuple[str, str]] | None = None
 
+    @property
+    def salted_commitment(self) -> str:
+        return self._config["salted_commitment"]
+
+    @property
+    def active_epoch_id(self) -> str | None:
+        return self._config["active_epoch_id"]
+
     def redact(self, obj: Any) -> Any:
         return redact_secret(obj, self._config["commitment_salt"])
 
@@ -1158,11 +1166,22 @@ class Workspace:
         outputs = _validate_table("outputs", table, page_ids=page_ids)
         for name, value in _output_summary(outputs).items():
             if value != manifest[name]:
-                raise _invalid("outputs", f"Mismatched {name} for output_run_id {output_run_id!r}")
+                raise _invalid(
+                    "outputs",
+                    f"Mismatched {name} for output_run_id {output_run_id!r}",
+                    column=name,
+                    output_run_id=output_run_id,
+                )
         return outputs
 
     @_redact_errors
-    def write_epoch(self, epoch_id: str, judge_slug: str, metadata: Row) -> None:
+    def has_epoch(self, epoch_id: str, judge_slug: str) -> bool:
+        return self.store.exists(f"{_epoch_dir(epoch_id, judge_slug)}/epoch.json")
+
+    @_redact_errors
+    def write_epoch(
+        self, epoch_id: str, judge_slug: str, metadata: Row, *, runs: Sequence[str] | None = None
+    ) -> None:
         path = f"{_epoch_dir(epoch_id, judge_slug)}/epoch.json"
         epoch = {
             "snapshot_id": self.snapshot_id,
@@ -1175,8 +1194,13 @@ class Workspace:
         _validate_epoch(epoch, epoch_id, judge_slug, self.snapshot_id)
         if self.store.exists(path):
             raise WorkspaceError(f"Epoch already exists: {path}")
-        # Freeze the available run set at creation. New outputs need a new epoch.
+        # Freeze the selected run set at creation (all available runs by default).
         digests = {m["output_run_id"]: m["content_sha256"] for m in self.output_manifests()}
+        if runs is not None:
+            missing = sorted(set(runs) - digests.keys())
+            if missing:
+                raise _invalid("votes", f"Unknown output runs: {missing}")
+            digests = {run: digests[run] for run in runs}
         for run, expected in epoch["output_digests"].items():
             if digests.get(run) != expected:
                 raise _invalid("votes", f"Mismatched output_digests for {run!r}.")
@@ -1266,11 +1290,7 @@ class Workspace:
                 yield self.read_output_manifest(run)
 
     @_redact_errors
-    def inspect(self) -> Row:
-        pages = self.read_pages()
-        gt = self._read_layer("gt", _GT, pages)
-        rules = self._read_layer("rules", _RULES, pages)
-        outputs = [{k: v for k, v in m.items() if k != "extra"} for m in self.output_manifests()]
+    def epochs(self) -> list[Row]:
         epochs = []
         for path in self.store.list_files("judgments"):
             if path.endswith("/epoch.json"):
@@ -1278,6 +1298,15 @@ class Workspace:
                 if len(parts) != 4:
                     raise _invalid("votes", f"Invalid epoch path {path!r}")
                 epochs.append(self.read_epoch(parts[1], parts[2]))
+        return epochs
+
+    @_redact_errors
+    def inspect(self) -> Row:
+        pages = self.read_pages()
+        gt = self._read_layer("gt", _GT, pages)
+        rules = self._read_layer("rules", _RULES, pages)
+        outputs = [{k: v for k, v in m.items() if k != "extra"} for m in self.output_manifests()]
+        epochs = self.epochs()
         public = (
             "schema_version",
             "snapshot_id",

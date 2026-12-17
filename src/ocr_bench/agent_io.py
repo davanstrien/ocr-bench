@@ -210,6 +210,8 @@ def _board_rows(lane: str, slices: bool) -> dict[str, Any]:
             "cer_all cer_all_ci_low cer_all_ci_high med_cer bwer content_recall "
             "digit_recall blank_hallucination_rate"
         )
+    elif lane == "rules":
+        metrics += "pass_rate pass_rate_ci_low pass_rate_ci_high"
     else:
         metrics += "rating ci_low ci_high wins losses ties"
         statuses += ["separated_top", "separated_bottom"]
@@ -231,11 +233,15 @@ def _board_rows(lane: str, slices: bool) -> dict[str, Any]:
         "coverage": 1.0,
         "status": "ranked",
     }
+    if lane == "rules":
+        fields.update(_fields("n_checks n_passed", "int64"))
+        fields["pass_rate_by_category"] = {**_field("object"), "values": _field("float64")}
+        example.update(n_checks=1, n_passed=0, pass_rate_by_category={"hygiene": 0.0})
     if lane == "elo":
         fields.update(_fields("rank_low rank_high", "int64", nullable=True))
         example.update(rank_low=1, rank_high=1)
     if slices:
-        fields.update(_fields("slice_column slice_value"))
+        fields.update(slice_column=_field(), slice_value=_field(nullable=True))
         example.update(slice_column="language", slice_value="en")
     return {"fields": fields, "example": example}
 
@@ -358,6 +364,10 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                 **_JUDGE_FIELDS,
                 **_fields("snapshot_id judge_slug created_at"),
                 "output_digests": _field("object"),
+                "split": _field(optional=True),
+                **_fields("min_chars max_tokens seed", "int64", optional=True),
+                "normalize": _field("bool", optional=True),
+                "judge_spec_hashes": _field("list[string]", optional=True),
             },
             "example": {
                 **_JUDGE_EXAMPLE,
@@ -376,15 +386,25 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                 "commitment": {**_field(), "pattern": "^[0-9a-f]{64}$"},
                 "commitment_scheme": _field(enum=[COMMITMENT_SCHEME]),
                 "split_policy": _field(enum=SPLIT_POLICIES),
-                "lanes": {**_field("list[string]"), "items": _field(enum=["gt", "judge"])},
+                "lanes": {**_field("list[string]"), "items": _field(enum=["gt", "rules", "judge"])},
                 **_fields("n_pages n_documents", "int64"),
                 "slice_columns": _field("list[string]"),
                 "gt_settings": {
                     **_field("object", nullable=True),
                     "fields": {
                         "gt_scope": _field(enum=GT_SCOPES),
-                        **_fields("gt_version bootstrap_unit"),
+                        **_fields("gt_version bootstrap_unit normalize normalize_version"),
+                        "min_coverage": _field("float64"),
                         "n_bootstrap": _field("int64"),
+                    },
+                },
+                "rules_settings": {
+                    **_field("object", nullable=True),
+                    "fields": {
+                        **_fields("normalize_version bootstrap_unit"),
+                        **_fields("rule_count n_bootstrap", "int64"),
+                        "include_hygiene": _field("bool"),
+                        "min_coverage": _field("float64"),
                     },
                 },
                 "judge_settings": {
@@ -398,6 +418,8 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                             nullable=True,
                         ),
                         "bootstrap_unit": _field(),
+                        "n_bootstrap": _field("int64"),
+                        "min_coverage": _field("float64"),
                     },
                 },
             },
@@ -416,9 +438,13 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                 "gt_settings": {
                     "gt_scope": "all-text",
                     "gt_version": "v1",
+                    "normalize": "reading",
+                    "normalize_version": "v1",
+                    "min_coverage": 0.9,
                     "bootstrap_unit": "document",
                     "n_bootstrap": 1000,
                 },
+                "rules_settings": None,
                 "judge_settings": None,
                 "ocr_bench_version": "0.1.0",
                 "created_at": _CREATED_AT,
@@ -426,7 +452,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
         },
         **{
             f"{lane}_{scope}.jsonl": _board_rows(lane, scope == "slices")
-            for lane in ("gt", "elo")
+            for lane in ("gt", "rules", "elo")
             for scope in ("overall", "slices")
         },
     },

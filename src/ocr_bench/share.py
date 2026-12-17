@@ -1501,7 +1501,7 @@ def _is_share_card(readme: str) -> bool:
 
 
 def _destination_files(
-    api: HfApi, dest: str, alias: str, replace: bool
+    api: HfApi, dest: str, alias: str, replace: bool, allowed_files: tuple[str, ...] = SHARE_FILES
 ) -> tuple[str, list[str], bool] | None:
     """(revision, files, is_private) of an existing destination, or None when missing.
 
@@ -1512,6 +1512,9 @@ def _destination_files(
         info = api.repo_info(dest, repo_type="dataset")
     except RepositoryNotFoundError:
         return None
+    repo_id = getattr(info, "id", None)
+    if isinstance(repo_id, str) and repo_id.casefold() != dest.casefold():
+        raise ShareError(f"Expected board_repo {dest}, got {repo_id}.")
     revision = info.sha
     if not revision:
         raise ShareError(f"Could not read the current revision of {dest}.")
@@ -1520,7 +1523,7 @@ def _destination_files(
     content = [path for path in files if path != ".gitattributes"]
     if not content:
         return revision, files, is_private
-    foreign = sorted(set(content) - set(SHARE_FILES))
+    foreign = sorted(set(content) - set(allowed_files))
     readme = ""
     if "README.md" in content:
         readme = Path(
@@ -1532,7 +1535,13 @@ def _destination_files(
         )
     if "board.json" in content and not replace:
         path = api.hf_hub_download(dest, "board.json", repo_type="dataset", revision=revision)
-        current = json.loads(Path(path).read_text()).get("alias")
+        try:
+            board = json.loads(Path(path).read_text())
+        except (ValueError, RecursionError) as exc:
+            raise ShareError(f"Invalid board.json in {dest}.") from exc
+        if not isinstance(board, dict) or board.get("board_repo", dest) != dest:
+            raise ShareError(f"Invalid board.json or mismatched board_repo for {dest}.")
+        current = board.get("alias")
         if current != alias:
             raise ShareError(
                 f"{dest} holds the board of '{current}'. Pass --replace to replace it "
@@ -1568,13 +1577,26 @@ def push_share(
             f"The board was built for {plan.settings['repo']}, not {dest}. "
             f"Build it again with board_repo={dest!r}."
         )
+    return _push_board(dest, plan.alias, plan.files, SHARE_FILES, public, replace, api)
+
+
+def _push_board(
+    dest: str,
+    alias: str,
+    files: dict[str, bytes],
+    allowed_files: tuple[str, ...],
+    public: bool,
+    replace: bool,
+    api: HfApi | None,
+) -> PushResult:
+    """Commit only against the exact destination revision that passed the guards."""
     api = api or HfApi()
-    existing = _destination_files(api, dest, plan.alias, replace)
+    existing = _destination_files(api, dest, alias, replace, allowed_files)
     created = existing is None
     if existing is None:
         api.create_repo(dest, repo_type="dataset", private=not public, exist_ok=False)
         # Check the new repo too: another writer could commit before this read.
-        existing = _destination_files(api, dest, plan.alias, replace)
+        existing = _destination_files(api, dest, alias, replace, allowed_files)
         if existing is None:
             raise ShareError(f"{dest} was not found after it was created.")
     revision, present, checked_private = existing
@@ -1585,21 +1607,20 @@ def push_share(
             "Pass --public to write to a public board repo, or choose a private repo."
         )
     operations: list[CommitOperationAdd | CommitOperationDelete] = [
-        CommitOperationAdd(path_in_repo=path, path_or_fileobj=data)
-        for path, data in plan.files.items()
+        CommitOperationAdd(path_in_repo=path, path_or_fileobj=data) for path, data in files.items()
     ]
     operations += [
         CommitOperationDelete(path_in_repo=path)
-        for path in SHARE_FILES
-        if path in present and path not in plan.files
+        for path in allowed_files
+        if path in present and path not in files
     ]
     api.create_commit(
         dest,
         repo_type="dataset",
         operations=operations,
-        commit_message=f"ocr-bench share: {plan.alias}",
+        commit_message=f"ocr-bench share: {alias}",
         parent_commit=revision,
     )
     is_private = bool(api.repo_info(dest, repo_type="dataset").private)
-    logger.info("shared_board", repo=dest, files=sorted(plan.files), private=is_private)
+    logger.info("shared_board", repo=dest, files=sorted(files), private=is_private)
     return PushResult(repo_id=dest, created=created, private=is_private)
