@@ -828,9 +828,21 @@ def _epoch_dir(epoch_id: str, judge_slug: str) -> str:
 
 
 def _validate_epoch(epoch: Row, epoch_id: str, judge_slug: str, snapshot_id: str) -> None:
+    from ocr_bench.backends import unsafe_model_label
+
     fields = SCHEMAS["votes"]["epoch"]["fields"]
     _check_columns("votes", list(epoch), fields)
     _check_row("votes", epoch, fields)
+    if any(unsafe_model_label(m) for m in epoch["judge_models"]) or (
+        unsafe_model_label("".join(epoch["judge_models"]))
+    ):
+        raise PrivacyError(
+            "Epoch judge_models must not contain endpoint URLs or credentials.",
+            hint=(
+                "Store only sanitized model names (without URLs, query strings, or credentials) "
+                "in epoch.json."
+            ),
+        )
     for run, digest in epoch["output_digests"].items():
         _slug("output_run_id", run)
         if not isinstance(digest, str) or not _HEX.fullmatch(digest):

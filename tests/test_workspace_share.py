@@ -406,6 +406,15 @@ def test_public_epoch_settings_use_only_allowlisted_values(tmp_path):
     assert settings["prompt_hash"] == "0123aBcD" and settings["reasoning_effort"] == "low"
 
 
+@pytest.mark.parametrize("bad_model", ["org/model#token=PRIVATE", "org/model?sig=PRIVATE"])
+def test_inspect_rejects_unsafe_imported_judge_models(tmp_path, bad_model):
+    ws = _hybrid(tmp_path)
+    _change_epoch(tmp_path, judge_models=[bad_model])
+    with pytest.raises(PrivacyError, match="credentials") as exc:
+        ws.inspect()
+    assert "PRIVATE" not in str(exc.value)
+
+
 @pytest.mark.parametrize(
     "fields",
     [
