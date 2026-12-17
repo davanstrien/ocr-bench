@@ -53,6 +53,8 @@ _HEX = re.compile(r"[0-9a-f]{64}")
 
 
 class WorkspaceStore(Protocol):
+    location: str
+
     def prepare(self) -> None: ...
     def exists(self, path: str) -> bool: ...
     def read_bytes(self, path: str) -> bytes: ...
@@ -79,6 +81,7 @@ def _safe_relpath(path: str) -> str:
 class LocalWorkspaceStore:
     def __init__(self, root: Path) -> None:
         self.root = root.absolute()
+        self.location = str(root)
 
     def prepare(self) -> None:
         self._reject_symlink(self.root)
@@ -181,6 +184,7 @@ class BucketWorkspaceStore:
             raise SchemaValidationError(f"Expected namespace/bucket, got {bucket_id!r}")
         self.bucket_id = bucket_id
         self.prefix = _safe_relpath(prefix) + "/" if prefix else ""
+        self.location = f"hf://buckets/{bucket_id}/{self.prefix}".rstrip("/")
         self.api = api or HfApi()
         if not hasattr(self.api, "bucket_info"):
             raise WorkspaceError(
@@ -425,7 +429,7 @@ def _check_rule(row: Row) -> None:
     params = _decode_object(row["params_json"].encode(), "params_json")
     _json_bytes(params)
     kind = row["rule_type"]
-    for name in ("regex", "case_sensitive", "normalize"):
+    for name in ("regex", "case_sensitive", "normalize", "fold_long_s"):
         if name in params and type(params[name]) is not bool:
             raise _invalid("rules", f"Expected boolean {name} in params_json.")
     for name in ("min_chars", "max_chars", "max_count"):
@@ -444,13 +448,19 @@ def _check_rule(row: Row) -> None:
         value = params.get(name)
         if not isinstance(value, str) or not value:
             raise _invalid("rules", f"Expected nonempty {name} in params_json.")
+        if len(value) > 500:
+            raise _invalid("rules", f"Rule {row['rule_id']!r}: {name} exceeds 500 characters.")
         if params.get("regex"):
-            if len(value) > 500:
-                raise _invalid("rules", "Regex patterns cannot exceed 500 characters.")
             try:
                 re.compile(value)
             except (re.error, OverflowError, RecursionError) as exc:
                 raise _invalid("rules", f"Invalid regex in {name}.") from exc
+
+
+def _validate_rules_input(table: pa.Table, page_ids: set[str]) -> pa.Table:
+    if "severity" not in table.column_names:
+        table = table.append_column("severity", pa.array(["hard"] * len(table)))
+    return _validate_table("rules", table, page_ids=page_ids)
 
 
 def _image_metadata(source: LocalWorkspaceStore, row: Row) -> None:
@@ -944,9 +954,7 @@ class Workspace:
         if gt is not None:
             layers[_GT] = _parquet(_validate_table("gt", gt, page_ids=page_ids))
         if rules is not None:
-            if "severity" not in rules.column_names:
-                rules = rules.append_column("severity", pa.array(["hard"] * len(rules)))
-            layers[_RULES] = _parquet(_validate_table("rules", rules, page_ids=page_ids))
+            layers[_RULES] = _parquet(_validate_rules_input(rules, page_ids))
         manifest = canonical_page_manifest_bytes(pages)
         salt = secrets.token_hex(32)
         config = {
@@ -1051,7 +1059,9 @@ class Workspace:
         return self._read_layer("gt", _GT, self.read_pages())
 
     @_redact_errors
-    def read_rules(self) -> pa.Table | None:
+    def read_rules(self, path: Path | None = None) -> pa.Table | None:
+        if path is not None:
+            return _validate_rules_input(read_input(path, "rules"), self._page_ids())
         return self._read_layer("rules", _RULES, self.read_pages())
 
     @_redact_errors
@@ -1167,7 +1177,7 @@ class Workspace:
         if self.store.exists(path):
             raise WorkspaceError(f"Epoch already exists: {path}")
         # Freeze the available run set at creation. New outputs need a new epoch.
-        digests = {m["output_run_id"]: m["content_sha256"] for m in self._output_manifests()}
+        digests = {m["output_run_id"]: m["content_sha256"] for m in self.output_manifests()}
         for run, expected in epoch["output_digests"].items():
             if digests.get(run) != expected:
                 raise _invalid("votes", f"Mismatched output_digests for {run!r}.")
@@ -1239,7 +1249,7 @@ class Workspace:
         )
         return _union_votes(self._validated_votes(shards, epoch["output_digests"]))
 
-    def _output_manifests(self) -> Iterable[Row]:
+    def output_manifests(self) -> Iterable[Row]:
         files = set(self.store.list_files("outputs"))
         for path in sorted(files):
             if not path.endswith(("/manifest.json", "/outputs.parquet")):
@@ -1261,7 +1271,7 @@ class Workspace:
         pages = self.read_pages()
         gt = self._read_layer("gt", _GT, pages)
         rules = self._read_layer("rules", _RULES, pages)
-        outputs = [{k: v for k, v in m.items() if k != "extra"} for m in self._output_manifests()]
+        outputs = [{k: v for k, v in m.items() if k != "extra"} for m in self.output_manifests()]
         epochs = []
         for path in self.store.list_files("judgments"):
             if path.endswith("/epoch.json"):

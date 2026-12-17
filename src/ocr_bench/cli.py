@@ -20,6 +20,7 @@ from huggingface_hub import errors as hub_errors
 from openai import OpenAIError
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from ocr_bench import __version__
 from ocr_bench.agent_io import (
@@ -52,6 +53,7 @@ from ocr_bench.dataset import (
     require_dataset_repo,
 )
 from ocr_bench.elo import (
+    DEFAULT_FAILURE_POLICY,
     VALID_WINNERS,
     ComparisonResult,
     Leaderboard,
@@ -124,7 +126,22 @@ def _non_negative_int(value: str) -> int:
     return ivalue
 
 
-_WORKSPACE_COMMANDS = ("init", "add-output", "inspect", "schema", "doctor")
+_WORKSPACE_COMMANDS = ("init", "add-output", "inspect", "schema", "doctor", "score", "rules")
+
+
+def _coverage(value: str) -> float:
+    threshold = float(value)
+    if not 0 <= threshold <= 1:
+        raise argparse.ArgumentTypeError("--min-coverage must be between 0 and 1")
+    return threshold
+
+
+class _AuditSplit(argparse.Action):
+    """Distinguish an explicit --split train from the legacy dataset default."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace.split = values
+        namespace.explicit_split = True
 
 
 class _ArgumentParser(argparse.ArgumentParser):
@@ -132,7 +149,7 @@ class _ArgumentParser(argparse.ArgumentParser):
         # argparse can reject a command before it produces a Namespace.
         argv = [arg for arg in sys.argv[1:] if arg != "--json"]
         if "--json" in sys.argv and (
-            sys.argv[1] == "--json" or (argv and argv[0] in _WORKSPACE_COMMANDS)
+            sys.argv[1] == "--json" or (argv and argv[0] in (*_WORKSPACE_COMMANDS, "audit"))
         ):
             command = argv[0] if argv else "ocr-bench"
             workspace = (
@@ -208,6 +225,37 @@ def _workspace_parsers(sub: argparse._SubParsersAction) -> None:
     add.add_argument("--page-id-col", help="Page ID (default: page_id or id)")
     add.add_argument("--text-col", help="OCR text (default: raw_text, markdown or text)")
     add.add_argument("--status-col", help="Status (default: status, inferred if absent)")
+
+    score = command("score", "Score OCR against ground truth", "./work --split public_dev")
+    rules = command("rules", "Check hygiene and authored rules", "./work --split public_dev")
+    for lane in (score, rules):
+        lane.add_argument("--split", help="Required when the workspace has multiple splits")
+        lane.add_argument("--runs", nargs="+", metavar="RUN", help="Output run IDs (default: all)")
+        lane.add_argument(
+            "--min-coverage",
+            type=_coverage,
+            default=DEFAULT_FAILURE_POLICY.min_coverage,
+            help="Minimum ranked coverage (default: 0.90)",
+        )
+        lane.add_argument(
+            "--n-bootstrap",
+            type=_non_negative_int,
+            default=1000,
+            help="Document resamples (default: 1000; 0 disables intervals)",
+        )
+        lane.add_argument("--seed", type=_non_negative_int, default=42)
+    score.add_argument("--normalize", choices=("reading", "diplomatic", "raw"), default="reading")
+    rules.add_argument(
+        "--rules-file", type=Path, help="Replace workspace rules (.csv, .jsonl, .parquet)"
+    )
+    hygiene = rules.add_mutually_exclusive_group()
+    hygiene.add_argument(
+        "--include-hygiene",
+        action="store_true",
+        default=True,
+        help="Include built-in hygiene checks (default)",
+    )
+    hygiene.add_argument("--no-hygiene", dest="include_hygiene", action="store_false")
 
     command("inspect", "Inspect workspace metadata without reading images or OCR text", "./work")
     schema = command("schema", "Show data contracts and example rows", "pages")
@@ -340,9 +388,110 @@ def _workspace_result(
             messages=messages,
         )
         return manifest, [NextStep(f"ocr-bench inspect {path} --json", "Check workspace metadata")]
+    if args.command in ("audit", "score", "rules"):
+        return _evaluate_workspace(args, workspace, messages)
     return workspace.inspect(), [
         NextStep(f"ocr-bench doctor {path} --json", "Check workspace health")
     ]
+
+
+def _evaluate_workspace(
+    args: argparse.Namespace, workspace: Workspace, messages: list[str]
+) -> tuple[dict, list[NextStep]]:
+    from ocr_bench.rules import evaluate_rules
+    from ocr_bench.score import audit_workspace, score_workspace
+
+    if args.command == "audit":
+        if args.configs or args.columns or args.from_prs:
+            raise WorkspaceError(
+                "--configs, --columns and --from-prs apply only to Hub datasets.",
+                hint="Select workspace outputs with --runs.",
+                remediation_command="ocr-bench audit --help",
+                exit_code=EXIT_RUNTIME_OR_USAGE,
+            )
+        data = audit_workspace(
+            workspace,
+            split=args.split if getattr(args, "explicit_split", False) else None,
+            runs=args.runs,
+            screen=args.screen,
+            max_ocr_text_len=args.max_ocr_text_len,
+            normalize=args.judge_text_mode == "normalized",
+        )
+    else:
+        options = dict(
+            split=args.split,
+            runs=args.runs,
+            min_coverage=args.min_coverage,
+            n_bootstrap=args.n_bootstrap,
+            seed=args.seed,
+        )
+        if args.command == "score":
+            data = score_workspace(workspace, normalize=args.normalize, **options)
+        else:
+            data = evaluate_rules(
+                workspace,
+                rules_file=args.rules_file,
+                include_hygiene=args.include_hygiene,
+                **options,
+            )
+    messages.extend(data.pop("warnings", []))
+    ranked = 0
+    for row in data["overall"]:
+        if row["status"] == "ranked":
+            ranked += 1
+        else:
+            messages.append(
+                f"{row['output_run_id']}: {row['status']} (coverage {row['coverage']:.1%})."
+            )
+    path = shlex.quote(args.workspace)
+    required = 2 if args.command == "audit" else 1
+    if ranked < required:
+        raise WorkspaceError(
+            f"{args.command} requires at least {required} rankable run(s); found {ranked}.",
+            hint="Inspect the imported runs and add outputs with sufficient coverage.",
+            remediation_command=f"ocr-bench inspect {path} --json",
+            details={**data, "warnings": messages},
+        )
+    target = f"{path} --split {shlex.quote(data['split'])}"
+    if args.runs:
+        target += " --runs " + shlex.join(args.runs)
+    if args.command == "audit" or (args.command == "score" and ranked == 1):
+        step = NextStep(f"ocr-bench rules {target} --json", "Check hygiene and authored rules")
+    elif ranked == 1:
+        step = NextStep(
+            f"ocr-bench inspect {path} --json", "Review workspace runs and GT availability"
+        )
+    else:
+        step = NextStep(f"ocr-bench audit {target} --screen --json", "Review output health")
+    return data, [step]
+
+
+def _print_evaluation(command: str, data: dict) -> None:
+    table = Table(title=Text(f"{command} — {data['split']} ({data['settings']['n_pages']} pages)"))
+    table.add_column("Output run", overflow="fold")
+    table.add_column("Model", overflow="fold")
+    table.add_column("Status", overflow="fold")
+    metrics = {
+        "score": ("cer_all", "bwer"),
+        "rules": ("pass_rate",),
+        "audit": ("error_rate", "loop_rate"),
+    }[command]
+    columns = ("coverage", *metrics)
+    for key in columns:
+        table.add_column(key, justify="right", overflow="fold")
+    for row in data["overall"]:
+        table.add_row(
+            Text(row["output_run_id"]),
+            Text(row["model_name"]),
+            row["status"],
+            *(f"{row[key]:.2%}" if row[key] is not None else "—" for key in columns),
+        )
+    console.print(table)
+    if screen := data.get("screen"):
+        for model in screen["models"]:
+            peer = model["peer_agreement"]
+            agreement = "—" if peer is None else f"{peer:.2%}"
+            print(f"{model['name']}: {len(model['flagged'])} flagged; peer agreement {agreement}")
 
 
 def _print_inspect(data: dict) -> None:
@@ -405,6 +554,8 @@ def _cmd_workspace(args: argparse.Namespace) -> None:
             print(f"{args.command}: OK")
             if args.command == "inspect":
                 _print_inspect(data)
+            elif args.command in ("score", "rules", "audit"):
+                _print_evaluation(args.command, data)
             else:
                 for key, value in data.items():
                     print(f"{key}: {json.dumps(value, indent=2, ensure_ascii=False)}")
@@ -418,6 +569,8 @@ def _cmd_workspace(args: argparse.Namespace) -> None:
     if args.json:
         emit_json_error(args.command, path, error)
     else:
+        if "overall" in error.details:
+            _print_evaluation(args.command, error.details)
         print(f"Error: {error.message}", file=sys.stderr)
         if error.remediation_command:
             emit_human_hints([NextStep(error.remediation_command, error.hint or "Review options")])
@@ -904,10 +1057,21 @@ def build_parser() -> argparse.ArgumentParser:
     # --- audit subcommand ---
     audit = sub.add_parser(
         "audit",
-        help="Read-only pre-judge health check on an OCR output repo",
+        help="Read-only health check on a workspace or Hub dataset",
+        epilog="Example: ocr-bench audit ./work --split public_dev --screen --json",
     )
-    audit.add_argument("dataset", help="HF dataset repo id with OCR outputs")
-    audit.add_argument("--split", default="train", help="Dataset split (default: train)")
+    audit.add_argument(
+        "dataset", metavar="target", help="Workspace directory, hf://buckets/ URI or Hub dataset ID"
+    )
+    audit.add_argument(
+        "--split",
+        action=_AuditSplit,
+        default="train",
+        help="Required for multi-split workspaces; Hub dataset default: train",
+    )
+    audit.add_argument(
+        "--runs", nargs="+", metavar="RUN", help="Workspace output run IDs (default: all)"
+    )
     audit.add_argument(
         "--judge-text-mode",
         choices=["normalized", "raw"],
@@ -3213,6 +3377,14 @@ def cmd_audit(args: argparse.Namespace) -> None:
     failure), 2 = the audit could not complete (network / Hub / dataset load).
     The screen checks never change the exit code.
     """
+    if (
+        args.dataset.startswith("hf://buckets/")
+        or (Path(args.dataset) / "workspace.json").is_file()
+    ):
+        args.workspace = args.dataset
+        return _cmd_workspace(args)
+    if args.runs:
+        _audit_error(args, "--runs requires a workspace; use --configs or --columns for datasets.")
     # With --json, stdout holds only the JSON. Log lines (structlog prints to
     # stdout by default) and any other output during the audit go to stderr.
     output = contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext()

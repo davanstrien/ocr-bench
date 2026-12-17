@@ -8,7 +8,8 @@ import re
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Literal
+from itertools import combinations
+from typing import Literal, NamedTuple
 
 import numpy as np
 from scipy.optimize import minimize
@@ -92,6 +93,98 @@ class ComparisonResult:
     # Backend completion finish_reason (e.g. "stop", "length"), or "" for
     # auto-ties and legacy rows.
     finish_reason: str = ""
+
+
+@dataclass(frozen=True)
+class FailurePolicy:
+    min_coverage: float = 0.90
+    one_sided_failure: Literal["loss", "exclude"] = "loss"
+    double_failure: Literal["exclude"] = "exclude"
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.min_coverage <= 1:
+            raise ValueError("min_coverage must be between 0 and 1")
+        if self.one_sided_failure not in ("loss", "exclude") or self.double_failure != "exclude":
+            raise ValueError("Invalid failure policy")
+
+
+DEFAULT_FAILURE_POLICY = FailurePolicy()
+CONFIRMED_FAILURE_STATUSES = frozenset({"missing", "error", "timeout", "sentinel"})
+
+
+def build_failure_policy_comparisons(
+    statuses: dict[int, dict[str, str]],
+    policy: FailurePolicy = DEFAULT_FAILURE_POLICY,
+    *,
+    loops: set[tuple[int, str]] | None = None,
+) -> list[ComparisonResult]:
+    """Emit only automatic losses, not judgeable pairs or zero-weight double failures.
+
+    Statuses are keyed by page index then model; callers mark sentinel text as
+    ``sentinel``. Omitted models on a page are missing. A single heuristic loop
+    isn't a confirmed failure. Two loops must not award either side BT points.
+    """
+    if policy.one_sided_failure == "exclude":
+        return []
+    models = sorted({name for page in statuses.values() for name in page})
+    rows = []
+    for idx, page in statuses.items():
+        failed = {
+            name for name in models if page.get(name, "missing") in CONFIRMED_FAILURE_STATUSES
+        }
+        for a, b in combinations(models, 2):
+            if (a in failed) == (b in failed):
+                continue
+            if loops and (idx, a) in loops and (idx, b) in loops:
+                continue
+            rows.append(
+                ComparisonResult(
+                    idx,
+                    a,
+                    b,
+                    "B" if a in failed else "A",
+                    agreement="auto",
+                    reason="Confirmed one-sided OCR failure",
+                )
+            )
+    return rows
+
+
+class SeparatedPartition(NamedTuple):
+    rankable_models: list[str]
+    separated_top: list[str]
+    separated_bottom: list[str]
+    observed_records: dict[str, dict[str, int]]
+
+
+def partition_separated_models(
+    models: list[str], results: Iterable[ComparisonResult]
+) -> SeparatedPartition:
+    """Partition once on the observed slice, before removing any opponents."""
+    records = {model: {"wins": 0, "losses": 0, "ties": 0} for model in models}
+    for row in results:
+        a, b = row.model_a, row.model_b
+        if a not in records or b not in records:
+            continue
+        if a == b:
+            raise ValueError(f"Self-comparison for model {a!r}")
+        winner = _unswap_winner(row.winner, row.swapped)
+        if winner == "tie":
+            records[a]["ties"] += 1
+            records[b]["ties"] += 1
+        else:
+            win, loss = (a, b) if winner == "A" else (b, a)
+            records[win]["wins"] += 1
+            records[loss]["losses"] += 1
+    top, bottom, remaining = [], [], []
+    for model, record in records.items():
+        if record["wins"] and not (record["losses"] or record["ties"]):
+            top.append(model)
+        elif record["losses"] and not (record["wins"] or record["ties"]):
+            bottom.append(model)
+        else:
+            remaining.append(model)
+    return SeparatedPartition(remaining, top, bottom, records)
 
 
 @dataclass(frozen=True)
@@ -455,40 +548,36 @@ def _bootstrap_replicates(
     model_names: list[str],
     n_bootstrap: int = 1000,
     seed: int = 42,
+    doc_ids: dict[int, str] | None = None,
 ) -> list[dict[str, float]]:
-    """Fit the ratings on ``n_bootstrap`` resamples of the pages.
-
-    Resamples whole pages with replacement and fits regularized Bradley-Terry each time.
-    Comparisons from one page share that page's image and difficulty, so a page
-    is the independent unit. Each replicate maps the models it holds to their
-    ratings, shifted onto the scale of the fit on all pages.
-    """
+    """Resample whole documents (or pages by default), preserving page weights."""
     if not results or not model_names:
         return []
 
     rng = random.Random(seed)
-    results_by_page: dict[int, list[ComparisonResult]] = {}
+    groups: dict[int | str, list[ComparisonResult]] = defaultdict(list)
     for result in results:
-        results_by_page.setdefault(result.sample_idx, []).append(result)
-    # Precompute each page's pair-weighted win matrix once so resampling a page
-    # multiple times with replacement adds its full weight each time it is drawn.
-    page_entries = [
-        _page_win_matrix(results_by_page[page_idx]) for page_idx in sorted(results_by_page)
-    ]
+        idx = result.sample_idx
+        if doc_ids is not None and idx not in doc_ids:
+            raise ValueError(f"Missing document_id for sample_idx {idx}")
+        groups[idx if doc_ids is None else doc_ids[idx]].append(result)
+    # Build within-page weights *before* summing pages. Redrawing one document
+    # must add all its page matrices again, not collapse repeated page IDs.
+    entries = [_build_win_matrix(groups[key]) for key in sorted(groups)]
     full_win_counts: dict[tuple[str, str], float] = defaultdict(float)
-    for page_wins, _ in page_entries:
-        for pair, value in page_wins.items():
+    for group_wins, _ in entries:
+        for pair, value in group_wins.items():
             full_win_counts[pair] += value
     full_elos = _log_theta_to_elo(_bt_mle(full_win_counts, model_names))
 
     replicates: list[dict[str, float]] = []
     for _ in range(n_bootstrap):
-        sampled_pages = rng.choices(page_entries, k=len(page_entries))
+        sampled_groups = rng.choices(entries, k=len(entries))
         win_counts: dict[tuple[str, str], float] = defaultdict(float)
         models_seen: set[str] = set()
-        for page_wins, page_models in sampled_pages:
-            models_seen.update(page_models)
-            for pair, value in page_wins.items():
+        for group_wins, group_models in sampled_groups:
+            models_seen.update(group_models)
+            for pair, value in group_wins.items():
                 win_counts[pair] += value
         # A model absent from every resampled page has no evidence in this
         # replicate, so it gets no rating rather than an arbitrary one.
@@ -661,13 +750,15 @@ def compute_elo(
     model_names: list[str],
     n_bootstrap: int = 1000,
     seed: int = 42,
+    doc_ids: dict[int, str] | None = None,
 ) -> Leaderboard:
     """Compute ELO ratings from pairwise comparison results using regularized Bradley-Terry.
 
     Handles position-bias unswapping: if a result has swapped=True,
     the winner is flipped before updating ratings.
 
-    Bootstrap confidence intervals are computed when n_bootstrap > 0.
+    Bootstrap confidence intervals are computed when n_bootstrap > 0. Supply
+    doc_ids to resample documents instead of individual pages.
     """
     board = Leaderboard(
         elo={m: INITIAL_ELO for m in model_names},
@@ -732,7 +823,9 @@ def compute_elo(
 
     # Bootstrap CIs
     if n_bootstrap > 0 and results:
-        replicates = _bootstrap_replicates(results, model_names, n_bootstrap=n_bootstrap, seed=seed)
+        replicates = _bootstrap_replicates(
+            results, model_names, n_bootstrap=n_bootstrap, seed=seed, doc_ids=doc_ids
+        )
         board.elo_ci = _intervals(replicates, model_names)
         board.rank_range = _rank_ranges(board.elo, replicates, board.pages_by_model)
 
