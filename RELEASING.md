@@ -28,10 +28,10 @@ Do not push a tag by hand. The workflow creates it. A push to `main` that change
    git checkout -b release/0.0.6
    ```
 
-2. **Bump the version** in `pyproject.toml` and update the lockfile:
+2. **Bump the version** in `pyproject.toml` and update the lockfile (using `--no-config` so local uv index or `exclude-newer` settings do not leak into `uv.lock`):
 
    ```bash
-   uv lock
+   uv lock --no-config
    ```
 
 3. **Date the CHANGELOG section.** In `CHANGELOG.md`, add `## [0.0.6] - YYYY-MM-DD` below `## [Unreleased]` and move the unreleased entries under it. Use the planned merge date. The heading must match that pattern exactly, with nothing after the date.
@@ -100,7 +100,7 @@ Go to **Settings > Branches > Add rule** for `main`:
 
 ## Troubleshooting
 
-- **Lockfile out of sync**: CI uses `--locked`, so always run `uv lock` after changing `pyproject.toml`
+- **Lockfile out of sync**: CI uses `--locked` and checks that `uv.lock` resolves from `https://pypi.org/simple` only with no `exclude-newer` setting, so always run `uv lock --no-config` after changing `pyproject.toml`
 - **Missing dev tool in CI**: Dev dependencies (ruff, pytest) must be in `[dependency-groups] dev`
 - **test_web.py fails in CI**: Needs `--extra viewer` since FastAPI is optional
 
