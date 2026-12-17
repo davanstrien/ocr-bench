@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+import unicodedata
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -16,6 +17,7 @@ from huggingface_hub import HfApi
 
 from ocr_bench import __version__
 from ocr_bench.agent_io import COMMITMENT_SCHEME, SCHEMAS, PrivacyError, WorkspaceError
+from ocr_bench.backends import has_endpoint_or_credentials
 from ocr_bench.elo import FailurePolicy
 from ocr_bench.rules import evaluate_rules
 from ocr_bench.score import NormalizeMode, sample_size, score_workspace, select_pages
@@ -29,11 +31,18 @@ from ocr_bench.share import (
     _check_dest,
     _file_views,
     _md,
+    _public_criteria,
+    _public_reasoning_effort,
     _push_board,
     _windows,
 )
 from ocr_bench.workspace import LocalWorkspaceStore, Row, Workspace
-from ocr_bench.workspace_judge import JudgeInputs, epoch_mismatch, summarize_epoch
+from ocr_bench.workspace_judge import (
+    JudgeInputs,
+    epoch_mismatch,
+    summarize_epoch,
+    validate_epoch_votes,
+)
 
 _BOARD = SCHEMAS["board"]
 _PREFIX = {"gt": "gt", "rules": "rules", "judge": "elo"}
@@ -52,6 +61,11 @@ class SharePlan:
 
 def _project(row: Row, fields: Row) -> Row:
     return {k: row[k] for k in fields}
+
+
+def _check_public_labels(labels: Iterable[str]) -> None:
+    if any(map(has_endpoint_or_credentials, labels)):
+        raise PrivacyError("Board cannot contain endpoint URLs or credentials.")
 
 
 def _judge_lane(
@@ -80,8 +94,16 @@ def _judge_lane(
     split = next(iter(pages.values()))["split"]
     if epoch.get("split", split) != split:
         raise epoch_mismatch("split")
-    if any("://" in name for name in epoch["judge_models"]):
-        raise PrivacyError("Judge endpoint URLs cannot be published as model names.")
+    models = epoch["judge_models"]
+    _check_public_labels(
+        [
+            *models,
+            "".join(models),
+            epoch["criteria"],
+            epoch["reasoning_effort"] or "",
+            epoch["prompt_hash"],
+        ]
+    )
     inputs = JudgeInputs.load(workspace, pages, sorted(epoch["output_digests"]))
     if epoch["output_digests"] != inputs.digests:
         raise epoch_mismatch("output_digests")
@@ -95,6 +117,7 @@ def _judge_lane(
     except (ValueError, TypeError) as exc:
         raise epoch_mismatch("failure_policy") from exc
     votes = workspace.load_epoch_votes(epoch["epoch_id"], epoch["judge_slug"]).to_pylist()
+    validate_epoch_votes(inputs, epoch, votes)
     result = summarize_epoch(
         inputs,
         votes,
@@ -105,6 +128,11 @@ def _judge_lane(
     )
     result["settings"] = {
         **epoch,
+        "criteria": _public_criteria(epoch["criteria"]),
+        "reasoning_effort": _public_reasoning_effort(epoch["reasoning_effort"]),
+        "prompt_hash": epoch["prompt_hash"]
+        if re.fullmatch(r"[0-9a-fA-F]{8,64}", epoch["prompt_hash"])
+        else "",
         **result["order_bias"],
         "unique_pairs": result["unique_pairs"],
         "min_coverage": policy.min_coverage,
@@ -112,6 +140,10 @@ def _judge_lane(
         "bootstrap_unit": "document",
     }
     return result
+
+
+def _slice_label(row: Row) -> str:
+    return f"{row['slice_column']}={row['slice_value']}"
 
 
 def _render_card(board: Row, tables: dict[str, list[Row]]) -> bytes:
@@ -174,7 +206,7 @@ def _render_card(board: Row, tables: dict[str, list[Row]]) -> bytes:
                 columns.append("Wins / losses / ties")
             lines.extend(["| " + " | ".join(columns) + " |", "|" + " --- |" * len(columns)])
             for row in rows:
-                cells = [f"{row['slice_column']}={row['slice_value']}"] if sliced else []
+                cells = [_slice_label(row)] if sliced else []
                 cells.extend(
                     [
                         row["model_name"],
@@ -248,6 +280,9 @@ def _check_row(row: Row, fields: Row) -> bool:
     return (
         isinstance(row, dict)
         and row.keys() == fields.keys()
+        and not {"commitment_salt", "snapshot_id", "source_fingerprint", "seed"}.intersection(
+            map(str.casefold, row)
+        )
         and all(_check_value(row[k], spec) for k, spec in fields.items())
     )
 
@@ -259,51 +294,120 @@ def _private_texts(workspace: Workspace, epochs: list[Row]) -> Iterable[str]:
     if gt is not None:
         yield from gt["gt_text"].to_pylist()
     for epoch in epochs:
-        votes = workspace.load_epoch_votes(epoch["epoch_id"], epoch["judge_slug"])
-        yield from votes["reason"].to_pylist()
+        for vote in workspace.iter_shard_votes(epoch["epoch_id"], epoch["judge_slug"]):
+            yield vote["reason"]
 
 
-def _scan_private_values(workspace: Workspace, files: dict[str, bytes], epochs: list[Row]) -> None:
+def _public_fields(board: Row, tables: dict[str, list[Row]]) -> Iterable[str]:
+    """User-controlled strings, without fixed schema keys, enums or card prose."""
+    yield board["alias"]
+    yield board["board_repo"]
+    yield board["split"]
+    yield _md(board["alias"])
+    yield _md(board["split"])
+    yield from board["slice_columns"]
+    if gt := board["gt_settings"]:
+        yield gt["gt_version"]
+    if judge := board["judge_settings"]:
+        yield judge["epoch_id"]
+        yield judge["criteria"]
+        yield judge["prompt_hash"]
+        yield from judge["judge_models"]
+    for rows in tables.values():
+        for row in rows:
+            for key in ("model_name", "model_id", "slice_column", "slice_value"):
+                if isinstance(value := row.get(key), str):
+                    yield value
+            yield _md(row["model_name"])
+            if "slice_column" in row:
+                yield _md(_slice_label(row))
+            yield from row.get("pass_rate_by_category", {})
+
+
+def _nfc(text: str) -> str:
+    return unicodedata.normalize("NFC", text)
+
+
+def _scan_identifiers(workspace: Workspace, fields: set[str], public: str) -> None:
+    for page in workspace.read_pages().select(["page_id", "document_id"]).to_pylist():
+        for identifier in page.values():
+            value = _nfc(identifier).casefold()
+            if value in fields or (len(value) >= 8 and value in public):
+                raise PrivacyError("Board contains a private page or document identifier.")
+    rules = workspace.read_rules()
+    if rules is None:
+        return
+    # A copied substring of any length >= 8 contains at least one such window.
+    windows = {s[i : i + 8] for s in fields for i in range(len(s) - 7)}
+    for rule in rules.to_pylist():
+        params = json.loads(rule["params_json"])
+        for text in (
+            rule["rule_id"],
+            params.get("pattern"),
+            params.get("before"),
+            params.get("after"),
+        ):
+            if isinstance(text, str):
+                value = _nfc(text).casefold()
+                if any(value[i : i + 8] in windows for i in range(len(value) - 7)):
+                    raise PrivacyError("Board contains a private authored rule fragment.")
+
+
+def _scan_private_values(
+    workspace: Workspace,
+    files: dict[str, bytes],
+    epochs: list[Row],
+    board: Row,
+    tables: dict[str, list[Row]],
+) -> None:
     # Scan raw UTF-8 and decoded keys/values (newlines, quotes and JSON escapes included).
-    views = [s for path, data in files.items() for s in _file_views(path, data)]
-    public = "\0".join(views).casefold()
-    forbidden = [
-        workspace.snapshot_id,
-        workspace._config["commitment_salt"],
-        workspace.store.location,
+    views = [
+        _nfc(s)
+        for path, data in files.items()
+        if path != "README.md"
+        for s in _file_views(path, data)
     ]
+    _check_public_labels(views)
+    # Include rendered labels, but do not treat fixed card prose as copied
+    # identifiers or the SQL example's public dataset URI as an endpoint.
+    serialized = "\0".join(views).casefold()
+    fields = {_nfc(text).casefold() for text in _public_fields(board, tables)}
+    _scan_identifiers(workspace, fields, serialized + "\0" + "\0".join(fields))
+    card = _nfc(files["README.md"].decode())
+    _check_public_labels([card.replace("read_json_auto('hf://datasets/", "")])
+    views.append(card)
+    public = serialized + "\0" + card.casefold()
+    forbidden = [workspace.snapshot_id, workspace._config["commitment_salt"]]
     fingerprint = workspace._config.get("source_fingerprint")
     if isinstance(fingerprint, str):
         forbidden.append(fingerprint)
-    if isinstance(workspace.store, LocalWorkspaceStore):
-        forbidden.append(str(workspace.store.root))
-    reserved = {"commitment_salt", "snapshot_id", "source_fingerprint", "seed"}
-    if reserved.intersection(map(str.casefold, views)) or any(
-        len(s) >= 4 and s.casefold() in public for s in forbidden
-    ):
+    store = workspace.store
+    if isinstance(store, LocalWorkspaceStore):
+        forbidden.append(str(store.root.resolve()))
+        if len(Path(store.location).parts) > 1:
+            forbidden.append(store.location)
+    else:
+        forbidden.append(store.location)
+    if any(s and _nfc(s).casefold() in public for s in forbidden):
         raise PrivacyError("Board contains a private workspace identifier or commitment secret.")
-    secrets = set()
-    for page in workspace.read_pages().select(["page_id", "document_id"]).to_pylist():
-        secrets.update(page.values())
-    rules = workspace.read_rules()
-    if rules is not None:
-        for rule in rules.to_pylist():
-            params = json.loads(rule["params_json"])
-            secrets.add(rule["rule_id"])
-            secrets.update(
-                params[k] for k in ("pattern", "before", "after") if isinstance(params.get(k), str)
-            )
-    if any(len(s) >= 8 and s.casefold() in public for s in secrets):
-        raise PrivacyError("Board contains a private page, document or authored rule value.")
-    # Measure length and diversity before case-folding (which can merge or expand letters).
-    windows = {piece.casefold() for view in views for piece in _windows(view)}
+    windows = {piece for view in views for piece in _windows(view.casefold())}
     for text in _private_texts(workspace, epochs):
-        for i in range(len(text) - CHUNK + 1):
-            piece = text[i : i + CHUNK]
-            if (
-                piece.casefold() in windows
-                and len({c for c in piece if c.isalnum()}) >= MIN_DISTINCT_ALNUM
-            ):
+        text = _nfc(text)
+        folded = text.casefold()
+        # Measure diversity on the original letters, even when folding expands
+        # one character into several (e.g. ß → ss).
+        offsets = None
+        if len(folded) != len(text):
+            offsets = [i for i, char in enumerate(text) for _ in char.casefold()]
+        for i in range(len(folded) - CHUNK + 1):
+            if folded[i : i + CHUNK] not in windows:
+                continue
+            piece = (
+                text[i : i + CHUNK]
+                if offsets is None
+                else text[offsets[i] : offsets[i + CHUNK - 1] + 1]
+            )
+            if len({c for c in piece if c.isalnum()}) >= MIN_DISTINCT_ALNUM:
                 raise PrivacyError(
                     "Board contains a private OCR, ground truth or judge reason fragment."
                 )
@@ -442,7 +546,7 @@ def plan_workspace_share(
         files["README.md"] = _render_card(board, tables)
     except (ValueError, TypeError, OverflowError) as exc:
         raise PrivacyError("Board contains non-finite or invalid public values.") from exc
-    _scan_private_values(workspace, files, epochs)
+    _scan_private_values(workspace, files, epochs, board, tables)
     plan = SharePlan(board_repo, alias, board, files, _digests(files))
     verify_workspace_share_privacy(plan)
     return plan

@@ -420,6 +420,8 @@ def _judge_workspace(
             args.public,
             args.license,
             args.full_rejudge,
+            args.no_publish,
+            args.no_adaptive,
         )
     ):
         raise WorkspaceError(

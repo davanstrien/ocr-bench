@@ -522,6 +522,18 @@ def default_judge_spec() -> str:
     return os.environ.get("OCR_BENCH_JUDGE", "").strip() or DEFAULT_JUDGE
 
 
+_ENDPOINT_OR_CREDENTIAL = re.compile(
+    r"https?:/|://|hf_[a-z0-9]{6,}|[?&]token=|api_key=|authorization=|bearer\s"
+    r"|(?<=[^\s:/@]):[^\s/:@]+@",
+    re.IGNORECASE,
+)
+
+
+def has_endpoint_or_credentials(text: str) -> bool:
+    """Model labels may be published verbatim, unlike the private endpoint URL."""
+    return _ENDPOINT_OR_CREDENTIAL.search(text) is not None
+
+
 def parse_judge_spec(
     spec: str,
     max_tokens: int = DEFAULT_MAX_TOKENS,
@@ -548,6 +560,9 @@ def parse_judge_spec(
         if "/v1/:" in spec:
             url_part, model_name = spec.split("/v1/:", 1)
             url_part += "/v1"
+
+        if not model_name.strip() or has_endpoint_or_credentials(model_name):
+            raise ValueError("Expected a judge model name without endpoint URLs or credentials.")
 
         # Authenticate only actual HTTPS HF serving hosts, never substring matches
         # in a path, query, or lookalike hostname.
@@ -599,6 +614,8 @@ def parse_judge_spec(
             reasoning_effort=reasoning_effort,
         )
 
+    if has_endpoint_or_credentials(spec):
+        raise ValueError("Expected a judge model name without endpoint URLs or credentials.")
     if ":" in spec:
         # provider:model format — colon must come before first slash
         colon_idx = spec.index(":")

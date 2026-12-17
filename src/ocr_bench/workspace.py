@@ -1259,8 +1259,8 @@ class Workspace:
         table = _union_votes(self._validated_votes([rows], epoch["output_digests"]))
         self.store.write_bytes_exclusive(path, _parquet(table))
 
-    @_redact_errors
-    def load_epoch_votes(self, epoch_id: str, judge_slug: str) -> pa.Table:
+    def iter_shard_votes(self, epoch_id: str, judge_slug: str) -> Iterable[Row]:
+        """Yield validated votes before deduplication discards alternative reasons."""
         epoch = self.read_epoch(epoch_id, judge_slug)
         prefix = f"{_epoch_dir(epoch_id, judge_slug)}/runs"
         shards = (
@@ -1270,7 +1270,15 @@ class Workspace:
             and path.endswith(".parquet")
             and _SLUG.fullmatch(path.removeprefix(prefix + "/").removesuffix(".parquet"))
         )
-        return _union_votes(self._validated_votes(shards, epoch["output_digests"]))
+        try:
+            yield from self._validated_votes(shards, epoch["output_digests"])
+        except WorkspaceError as exc:
+            self.redact_error(exc)
+            raise
+
+    @_redact_errors
+    def load_epoch_votes(self, epoch_id: str, judge_slug: str) -> pa.Table:
+        return _union_votes(self.iter_shard_votes(epoch_id, judge_slug))
 
     def output_manifests(self) -> Iterable[Row]:
         files = set(self.store.list_files("outputs"))

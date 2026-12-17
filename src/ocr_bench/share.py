@@ -1533,16 +1533,22 @@ def _destination_files(
         raise ShareError(
             f"{dest} has files that `ocr-bench share` did not write. Choose a new or empty repo."
         )
-    if "board.json" in content and not replace:
+    if "board.json" in content:
         path = api.hf_hub_download(dest, "board.json", repo_type="dataset", revision=revision)
         try:
             board = json.loads(Path(path).read_text())
         except (ValueError, RecursionError) as exc:
             raise ShareError(f"Invalid board.json in {dest}.") from exc
-        if not isinstance(board, dict) or board.get("board_repo", dest) != dest:
+        # Legacy boards recorded only the alias. Never override a declared identity.
+        if (
+            not isinstance(board, dict)
+            or not isinstance(board.get("alias"), str)
+            or not board["alias"].strip()
+            or any(board[key] != dest for key in ("repo", "board_repo") if key in board)
+        ):
             raise ShareError(f"Invalid board.json or mismatched board_repo for {dest}.")
-        current = board.get("alias")
-        if current != alias:
+        current = board["alias"]
+        if current != alias and not replace:
             raise ShareError(
                 f"{dest} holds the board of '{current}'. Pass --replace to replace it "
                 f"with '{alias}', or choose another repo."

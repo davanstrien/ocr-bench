@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
@@ -20,6 +21,7 @@ from ocr_bench.backends import (
     FatalJudgeError,
     JudgeBackend,
     default_judge_spec,
+    has_endpoint_or_credentials,
     parse_judge_spec,
 )
 from ocr_bench.elo import (
@@ -46,6 +48,7 @@ from ocr_bench.judge import (
     build_prompt,
     display_swapped,
     image_to_base64,
+    judging_order,
     normalize_for_judge,
     prompt_hash,
 )
@@ -127,8 +130,8 @@ def _disclosure(spec: str) -> str:
         return f"external HF Inference Provider ({spec})"
     host = urlsplit(spec).hostname or ""
     if host.endswith(".hf.jobs"):
-        return f"HF Jobs ({host})"
-    return f"local/custom endpoint ({host})"
+        return "HF Jobs"
+    return "local/custom endpoint"
 
 
 @dataclass
@@ -145,6 +148,19 @@ class _Schedule:
     n_bootstrap: int
 
 
+def _completed_keys(epoch: Row, votes: list[Row]) -> set[_VoteKey]:
+    completed = set()
+    for vote in votes:
+        key = _VoteKey.from_row(vote)
+        if vote["is_auto_tie"]:
+            if key.judge_model or key.shown_first or vote["winner"] != "tie":
+                raise epoch_mismatch("is_auto_tie")
+        elif not key.shown_first or key.judge_model not in epoch["judge_models"]:
+            raise epoch_mismatch("shown_first or judge_model")
+        completed.add(key)
+    return completed
+
+
 def _schedule_votes(
     inputs: JudgeInputs,
     epoch: Row,
@@ -153,11 +169,18 @@ def _schedule_votes(
 ) -> tuple[list[_VoteKey], list[_VoteKey], int, int, int]:
     """Consume completed keys and count all slots, retaining only this invocation's work."""
     selected = sorted(inputs.models)
-    normalize, min_chars = epoch["normalize"], epoch["min_chars"]
-    both_orders, seed = epoch["both_orders"], epoch["seed"]
+    # Imported epochs can predate the optional text filter and seed fields.
+    normalize, min_chars = epoch.get("normalize", True), epoch.get("min_chars") or 0
+    both_orders, seed = epoch["both_orders"], epoch.get("seed")
+    if seed is None:
+        if not both_orders:
+            raise epoch_mismatch("seed")
+        seed = 42
     ties, calls = [], []
     total = remaining = excluded = 0
-    for idx, pid in enumerate(inputs.pages):
+    page_ids = list(inputs.pages)
+    for idx in judging_order(list(range(len(page_ids))), seed):
+        pid = page_ids[idx]
         sample = {r: inputs.outputs[r][pid] for r in selected}
         texts = {
             r: (normalize_for_judge(o.raw_text) if normalize else o.raw_text).strip()
@@ -172,7 +195,7 @@ def _schedule_votes(
                 continue
             if texts[a] == texts[b]:
                 key = _VoteKey(pid, a, b, "", "")
-                if key not in completed:
+                if key not in completed and max_comparisons != 0:
                     ties.append(key)
                 completed.discard(key)
                 continue
@@ -188,8 +211,25 @@ def _schedule_votes(
                         if max_comparisons is None or len(calls) < max_comparisons:
                             calls.append(key)
     if completed:
-        raise epoch_mismatch("vote keys")
+        raise epoch_mismatch("vote keys (page, runs, shown_first or judge_model)")
     return calls, ties, total, remaining, excluded
+
+
+def validate_epoch_votes(inputs: JudgeInputs, epoch: Row, votes: list[Row]) -> None:
+    """Replay the pinned schedule without retaining any outstanding work."""
+    if votes:
+        _schedule_votes(inputs, epoch, _completed_keys(epoch, votes), max_comparisons=0)
+
+
+def _with_models(argv: list[str], specs: Sequence[str]) -> str:
+    command = shlex.join(argv)
+    configured = os.environ.get("OCR_BENCH_JUDGE", "").strip()
+    for spec in specs:
+        if spec == configured or has_endpoint_or_credentials(spec):
+            command += ' --model "$OCR_BENCH_JUDGE"'
+        else:
+            command += " --model " + shlex.quote(spec)
+    return command
 
 
 def _run_command(
@@ -219,8 +259,6 @@ def _run_command(
         "--one-sided-failure",
         failure_policy.one_sided_failure,
     ]
-    for spec in specs:
-        argv.extend(["--model", spec])
     for name in (
         "max_ocr_text_len",
         "judge_image_dim",
@@ -234,12 +272,15 @@ def _run_command(
     for key_name, val in limits.items():
         if val is not None:
             argv.extend(["--" + key_name.replace("_", "-"), str(val)])
-    return shlex.join([*argv, "--min-coverage", str(failure_policy.min_coverage), "--json"])
+    return _with_models(
+        [*argv, "--min-coverage", str(failure_policy.min_coverage), "--json"], specs
+    )
 
 
 def _prepare(
     workspace: Workspace,
     *,
+    dry_run: bool,
     split: str | None = None,
     epoch_id: str = "default",
     judge_slug: str = "default",
@@ -262,7 +303,20 @@ def _prepare(
     n_bootstrap: int = 1000,
     seed: int = 42,
 ) -> _Schedule:
-    pages = select_pages(workspace, split, "judge")
+    specs = list(judge_models) if judge_models is not None else [default_judge_spec()]
+    try:
+        pages = select_pages(workspace, split, "judge")
+    except WorkspaceError as exc:
+        if splits := exc.details.get("splits"):
+            argv = ["ocr-bench", "judge", workspace.store.location, "--split", splits[0], "--json"]
+            if dry_run:
+                argv.append("--dry-run")
+            if max_comparisons is not None:
+                argv.extend(["--max-comparisons", str(max_comparisons)])
+            if runs:
+                argv.extend(["--runs", *runs])
+            exc.remediation_command = _with_models(argv, specs)
+        raise
     split = next(iter(pages.values()))["split"]
     exists = workspace.has_epoch(epoch_id, judge_slug)
     existing = workspace.read_epoch(epoch_id, judge_slug) if exists else None
@@ -294,14 +348,23 @@ def _prepare(
             raise epoch_mismatch("output_digests") from exc
         raise
     selected = sorted(inputs.models)
-    specs = list(judge_models) if judge_models is not None else [default_judge_spec()]
     if not specs or any(not spec.strip() for spec in specs):
         raise WorkspaceError("Supply at least one nonempty --model.")
     backends = {}
     for spec in specs:
-        backend = parse_judge_spec(
-            spec, max_tokens=max_tokens, concurrency=concurrency, reasoning_effort=reasoning_effort
-        )
+        try:
+            backend = parse_judge_spec(
+                spec,
+                max_tokens=max_tokens,
+                concurrency=concurrency,
+                reasoning_effort=reasoning_effort,
+            )
+        except ValueError as exc:
+            raise WorkspaceError(
+                "Invalid judge endpoint or model name; do not include credentials in model names.",
+                exit_code=EXIT_RUNTIME_OR_USAGE,
+                remediation_command="ocr-bench judge --help",
+            ) from exc
         if backend.name in backends:
             raise WorkspaceError(
                 f"Duplicate judge model {backend.name!r}; use distinct jury names."
@@ -333,12 +396,9 @@ def _prepare(
         for field, value in epoch.items():
             if field not in existing or existing[field] != value:
                 raise epoch_mismatch(field)
-        for vote in workspace.load_epoch_votes(epoch_id, judge_slug).to_pylist():
-            if vote["is_auto_tie"] != (vote["shown_first"] == "") or (
-                vote["is_auto_tie"] and vote["winner"] != "tie"
-            ):
-                raise epoch_mismatch("is_auto_tie")
-            completed.add(_VoteKey.from_row(vote))
+        completed = _completed_keys(
+            epoch, workspace.load_epoch_votes(epoch_id, judge_slug).to_pylist()
+        )
     already = len(completed)
     calls, ties, total, remaining, excluded = _schedule_votes(
         inputs, epoch, completed, max_comparisons
@@ -391,7 +451,7 @@ def _prepare(
 
 def plan_workspace_judge(workspace: Workspace, **options: Any) -> Row:
     """Read-only preflight. Count vote keys, never load images or contact a judge."""
-    return _prepare(workspace, **options).plan
+    return _prepare(workspace, dry_run=True, **options).plan
 
 
 def _comparison(job: _Schedule, key: _VoteKey, idx: int, image: str) -> Comparison:
@@ -476,7 +536,7 @@ def _execute(workspace: Workspace, job: _Schedule) -> int:
                     checkpoint()
     except FatalJudgeError as exc:
         raise WorkspaceError(
-            str(exc),
+            "Judge request failed." if has_endpoint_or_credentials(str(exc)) else str(exc),
             exit_code=EXIT_RUNTIME_OR_USAGE,
             hint="Check the judge credentials and endpoint before retrying.",
             remediation_command=job.plan["run_command"],
@@ -556,7 +616,7 @@ def summarize_epoch(
 
 def run_workspace_judge(workspace: Workspace, **options: Any) -> Row:
     """Spend at most one invocation's scheduled budget; never auto-resume."""
-    job = _prepare(workspace, **options)
+    job = _prepare(workspace, dry_run=False, **options)
     plan = job.plan
     epoch_id, slug = plan["epoch_id"], plan["judge_slug"]
     if not job.exists:
@@ -569,7 +629,7 @@ def run_workspace_judge(workspace: Workspace, **options: Any) -> Row:
         job.policy,
         n_bootstrap=job.n_bootstrap,
         seed=job.epoch["seed"],
-        slice_columns=[],
+        slice_columns=workspace.slice_columns,
     )
     remaining = plan["remaining_scheduled_calls"] - len(job.calls) + failures
     return {

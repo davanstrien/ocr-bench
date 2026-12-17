@@ -2,6 +2,7 @@
 
 import json
 import string
+import unicodedata
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,6 +12,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from ocr_bench.agent_io import SCHEMAS, PrivacyError, WorkspaceError
+from ocr_bench.judge import display_swapped
 from ocr_bench.workspace import Workspace, open_store
 from ocr_bench.workspace_share import (
     plan_workspace_share,
@@ -373,3 +375,156 @@ def test_private_chunk_diversity_measured_before_casefold(tmp_path):
     ws = _hybrid(tmp_path, reason=private)
     with pytest.raises(PrivacyError, match="fragment"):
         _plan(ws, alias=private)
+
+
+def _change_epoch(root, **changes):
+    path = next(root.rglob("epoch.json"))
+    path.write_text(json.dumps(json.loads(path.read_bytes()) | changes))
+
+
+def test_public_epoch_settings_use_only_allowlisted_values(tmp_path):
+    ws = _hybrid(tmp_path)
+    _change_epoch(
+        tmp_path, criteria="/private/rubric", reasoning_effort="secret", prompt_hash="not-hex!"
+    )
+    settings = _plan(ws, lanes=["judge"]).board["judge_settings"]
+    assert settings["criteria"] == "custom" and settings["reasoning_effort"] is None
+    assert settings["prompt_hash"] == ""
+    _change_epoch(tmp_path, prompt_hash="0123aBcD", reasoning_effort="low")
+    settings = _plan(ws, lanes=["judge"]).board["judge_settings"]
+    assert settings["prompt_hash"] == "0123aBcD" and settings["reasoning_effort"] == "low"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"criteria": "https://private.host"},
+        {"reasoning_effort": "api_key=secret"},
+        {"prompt_hash": "Bearer private"},
+        {"judge_models": ["https:", "//private.host"]},
+        {"judge_models": ["hf_123", "456"]},
+    ],
+)
+def test_epoch_endpoint_or_credentials_rejected_before_projection(tmp_path, fields):
+    ws = _hybrid(tmp_path)
+    _change_epoch(tmp_path, **fields)
+    with pytest.raises(PrivacyError, match="credentials"):
+        _plan(ws, lanes=["judge"])
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "hf_Ab1234",
+        "?token=x",
+        "API_KEY=x",
+        "authorization=x",
+        "Bearer x",
+        "user:pass@host",
+        "https:/private",
+        "ftp://host",
+    ],
+)
+def test_public_model_id_rejects_credentials_and_urls(tmp_path, secret):
+    ws = _hybrid(tmp_path)
+    ws.add_output(
+        "extra", table(dict(OUTPUT, page_id=PAGE_ID)), model_name="extra", model_id=secret
+    )
+    with pytest.raises(PrivacyError, match="credentials"):
+        _plan(ws, lanes=["gt"])
+
+
+@pytest.mark.parametrize("pattern", ["document", "coverage"])
+def test_boilerplate_does_not_trigger_rule_or_relative_path_check(tmp_path, monkeypatch, pattern):
+    monkeypatch.chdir(tmp_path)
+    ws = _hybrid(Path("data"), pattern=pattern, model="seed")
+    plan = _plan(ws, lanes=["rules"])
+    assert _rows(plan, "rules_overall.jsonl")[0]["model_name"] == "seed"
+    with pytest.raises(PrivacyError, match="rule fragment"):
+        _plan(ws, alias=pattern.upper())
+
+
+def test_rule_interior_window_and_duplicated_vote_reason_normalize_unicode(tmp_path):
+    ws = _hybrid(tmp_path, reason="aaa", pattern="prefix-résumé42-suffix")
+    with pytest.raises(PrivacyError, match="rule fragment"):
+        _plan(ws, alias=unicodedata.normalize("NFD", "xRÉSUMÉ42y"))
+    reason = "zzz naïve transcription of a newly catalogued manuscript"
+    ws.write_vote_shard(
+        "e1",
+        "judge",
+        "second",
+        [dict(VOTE, page_id=PAGE_ID, winner="tie", reason=unicodedata.normalize("NFD", reason))],
+    )
+    assert ws.load_epoch_votes("e1", "judge")["reason"].to_pylist() == ["aaa"]
+    with pytest.raises(PrivacyError, match="judge reason"):
+        _plan(ws, lanes=["gt"], alias=reason[2:34])
+
+
+def test_even_short_document_ids_cannot_be_slice_labels(tmp_path):
+    ws = make_workspace(tmp_path, [OCR], docs=["PAT123"], slices=["pat123"])
+    add(ws, OCR)
+    with pytest.raises(PrivacyError, match="identifier"):
+        _plan(ws)
+
+
+def test_share_replays_declared_judge_and_single_order_schedule(tmp_path):
+    ws = _hybrid(tmp_path)
+    _change_epoch(tmp_path, judge_models=["another"])
+    with pytest.raises(WorkspaceError, match="judge_model"):
+        _plan(ws, lanes=["judge"])
+    seed = next(i for i in range(100) if display_swapped(i, 0, "a", "b"))
+    _change_epoch(tmp_path, judge_models=["judge"], both_orders=False, seed=seed)
+    with pytest.raises(WorkspaceError, match="shown_first"):
+        _plan(ws, lanes=["judge"])
+    _change_epoch(tmp_path, both_orders=True)
+    ws.write_vote_shard(
+        "e1",
+        "judge",
+        "forged",
+        [
+            dict(
+                VOTE,
+                page_id=PAGE_ID,
+                winner="tie",
+                shown_first="",
+                judge_model="",
+                is_auto_tie=True,
+            )
+        ],
+    )
+    with pytest.raises(WorkspaceError, match="vote keys"):
+        _plan(ws, lanes=["judge"])
+
+
+@pytest.mark.parametrize(
+    "board",
+    ["not JSON", "[]", '{"alias":"x","repo":"me/other"}', '{"alias":"x","board_repo":"me/other"}'],
+)
+def test_replace_never_overrides_destination_identity(tmp_path, board):
+    plan = _plan(_hybrid(tmp_path / "work"))
+
+    class ExistingBoard(RecordingApi):
+        def hf_hub_download(self, repo_id, filename, **kwargs):
+            path = super().hf_hub_download(repo_id, filename, **kwargs)
+            if filename == "board.json":
+                Path(path).write_text(board)
+            return path
+
+    api = ExistingBoard(_existing(tmp_path, list(plan.files)))
+    with pytest.raises(WorkspaceError, match="Invalid board.json"):
+        push_workspace_share(plan, api=api, replace=True)
+    assert not any(call[0] == "create_commit" for call in api.calls)
+
+
+def test_private_identifier_in_assembled_card_slice_label(tmp_path):
+    ws = make_workspace(tmp_path, [OCR], docs=["genre=books"], slices=["books"])
+    add(ws, OCR)
+    with pytest.raises(PrivacyError, match="identifier"):
+        _plan(ws)
+
+
+def test_private_rolling_window_after_casefold_expansion(tmp_path):
+    reason = "Die Straße führt an einem historischen Schloss vorbei."
+    ws = _hybrid(tmp_path, reason=reason)
+    with pytest.raises(PrivacyError, match="judge reason"):
+        _plan(ws, alias=reason.casefold()[:32])
