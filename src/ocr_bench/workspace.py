@@ -1035,10 +1035,12 @@ class Workspace:
 
     def _read_layer(self, schema: str, path: str, pages: pa.Table) -> pa.Table | None:
         key = f"{schema}_sha256"
-        if key not in self._config and not self.store.exists(path):
+        if key not in self._config:
+            if self.store.exists(path):
+                raise _invalid(schema, f"Missing {key} in workspace.json for {path}.")
             return None
         data = self.store.read_bytes(path)
-        if key in self._config and hashlib.sha256(data).hexdigest() != self._config[key]:
+        if hashlib.sha256(data).hexdigest() != self._config[key]:
             raise _invalid(schema, f"Mismatched {key} for {path}.")
         return _validate_table(
             schema, _read_parquet(data, path), page_ids=set(_to_pylist(pages["page_id"]))
@@ -1057,6 +1059,7 @@ class Workspace:
         run_id = _slug("output_run_id", output_run_id)
         manifest = self._read_json(f"outputs/{run_id}/manifest.json")
         _validate_manifest(manifest, run_id, self.snapshot_id)
+        _json_bytes(manifest)  # Reject non-finite numbers even in nested extra metadata.
         return manifest
 
     @_redact_errors
@@ -1138,8 +1141,12 @@ class Workspace:
     @_redact_errors
     def read_outputs(self, output_run_id: str) -> pa.Table:
         manifest = self.read_output_manifest(output_run_id)
+        return self._read_verified_outputs(manifest, self._page_ids())
+
+    def _read_verified_outputs(self, manifest: Row, page_ids: set[str]) -> pa.Table:
+        output_run_id = manifest["output_run_id"]
         table = self._read_table(f"outputs/{output_run_id}/outputs.parquet")
-        outputs = _validate_table("outputs", table, page_ids=self._page_ids())
+        outputs = _validate_table("outputs", table, page_ids=page_ids)
         for name, value in _output_summary(outputs).items():
             if value != manifest[name]:
                 raise _invalid("outputs", f"Mismatched {name} for output_run_id {output_run_id!r}")
@@ -1177,7 +1184,17 @@ class Workspace:
         self, shards: Iterable[pa.Table | Iterable[Row]], digests: dict[str, str]
     ) -> Iterable[Row]:
         page_ids = self._page_ids()
-        known_runs: set[str] = set()
+        # Every epoch pin must hold, even for runs without votes or an empty shard set.
+        for run, digest in digests.items():
+            try:
+                manifest = self.read_output_manifest(run)
+                if manifest["content_sha256"] != digest:
+                    raise _invalid(
+                        "votes", f"Mismatched output_digests for {run!r}; start a new epoch."
+                    )
+                self._read_verified_outputs(manifest, page_ids)
+            except WorkspaceNotFoundError as exc:
+                raise _invalid("votes", f"Unknown or incomplete output_run_id {run!r}.") from exc
         for shard in shards:
             if isinstance(shard, pa.Table):
                 _check_columns("votes", shard.column_names, _fields("votes"))
@@ -1186,21 +1203,12 @@ class Workspace:
                 vote = canonicalize_vote_row(row, page_ids=page_ids)
                 for name in ("output_run_a", "output_run_b"):
                     run = vote[name]
-                    if run not in known_runs:
-                        if not self.store.exists(
-                            f"outputs/{run}/manifest.json"
-                        ) or not self.store.exists(f"outputs/{run}/outputs.parquet"):
-                            raise _invalid(
-                                "votes", f"Unknown {name} {run!r} on page_id {vote['page_id']!r}"
-                            )
-                        digest = self.read_output_manifest(run)["content_sha256"]
-                        if digests.get(run) != digest:
-                            raise _invalid(
-                                "votes",
-                                f"Missing or mismatched output_digests for {run!r}; "
-                                "start a new epoch.",
-                            )
-                        known_runs.add(run)
+                    if run not in digests:
+                        raise _invalid(
+                            "votes",
+                            f"Unknown {name} {run!r} on page_id {vote['page_id']!r}: "
+                            "missing from output_digests; start a new epoch.",
+                        )
                 yield vote
 
     @_redact_errors

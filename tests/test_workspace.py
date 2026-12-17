@@ -318,6 +318,19 @@ def test_invalid_gt(tmp_path, rows):
         Workspace.create(open_store(tmp_path), table(PAGE), gt=table(*rows))
 
 
+@pytest.mark.parametrize("layer, row", [("gt", GT), ("rules", RULE)])
+def test_unpinned_layer_rejected_on_read_and_inspect(workspace, tmp_path, layer, row):
+    read = workspace.read_gt if layer == "gt" else workspace.read_rules
+    assert read() is None
+    path = tmp_path / layer / f"{layer}.parquet"
+    path.parent.mkdir()
+    pq.write_table(table(row), path)
+    with pytest.raises(WorkspaceError, match=f"{layer}_sha256"):
+        read()
+    with pytest.raises(WorkspaceError, match=f"{layer}_sha256"):
+        workspace.inspect()
+
+
 def test_images_lazy_gt_separate_and_inspect_allowlist(tmp_path, monkeypatch):
     src = tmp_path / "images"
     image, page = make_image(src)
@@ -628,6 +641,20 @@ def run_cli(capsys, *argv, code=0, as_json=True, envelope=False):
         return payload["data"]
     assert ("Hint: ocr-bench " in err) == (argv[0] not in ("doctor", "schema"))
     return out
+
+
+@pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity", "1e9999"])
+def test_add_output_retry_rejects_nonfinite_manifest_json(workspace, tmp_path, capsys, number):
+    source = tmp_path / "input.jsonl"
+    source.write_text(json.dumps(OUTPUT))
+    args = ["add-output", tmp_path, "--run-id", "a", "--model-name", "model", "--input", source]
+    manifest = run_cli(capsys, *args)
+    manifest["extra"] = {"nested": ["number"]}
+    data = json.dumps(manifest).replace('"number"', number).encode()
+    workspace.store.write_bytes("outputs/a/manifest.json", data)
+    error = run_cli(capsys, *args, code=1)
+    assert "immutable" in error["message"]
+    assert workspace.store.read_bytes("outputs/a/manifest.json") == data
 
 
 @pytest.mark.parametrize("as_json", [True, False])
@@ -982,6 +1009,20 @@ def test_epoch_pins_output_digests_and_checks_on_write_and_load(tmp_path):
         ws.load_epoch_votes("e1", "judge")
     with pytest.raises(SchemaValidationError, match="output_digests"):
         ws.write_vote_shard("e1", "judge", "new", [VOTE])
+    assert not ws.store.exists("judgments/e1/judge/runs/new.parquet")
+
+
+@pytest.mark.parametrize("run, rows", [("a", [VOTE]), ("c", [VOTE]), ("c", [])])
+def test_epoch_rechecks_every_pinned_output_parquet_on_write_and_load(tmp_path, run, rows):
+    ws = make_epoch(tmp_path)
+    if rows:
+        ws.write_vote_shard("e1", "judge", "original", rows)
+    path = tmp_path / "outputs" / run / "outputs.parquet"
+    pq.write_table(table(OUTPUT | {"raw_text": "changed"}), path)
+    with pytest.raises(SchemaValidationError, match="content_sha256"):
+        ws.load_epoch_votes("e1", "judge")
+    with pytest.raises(SchemaValidationError, match="content_sha256"):
+        ws.write_vote_shard("e1", "judge", "new", rows)
     assert not ws.store.exists("judgments/e1/judge/runs/new.parquet")
 
 
