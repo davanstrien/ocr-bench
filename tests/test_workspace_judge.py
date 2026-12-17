@@ -350,7 +350,8 @@ def test_missing_split_remediation_keeps_budget_and_redacts_endpoint(tmp_path):
         cmd = exc.value.remediation_command
         assert ("--dry-run" in cmd) == (judge is plan_workspace_judge)
         assert "--split dev" in cmd and "--max-comparisons 3" in cmd and "--runs a b" in cmd
-        assert '--model "$OCR_BENCH_JUDGE" --model org/m' in cmd and "secret.host" not in cmd
+        assert "--model <judge-endpoint> --model org/m" in cmd and "secret.host" not in cmd
+        assert "$OCR_BENCH_JUDGE" not in cmd
 
 
 def test_endpoint_in_fatal_error_and_environment_never_echoed_in_commands(tmp_path, monkeypatch):
@@ -374,12 +375,31 @@ def test_endpoint_in_fatal_error_and_environment_never_echoed_in_commands(tmp_pa
 
 
 def test_judge_model_suffix_rejects_credentials(tmp_path):
-    spec = "https://secret.host/v1/:org/m?token=private"
-    with pytest.raises(ValueError, match="credentials"):
-        parse_judge_spec(spec)
-    with pytest.raises(WorkspaceError, match="credentials") as exc:
-        plan_workspace_judge(_images(tmp_path), judge_models=[spec])
-    assert "private" not in str(exc.value)
+    ws = _images(tmp_path)
+    for spec in (
+        "https://secret.host/v1/:org/m?token=private",
+        "https://secret.host/v1/:org/m?api-key=private",
+        "https://secret.host/v1/:org/m?access_token=private",
+        "https://secret.host/v1/:org/m#fragment",
+    ):
+        with pytest.raises(ValueError, match="credentials"):
+            parse_judge_spec(spec)
+        with pytest.raises(WorkspaceError, match="credentials") as exc:
+            plan_workspace_judge(ws, judge_models=[spec])
+        assert "private" not in str(exc.value)
+
+
+def test_multiple_explicit_endpoints_use_distinct_placeholders(tmp_path, monkeypatch):
+    ws = _images(tmp_path)
+    monkeypatch.setenv("OCR_BENCH_JUDGE", "other/provider-model")
+    plan = plan_workspace_judge(
+        ws,
+        judge_models=["https://a.internal/v1/:m1", "https://b.internal/v1/:m2"],
+        max_comparisons=1,
+    )
+    cmd = plan["resume_command"]
+    assert "--model <judge-endpoint-1> --model <judge-endpoint-2>" in cmd
+    assert "$OCR_BENCH_JUDGE" not in cmd and "a.internal" not in cmd and "b.internal" not in cmd
 
 
 @pytest.mark.parametrize("flag", ["--no-publish", "--no-adaptive"])

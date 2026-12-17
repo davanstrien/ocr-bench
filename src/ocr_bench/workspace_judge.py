@@ -224,9 +224,19 @@ def validate_epoch_votes(inputs: JudgeInputs, epoch: Row, votes: list[Row]) -> N
 def _with_models(argv: list[str], specs: Sequence[str]) -> str:
     command = shlex.join(argv)
     configured = os.environ.get("OCR_BENCH_JUDGE", "").strip()
+    explicit_endpoints = [s for s in specs if s != configured and has_endpoint_or_credentials(s)]
+    endpoint_idx = 0
     for spec in specs:
-        if spec == configured or has_endpoint_or_credentials(spec):
+        if spec == configured:
             command += ' --model "$OCR_BENCH_JUDGE"'
+        elif has_endpoint_or_credentials(spec):
+            endpoint_idx += 1
+            placeholder = (
+                f"<judge-endpoint-{endpoint_idx}>"
+                if len(explicit_endpoints) > 1
+                else "<judge-endpoint>"
+            )
+            command += f" --model {placeholder}"
         else:
             command += " --model " + shlex.quote(spec)
     return command

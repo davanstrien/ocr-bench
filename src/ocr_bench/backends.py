@@ -523,7 +523,8 @@ def default_judge_spec() -> str:
 
 
 _ENDPOINT_OR_CREDENTIAL = re.compile(
-    r"https?:/|://|hf_[a-z0-9]{6,}|[?&]token=|api_key=|authorization=|bearer\s"
+    r"https?:/|://|hf_[a-z0-9]{6,}|[?&](?:token|access[-_]?token|api[-_]?key|secret|password|auth)="
+    r"|(?:api[-_]?key|access[-_]?token|authorization)=|bearer\s"
     r"|(?<=[^\s:/@]):[^\s/:@]+@",
     re.IGNORECASE,
 )
@@ -561,7 +562,12 @@ def parse_judge_spec(
             url_part, model_name = spec.split("/v1/:", 1)
             url_part += "/v1"
 
-        if not model_name.strip() or has_endpoint_or_credentials(model_name):
+        if (
+            not model_name.strip()
+            or "?" in model_name
+            or "#" in model_name
+            or has_endpoint_or_credentials(model_name)
+        ):
             raise ValueError("Expected a judge model name without endpoint URLs or credentials.")
 
         # Authenticate only actual HTTPS HF serving hosts, never substring matches

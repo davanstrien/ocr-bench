@@ -385,11 +385,17 @@ def _change_epoch(root, **changes):
 def test_public_epoch_settings_use_only_allowlisted_values(tmp_path):
     ws = _hybrid(tmp_path)
     _change_epoch(
-        tmp_path, criteria="/private/rubric", reasoning_effort="secret", prompt_hash="not-hex!"
+        tmp_path,
+        criteria="/private/rubric",
+        reasoning_effort="secret",
+        prompt_hash="not-hex!",
+        failure_policy='{"one_sided_failure":"rUle1234","one_sided_failure":"loss"}',
     )
     settings = _plan(ws, lanes=["judge"]).board["judge_settings"]
     assert settings["criteria"] == "custom" and settings["reasoning_effort"] is None
     assert settings["prompt_hash"] == ""
+    assert "rUle1234" not in settings["failure_policy"]
+    assert json.loads(settings["failure_policy"])["one_sided_failure"] == "loss"
     _change_epoch(tmp_path, prompt_hash="0123aBcD", reasoning_effort="low")
     settings = _plan(ws, lanes=["judge"]).board["judge_settings"]
     assert settings["prompt_hash"] == "0123aBcD" and settings["reasoning_effort"] == "low"
@@ -400,6 +406,8 @@ def test_public_epoch_settings_use_only_allowlisted_values(tmp_path):
     [
         {"criteria": "https://private.host"},
         {"reasoning_effort": "api_key=secret"},
+        {"reasoning_effort": "api-key=secret"},
+        {"reasoning_effort": "access_token=secret"},
         {"prompt_hash": "Bearer private"},
         {"judge_models": ["https:", "//private.host"]},
         {"judge_models": ["hf_123", "456"]},

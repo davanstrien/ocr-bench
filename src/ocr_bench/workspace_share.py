@@ -133,6 +133,14 @@ def _judge_lane(
         "prompt_hash": epoch["prompt_hash"]
         if re.fullmatch(r"[0-9a-fA-F]{8,64}", epoch["prompt_hash"])
         else "",
+        "failure_policy": json.dumps(
+            {
+                "double_failure": policy.double_failure,
+                "min_coverage": policy.min_coverage,
+                "one_sided_failure": policy.one_sided_failure,
+            },
+            sort_keys=True,
+        ),
         **result["order_bias"],
         "unique_pairs": result["unique_pairs"],
         "min_coverage": policy.min_coverage,
