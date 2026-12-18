@@ -429,7 +429,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Read a results repo written by judge (it may be private) and write "
             "ratings only to a separate dataset repo: no page text, OCR outputs or "
             "judge reasons. A missing destination is created private (--public to "
-            "create it public). An existing one keeps its visibility."
+            "create it public). An existing destination keeps its visibility, and "
+            "an existing public destination is refused without --public."
         ),
     )
     share.add_argument("results", help="Results repo written by `ocr-bench judge`")
@@ -465,8 +466,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--public",
         action="store_true",
         help=(
-            "Create a missing destination repo public (default: private, so you can "
-            "look at the board on the Hub before you publish it)"
+            "Create a missing destination repo public, or allow updating an "
+            "existing public destination (default: create private and refuse "
+            "existing public repos so you confirm before publishing)"
         ),
     )
     share.add_argument(
