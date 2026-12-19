@@ -124,11 +124,17 @@ def test_argparse_usage_error_redacts_credentials(monkeypatch, capsys, as_json, 
 
 
 @pytest.mark.parametrize("as_json", [False, True])
-def test_argparse_usage_error_redacts_option_value_pairs(monkeypatch, capsys, as_json):
-    argv = ["ocr-bench", "judge", "./ws", "--api-key", "SECRET"]
-    if as_json:
-        argv.append("--json")
-    monkeypatch.setattr(sys, "argv", argv)
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["ocr-bench", "judge", "./ws", "--api-key", "SECRET"],
+        ["ocr-bench", "judge", "--api-key", "SECRET", "./ws"],
+        ["ocr-bench", "--api-key", "SECRET", "judge", "./ws"],
+    ],
+)
+def test_argparse_usage_error_redacts_option_value_pairs(monkeypatch, capsys, as_json, argv):
+    args = [*argv, "--json"] if as_json else list(argv)
+    monkeypatch.setattr(sys, "argv", args)
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 2
@@ -136,7 +142,9 @@ def test_argparse_usage_error_redacts_option_value_pairs(monkeypatch, capsys, as
     assert "SECRET" not in out + err
     assert "<redacted>" in out + err
     if as_json:
-        assert json.loads(out)["error"]["type"] == "UsageError"
+        payload = json.loads(out)
+        assert payload["error"]["type"] == "UsageError"
+        assert payload["workspace"] != "SECRET"
 
 
 def test_argparse_redacts_json_envelope_fields(monkeypatch, capsys):
@@ -185,6 +193,19 @@ def test_inspect_next_steps_follow_output_availability(tmp_path, capsys):
     assert [shlex.split(step["command"])[1] for step in audited["next_steps"]] == ["rules", "judge"]
     ruled = run_cli(capsys, "rules", no_gt_path, "--split", "dev", envelope=True)
     assert [shlex.split(step["command"])[1] for step in ruled["next_steps"]] == ["judge"]
+
+
+def test_audit_and_rules_do_not_read_corrupt_gt(tmp_path, capsys):
+    path = tmp_path / "ws"
+    ws = make_workspace(path, ["reference text"])
+    add(ws, "candidate one", run="a")
+    add(ws, "candidate two", run="b")
+    # Corrupt gt/gt.parquet on disk; independent audit and rules must still succeed cleanly.
+    (path / "gt/gt.parquet").write_bytes(b"corrupt parquet bytes")
+    audited = run_cli(capsys, "audit", path, envelope=True)
+    assert audited["ok"]
+    ruled = run_cli(capsys, "rules", path, envelope=True)
+    assert ruled["ok"]
 
 
 def test_audit_screen_attaches_page_ids(tmp_path, capsys):

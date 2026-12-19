@@ -651,6 +651,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                 **_fields("min_chars max_tokens seed", "int64", optional=True),
                 "normalize": _field("bool", optional=True),
                 "judge_spec_hashes": _field("list[string]", optional=True),
+                "origin": _field(enum=["native", "imported"], optional=True),
             },
             "example": {
                 **_JUDGE_EXAMPLE,

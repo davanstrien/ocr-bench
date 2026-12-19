@@ -66,7 +66,7 @@ def _hybrid(root, *, ocr=OCR, reason=REASON, pattern=PATTERN, model="First model
         ws.add_output(
             run, table(dict(OUTPUT, page_id=PAGE_ID, raw_text=ocr + run)), model_name=name
         )
-    ws.write_epoch("e1", "judge", EPOCH)
+    ws.write_epoch("e1", "judge", EPOCH | {"origin": "imported"})
     ws.write_vote_shard(
         "e1", "judge", "first", [dict(VOTE, page_id=PAGE_ID, reason=reason, winner="tie")]
     )
@@ -165,7 +165,7 @@ def test_separated_10_to_0_slice_keeps_ranked_peers_and_failed_runs(tmp_path):
         add(ws, *([OCR + run] * 10 if run != "d" else ["[OCR FAILED]"] * 10), run=run)
     add(ws, *([OCR] * 8), run="e")
     add(ws, *([OCR] * 10), run="f")
-    ws.write_epoch("e1", "judge", EPOCH)
+    ws.write_epoch("e1", "judge", EPOCH | {"origin": "imported"})
     rows = []
     for i in range(10):
         rows.extend(
@@ -245,7 +245,7 @@ def test_reverify_serialized_bytes_before_any_io(tmp_path, corruption):
         write_share_dry_run(plan, tmp_path / "board")
     api = RecordingApi()
     with pytest.raises(PrivacyError):
-        push_workspace_share(plan, api=api)
+        push_workspace_share(plan, expected_plan_sha256=plan.plan_sha256, api=api)
     assert not (tmp_path / "board").exists() and api.calls == []
 
 
@@ -345,25 +345,43 @@ def _existing(tmp_path, files, readme=SHARE_CARD, private=True, alias="gov-scans
 
 
 def test_push_creates_private_atomic_and_guards_public_foreign_alias(tmp_path):
-    plan = _plan(_hybrid(tmp_path / "work"), lanes=["gt"])
+    ws = _hybrid(tmp_path / "work")
+    plan = _plan(ws, lanes=["gt"])
     api = RecordingApi()
-    pushed = push_workspace_share(plan, api=api)
+    pushed = push_workspace_share(plan, expected_plan_sha256=plan.plan_sha256, api=api)
     assert pushed.private and pushed.created and ("create_repo", REPO, True) in api.calls
     commits = [call for call in api.calls if call[0] == "create_commit"]
     assert len(commits) == 1 and commits[0][-1] == "sha-1"
     assert {op.path_in_repo for op in commits[0][2]} == set(plan.files)
     public = RecordingApi(_existing(tmp_path, list(plan.files), private=False))
     with pytest.raises(WorkspaceError, match="--public"):
-        push_workspace_share(plan, api=public)
+        push_workspace_share(plan, expected_plan_sha256=plan.plan_sha256, api=public)
     assert not any(c[0] == "create_commit" for c in public.calls)
-    assert not push_workspace_share(plan, public=True, api=public).private
+    # Private preview digest cannot be reused with --public or --replace.
+    with pytest.raises(WorkspaceError, match="--confirm-plan mismatch"):
+        push_workspace_share(plan, expected_plan_sha256=plan.plan_sha256, public=True, api=public)
+    public_plan = _plan(ws, lanes=["gt"], public=True)
+    assert public_plan.plan_sha256 != plan.plan_sha256
+    assert not push_workspace_share(
+        public_plan, expected_plan_sha256=public_plan.plan_sha256, public=True, api=public
+    ).private
+    replace_plan = _plan(ws, lanes=["gt"], replace=True)
+    assert replace_plan.plan_sha256 != plan.plan_sha256
     foreign = RecordingApi(_existing(tmp_path, ["foreign.json"]))
     with pytest.raises(WorkspaceError, match="did not write"):
-        push_workspace_share(plan, api=foreign, replace=True)
+        push_workspace_share(
+            replace_plan, expected_plan_sha256=replace_plan.plan_sha256, api=foreign, replace=True
+        )
     existing = RecordingApi(_existing(tmp_path, [*plan.files, "elo_overall.jsonl"], alias="other"))
     with pytest.raises(WorkspaceError, match="--replace"):
-        push_workspace_share(plan, api=existing)
-    push_workspace_share(plan, api=existing, replace=True)
+        push_workspace_share(plan, expected_plan_sha256=plan.plan_sha256, api=existing)
+    with pytest.raises(WorkspaceError, match="--confirm-plan mismatch"):
+        push_workspace_share(
+            plan, expected_plan_sha256=plan.plan_sha256, api=existing, replace=True
+        )
+    push_workspace_share(
+        replace_plan, expected_plan_sha256=replace_plan.plan_sha256, api=existing, replace=True
+    )
     (commit,) = [call for call in existing.calls if call[0] == "create_commit"]
     assert commit[-1] == "sha-checked" and commit[2][-1].path_in_repo == "elo_overall.jsonl"
 
@@ -611,7 +629,7 @@ def test_share_replays_declared_judge_and_single_order_schedule(tmp_path):
     ["not JSON", "[]", '{"alias":"x","repo":"me/other"}', '{"alias":"x","board_repo":"me/other"}'],
 )
 def test_replace_never_overrides_destination_identity(tmp_path, board):
-    plan = _plan(_hybrid(tmp_path / "work"))
+    plan = _plan(_hybrid(tmp_path / "work"), replace=True)
 
     class ExistingBoard(RecordingApi):
         def hf_hub_download(self, repo_id, filename, **kwargs):
@@ -622,7 +640,7 @@ def test_replace_never_overrides_destination_identity(tmp_path, board):
 
     api = ExistingBoard(_existing(tmp_path, list(plan.files)))
     with pytest.raises(WorkspaceError, match="Invalid board.json"):
-        push_workspace_share(plan, api=api, replace=True)
+        push_workspace_share(plan, expected_plan_sha256=plan.plan_sha256, api=api, replace=True)
     assert not any(call[0] == "create_commit" for call in api.calls)
 
 
@@ -674,6 +692,35 @@ def test_write_share_dry_run_refuses_foreign_files_and_preserves_readme(tmp_path
     other_repo = _plan(ws, lanes=["gt"], board_repo="me/other-board", alias="other-alias")
     with pytest.raises(WorkspaceError, match="belonging to board"):
         write_share_dry_run(other_repo, preview_dir, replace=True)
+
+    # Ancestor symlink is refused.
+    real_dir = tmp_path / "real_parent"
+    real_dir.mkdir()
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(real_dir)
+    with pytest.raises(PrivacyError, match="symbolic links"):
+        write_share_dry_run(plan, sym_parent / "preview")
+
+    # GT-only preview containing an undeclared rules_overall.jsonl is refused (never deleted).
+    gt_only_dir = tmp_path / "gt_only"
+    write_share_dry_run(plan, gt_only_dir)
+    stray = gt_only_dir / "rules_overall.jsonl"
+    stray.write_text('{"unrelated": true}\n')
+    with pytest.raises(WorkspaceError, match="unexpected file"):
+        write_share_dry_run(plan, gt_only_dir)
+    assert stray.read_text() == '{"unrelated": true}\n'
+
+    # Hardlinked README inside a preview dir is refused without modifying the linked target.
+    hard_dir = tmp_path / "hardlink_preview"
+    write_share_dry_run(plan, hard_dir)
+    outside = tmp_path / "outside_readme.md"
+    import os
+
+    os.link(hard_dir / "README.md", outside)
+    before_bytes = outside.read_bytes()
+    with pytest.raises(PrivacyError, match="hard-linked"):
+        write_share_dry_run(plan, hard_dir)
+    assert outside.read_bytes() == before_bytes
 
 
 def test_share_confirm_plan_binds_push_to_reviewed_preview(tmp_path):
@@ -727,6 +774,10 @@ def test_share_confirm_plan_binds_push_to_reviewed_preview(tmp_path):
     with pytest.raises(WorkspaceError, match="changed since preview"):
         push_workspace_share(drifted, expected_plan_sha256=plan1.plan_sha256, api=api)
     assert api.calls == []
+    # Empty confirmation fails closed even via direct push_workspace_share.
+    with pytest.raises(WorkspaceError, match="expected_plan_sha256"):
+        push_workspace_share(drifted, expected_plan_sha256="", api=api)
+    assert api.calls == []
     # Matching digest succeeds.
     assert push_workspace_share(drifted, expected_plan_sha256=drifted.plan_sha256, api=api).created
 
@@ -750,6 +801,14 @@ def test_share_blocks_incomplete_native_epoch_and_empty_votes(tmp_path, monkeypa
     # Incomplete native epoch refused by default.
     with pytest.raises(WorkspaceError, match="incomplete"):
         _plan(ws, lanes=["judge"], epoch_id="e1", judge_slug="j")
+    # Stripping normalize or origin cannot make a partial epoch bypass completeness (fail-closed).
+    epoch_path = tmp_path / "work/judgments/e1/j/epoch.json"
+    stripped = json.loads(epoch_path.read_text())
+    stripped.pop("normalize", None)
+    stripped.pop("origin", None)
+    epoch_path.write_text(json.dumps(stripped))
+    with pytest.raises(WorkspaceError, match="incomplete"):
+        _plan(ws, lanes=["judge"], epoch_id="e1", judge_slug="j")
     # Explicit opt-in allows sharing a partial epoch.
     allowed = _plan(ws, lanes=["judge"], epoch_id="e1", judge_slug="j", allow_incomplete_judge=True)
     assert "elo_overall.jsonl" in allowed.files
@@ -758,6 +817,25 @@ def test_share_blocks_incomplete_native_epoch_and_empty_votes(tmp_path, monkeypa
     ws.write_epoch("empty", "j", EPOCH | {"epoch_id": "empty", "judge_slug": "j"})
     with pytest.raises(WorkspaceError, match="no votes"):
         _plan(ws, lanes=["judge"], epoch_id="empty", judge_slug="j", allow_incomplete_judge=True)
+
+    # Two eligible short-text runs (0 votes) + 1 failed run = empty board -> refused.
+    ws_empty = make_workspace(tmp_path / "empty_eligible", [None, None], splits=["dev", "dev"])
+    add(ws_empty, "hi", "hi", run="a")
+    add(ws_empty, "yo", "yo", run="b")
+    add(ws_empty, ("error", ""), ("error", ""), run="c")
+    ws_empty.write_epoch(
+        "e_short",
+        "j",
+        EPOCH
+        | {
+            "epoch_id": "e_short",
+            "judge_slug": "j",
+            "origin": "imported",
+            "failure_policy": "loss",
+        },
+    )
+    with pytest.raises(WorkspaceError, match="no usable eligible comparisons"):
+        _plan(ws_empty, lanes=["judge"], epoch_id="e_short", judge_slug="j")
 
 
 def test_share_missing_split_remediation_includes_dest_and_alias(tmp_path):

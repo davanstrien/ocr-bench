@@ -880,6 +880,15 @@ def test_orphaned_output_is_not_silently_overwritten(workspace, tmp_path, capsys
     assert recovered["output_run_id"] == "a"
     assert any("Recovered interrupted output run" in msg for msg in warnings)
     assert run_cli(capsys, "doctor", tmp_path)["workspace"]["outputs"][0]["output_run_id"] == "a"
+    # An orphan already referenced by an existing judge epoch must refuse auto-recovery
+    # (otherwise retrying with a different model_name would silently relabel past judgments).
+    workspace.add_output("judged_a", table(OUTPUT), model_name="Original Model")
+    workspace.write_epoch(
+        "e_pin", "j", EPOCH | {"epoch_id": "e_pin", "judge_slug": "j"}, runs=["a", "judged_a"]
+    )
+    (tmp_path / "outputs/judged_a/manifest.json").unlink()
+    with pytest.raises(WorkspaceError, match="referenced by existing judge epoch"):
+        workspace.add_output("judged_a", table(OUTPUT), model_name="Relabeled Model")
     # Missing outputs.parquet remains an unrecoverable conflict.
     workspace.add_output("b", table(OUTPUT), model_name="b")
     (tmp_path / "outputs/b/outputs.parquet").unlink()

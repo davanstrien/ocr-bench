@@ -77,41 +77,95 @@ _PRIVATE_ARGUMENT = re.compile(
 )
 
 
+_KNOWN_COMMANDS = frozenset(
+    {
+        "init",
+        "add-output",
+        "inspect",
+        "schema",
+        "doctor",
+        "audit",
+        "score",
+        "rules",
+        "judge",
+        "share",
+    }
+)
+
+
 def _positional_preview(argv: list[str]) -> tuple[str, str | None]:
-    """Extract redacted command and workspace from raw argv before parsing succeeds."""
-    positionals: list[str] = []
+    """Extract redacted command and workspace only when unambiguous (never option values)."""
+    command: str | None = None
+    workspace: str | None = None
     i = 0
     while i < len(argv):
         arg = argv[i]
         if arg == "--":
             break
-        if arg == "--json":
+        if arg == "--json" or arg.startswith("--format="):
             i += 1
             continue
         if arg == "--format":
             i += 2
             continue
-        if arg.startswith("--format="):
-            i += 1
-            continue
-        if not arg.startswith("-"):
-            positionals.append(arg)
+        if arg.startswith("-"):
+            # An unknown option may take a following value (e.g. --api-key SECRET);
+            # stop extracting positionals rather than risking leaking an option value.
+            break
+        if command is None:
+            command = _PRIVATE_ARGUMENT.sub("<redacted>", arg)
+            if arg not in _KNOWN_COMMANDS:
+                # Unknown command: next non-flag token is still safe only if no option intervened.
+                pass
+        elif workspace is None and command != "schema":
+            workspace = _PRIVATE_ARGUMENT.sub("<redacted>", arg)
+            break
         i += 1
-    command = _PRIVATE_ARGUMENT.sub("<redacted>", positionals[0]) if positionals else "ocr-bench"
-    workspace = None
-    if command != "schema" and len(positionals) > 1:
-        workspace = _PRIVATE_ARGUMENT.sub("<redacted>", positionals[1])
-    return command, workspace
+    return command or "ocr-bench", workspace
+
+
+_SENSITIVE_OPT = re.compile(
+    r"^--?(?:[a-z0-9_-]*(?:api[-_]?key|access[-_]?token|hf[-_]?token|token|secret|password|auth))$",
+    re.IGNORECASE,
+)
+
+
+def _sensitive_argv_values(argv: list[str]) -> list[str]:
+    """Collect values passed immediately after sensitive-looking CLI flags for error redaction."""
+    values: list[str] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            break
+        if _SENSITIVE_OPT.match(arg) and i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+            values.append(argv[i + 1])
+            i += 2
+            continue
+        i += 1
+    return values
+
+
+def _redact_cli_text(text: str, sensitive_values: list[str]) -> str:
+    redacted = _PRIVATE_ARGUMENT.sub("<redacted>", text)
+    for value in sensitive_values:
+        if value:
+            redacted = redacted.replace(value, "<redacted>")
+    return redacted
 
 
 class _ArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         # argparse can quote private values before producing a namespace.
-        message = _PRIVATE_ARGUMENT.sub("<redacted>", message)
+        sensitive = _sensitive_argv_values(sys.argv[1:])
+        message = _redact_cli_text(message, sensitive)
         fmt = resolve_format_from_argv(sys.argv[1:])
         if fmt not in ("json", "agent"):
             super().error(message)
         command, workspace = _positional_preview(sys.argv[1:])
+        command = _redact_cli_text(command, sensitive)
+        if workspace is not None:
+            workspace = _redact_cli_text(workspace, sensitive)
         emit_json_error(
             command,
             workspace,
@@ -467,7 +521,11 @@ def _eligible_count(data: dict, messages: list[str]) -> int:
 def _judge_workspace(
     args: argparse.Namespace, workspace: Workspace, messages: list[str]
 ) -> tuple[dict, list[NextStep]]:
-    from ocr_bench.workspace_judge import plan_workspace_judge, run_workspace_judge
+    from ocr_bench.workspace_judge import (
+        _with_models,
+        plan_workspace_judge,
+        run_workspace_judge,
+    )
 
     if not args.dry_run and args.max_comparisons is None and not args.unlimited:
         preview_argv = ["ocr-bench", "judge", args.workspace]
@@ -475,12 +533,52 @@ def _judge_workspace(
             preview_argv.extend(["--split", args.split])
         if args.runs:
             preview_argv.extend(["--runs", *args.runs])
-        preview_argv.extend(["--dry-run", "--json"])
+        if args.epoch_id:
+            preview_argv.extend(["--epoch-id", args.epoch_id])
+        if args.judge_slug:
+            preview_argv.extend(["--judge-slug", args.judge_slug])
+        preview_argv.extend(
+            [
+                "--criteria",
+                args.criteria,
+                "--both-orders" if args.both_orders else "--single-order",
+                "--judge-text-mode",
+                args.judge_text_mode,
+                "--one-sided-failure",
+                args.one_sided_failure,
+                "--max-ocr-text-len",
+                str(args.max_ocr_text_len),
+                "--judge-image-dim",
+                str(args.judge_image_dim),
+                "--min-chars",
+                str(args.min_chars),
+                "--max-tokens",
+                str(args.max_tokens),
+                "--concurrency",
+                str(args.concurrency),
+                "--checkpoint-every",
+                str(args.checkpoint_every),
+                "--min-coverage",
+                str(args.min_coverage),
+                "--n-bootstrap",
+                str(args.n_bootstrap),
+                "--seed",
+                str(args.seed),
+            ]
+        )
+        if args.spread_image_dim is not None:
+            preview_argv.extend(["--spread-image-dim", str(args.spread_image_dim)])
+        if args.reasoning_effort is not None:
+            preview_argv.extend(["--reasoning-effort", args.reasoning_effort])
+        preview_argv.append("--dry-run")
+        remedy = (
+            _with_models(preview_argv, args.models) if args.models else shlex.join(preview_argv)
+        ) + " --json"
         raise WorkspaceError(
             "Live judge runs require an explicit budget: pass --max-comparisons N or --unlimited.",
             hint="Preview calls and image disclosure with --dry-run first, then pass "
             "--max-comparisons N (or --unlimited) explicitly.",
-            remediation_command=shlex.join(preview_argv),
+            remediation_command=remedy,
             exit_code=EXIT_RUNTIME_OR_USAGE,
         )
     judge = plan_workspace_judge if args.dry_run else run_workspace_judge
@@ -567,17 +665,28 @@ def _share_workspace(args: argparse.Namespace, workspace: Workspace) -> tuple[di
             args.dest,
             "--alias",
             args.alias,
-            "--dry-run",
-            "--json",
         ]
         if args.split:
             preview_argv.extend(["--split", args.split])
         if args.lanes:
             preview_argv.extend(["--lanes", *args.lanes])
+        if args.epoch_id:
+            preview_argv.extend(["--epoch-id", args.epoch_id])
+        if args.judge_slug:
+            preview_argv.extend(["--judge-slug", args.judge_slug])
+        if not args.include_hygiene:
+            preview_argv.append("--no-hygiene")
+        if args.allow_incomplete_judge:
+            preview_argv.append("--allow-incomplete-judge")
+        if args.public:
+            preview_argv.append("--public")
+        if args.replace:
+            preview_argv.append("--replace")
+        preview_argv.extend(["--dry-run", "--json"])
         raise WorkspaceError(
             "Publishing requires --confirm-plan <plan_sha256> from a reviewed --dry-run preview.",
-            hint="Run --dry-run first, inspect the generated files, then re-run with "
-            "--confirm-plan <plan_sha256>.",
+            hint="Run --dry-run with the exact intended flags first, inspect the generated "
+            "files, then re-run with --confirm-plan <plan_sha256>.",
             remediation_command=shlex.join(preview_argv),
             exit_code=EXIT_RUNTIME_OR_USAGE,
         )
@@ -594,6 +703,8 @@ def _share_workspace(args: argparse.Namespace, workspace: Workspace) -> tuple[di
         min_coverage=args.min_coverage,
         n_bootstrap=args.n_bootstrap,
         seed=args.seed,
+        public=args.public,
+        replace=args.replace,
         allow_incomplete_judge=args.allow_incomplete_judge,
     )
     data = {

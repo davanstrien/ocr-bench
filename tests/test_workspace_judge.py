@@ -303,10 +303,29 @@ def test_cli_multi_split_gate_and_usage(tmp_path):
     assert (
         invoke("judge", tmp_path, "--spread-image-dim", 0, code=2)["error"]["type"] == "UsageError"
     )
-    # Omitting both --max-comparisons and --unlimited on live judge fails fast with exit 2.
-    missing_budget = invoke("judge", tmp_path, "--split", "train", "--n-bootstrap", 0, code=2)
+    # Omitting both --max-comparisons and --unlimited on live judge fails fast with exit 2
+    # while preserving supplied options and redacting any custom endpoint.
+    missing_budget = invoke(
+        "judge",
+        tmp_path,
+        "--split",
+        "train",
+        "--epoch-id",
+        "e9",
+        "--criteria",
+        "historical-print",
+        "--single-order",
+        "--model",
+        "https://local.internal/v1/:org/m",
+        "--n-bootstrap",
+        0,
+        code=2,
+    )
     assert "explicit budget" in missing_budget["error"]["message"]
-    assert "--dry-run" in missing_budget["error"]["remediation_command"]
+    remedy = missing_budget["error"]["remediation_command"]
+    assert "--dry-run" in remedy and "--epoch-id e9" in remedy
+    assert "--criteria historical-print" in remedy and "--single-order" in remedy
+    assert "--model <judge-endpoint>" in remedy and "local.internal" not in remedy
     ok = invoke("judge", tmp_path, "--split", "train", "--unlimited", "--n-bootstrap", 0)
     assert "failed" in ok["warnings"][0]
     gate = invoke(

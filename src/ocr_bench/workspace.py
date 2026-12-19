@@ -808,6 +808,14 @@ def _validate_config(config: Row) -> None:
         raise SchemaValidationError("Expected created_at and active_epoch_id in workspace.json")
     if config["active_epoch_id"] is not None:
         _slug("active_epoch_id", config["active_epoch_id"])
+    if "gt_counts_by_split" in config:
+        counts = config["gt_counts_by_split"]
+        if not isinstance(counts, dict) or any(
+            not isinstance(k, str) or type(v) is not int or v < 0 for k, v in counts.items()
+        ):
+            raise SchemaValidationError(
+                "Invalid workspace.json gt_counts_by_split; expected split -> nonnegative int."
+            )
 
 
 def _output_summary(table: pa.Table) -> Row:
@@ -987,10 +995,23 @@ class Workspace:
         )
         page_ids = set(_to_pylist(pages["page_id"]))
         layers: dict[str, bytes] = {}
+        validated_gt: pa.Table | None = None
         if gt is not None:
-            layers[_GT] = _parquet(_validate_table("gt", gt, page_ids=page_ids))
+            validated_gt = _validate_table("gt", gt, page_ids=page_ids)
+            layers[_GT] = _parquet(validated_gt)
         if rules is not None:
             layers[_RULES] = _parquet(_validate_rules_input(rules, page_ids))
+        page_splits = dict(
+            zip(_to_pylist(pages["page_id"]), _to_pylist(pages["split"]), strict=True)
+        )
+        gt_counts_by_split: dict[str, int] = {
+            split: 0 for split in sorted(set(page_splits.values()))
+        }
+        if validated_gt is not None:
+            for pid in _to_pylist(validated_gt["page_id"]):
+                sp = page_splits.get(pid)
+                if sp is not None:
+                    gt_counts_by_split[sp] = gt_counts_by_split.get(sp, 0) + 1
         manifest = canonical_page_manifest_bytes(pages)
         salt = secrets.token_hex(32)
         config = {
@@ -1001,6 +1022,7 @@ class Workspace:
             "salted_commitment": compute_salted_commitment(salt, manifest),
             "split_policy": split_policy,
             "slice_columns": list(slice_columns),
+            "gt_counts_by_split": gt_counts_by_split,
             "active_epoch_id": None,
             "created_at": _now(),
         }
@@ -1166,8 +1188,26 @@ class Workspace:
                 details={"output_run_id": run_id},
             )
             if self.store.exists(parquet_path) and not self.store.exists(path):
-                # Safely complete an interrupted import only when the stored Parquet matches
-                # the exact validated content hash of the retried input.
+                # Never auto-recover an orphan already referenced by an existing judge epoch:
+                # original model provenance (model_name/model_id) cannot be verified from
+                # outputs.parquet alone and could relabel prior judgments.
+                referencing = [
+                    f"{ep['epoch_id']}/{ep['judge_slug']}"
+                    for ep in self.epochs()
+                    if run_id in ep.get("output_digests", {})
+                ]
+                if referencing:
+                    raise WorkspaceError(
+                        f"Incomplete output run {run_id!r} is referenced by existing judge "
+                        f"epoch(s) {referencing}; refusing automatic recovery because original "
+                        "model provenance cannot be verified.",
+                        hint="Restore the original manifest.json or import under a new --run-id "
+                        "and start a fresh epoch.",
+                        remediation_command=conflict.remediation_command,
+                        details={"output_run_id": run_id, "epochs": referencing},
+                    )
+                # Safely complete an unreferenced interrupted import only when the stored
+                # Parquet matches the exact validated content hash of the retried input.
                 try:
                     existing_table = _validate_table(
                         "outputs", self._read_table(parquet_path), page_ids=page_ids
@@ -1387,21 +1427,11 @@ class Workspace:
 
     @_redact_errors
     def has_gt_for_split(self, split: str) -> bool:
-        """Return True if at least one page in ``split`` has ground truth."""
-        if not self.store.exists("gt/gt.parquet"):
-            return False
-        pages = self.read_pages()
-        gt = self._read_layer("gt", _GT, pages)
-        if gt is None or len(gt) == 0:
-            return False
-        split_ids = {
-            pid
-            for pid, sp in zip(
-                _to_pylist(pages["page_id"]), _to_pylist(pages["split"]), strict=True
-            )
-            if sp == split
-        }
-        return any(pid in split_ids for pid in _to_pylist(gt["page_id"]))
+        """Return True if workspace metadata records GT for ``split`` (never reads gt.parquet)."""
+        counts = self._config.get("gt_counts_by_split")
+        if isinstance(counts, dict):
+            return counts.get(split, 0) > 0
+        return "gt_sha256" in self._config
 
     @_redact_errors
     def inspect(self) -> Row:

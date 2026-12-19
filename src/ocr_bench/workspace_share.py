@@ -5,13 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import shlex
+import sys
 import unicodedata
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from huggingface_hub import CommitOperationAdd, CommitOperationDelete, DatasetCard, HfApi
@@ -57,12 +60,16 @@ class SharePlan:
     # Retain only a seal of the verified bytes, never the private texts or salt.
     _verified_digests: frozenset[tuple[str, bytes]] = field(repr=False)
     plan_sha256: str = ""
+    public: bool = False
+    replace: bool = False
 
 
-def _compute_plan_sha256(board: Row, files: dict[str, bytes]) -> str:
-    """Deterministic digest of a board plan excluding only volatile created_at."""
+def _compute_plan_sha256(
+    board: Row, files: dict[str, bytes], *, public: bool = False, replace: bool = False
+) -> str:
+    """Deterministic digest binding board files plus publish visibility and replacement flags."""
     stable_board = {k: v for k, v in board.items() if k != "created_at"}
-    entries = {}
+    entries: dict[str, Any] = {"public": bool(public), "replace": bool(replace)}
     for name in sorted(files):
         payload = _json(stable_board) if name == "board.json" else files[name]
         entries[name] = hashlib.sha256(payload).hexdigest()
@@ -211,7 +218,11 @@ def _judge_lane(
                 "auto_ties_remaining": completeness.auto_ties_remaining,
             },
         )
-    if completeness.is_native and not completeness.is_complete and not allow_incomplete_judge:
+    if (
+        completeness.requires_complete
+        and not completeness.is_complete
+        and not allow_incomplete_judge
+    ):
         raise WorkspaceError(
             f"Judge epoch {epoch['epoch_id']!r}/{epoch['judge_slug']!r} is incomplete "
             f"({completeness.completed_scheduled}/{completeness.total_scheduled} scheduled calls "
@@ -250,6 +261,34 @@ def _judge_lane(
         seed=seed,
         slice_columns=workspace.slice_columns,
     )
+    has_eligible_evidence = any(
+        row["status"] in ("ranked", "separated_top", "separated_bottom")
+        and (
+            row["rating"] is not None
+            or ((row["wins"] or 0) + (row["losses"] or 0) + (row["ties"] or 0)) > 0
+        )
+        for row in result["overall"]
+    )
+    if result["unique_pairs"] == 0 or not has_eligible_evidence:
+        raise WorkspaceError(
+            f"Judge epoch {epoch['epoch_id']!r}/{epoch['judge_slug']!r} has no usable "
+            "eligible comparisons to share.",
+            hint="Record eligible judge comparisons before sharing the judge lane.",
+            remediation_command=shlex.join(
+                [
+                    "ocr-bench",
+                    "judge",
+                    workspace.store.location,
+                    "--split",
+                    split,
+                    "--epoch-id",
+                    epoch["epoch_id"],
+                    "--judge-slug",
+                    epoch["judge_slug"],
+                    "--dry-run",
+                ]
+            ),
+        )
     result["settings"] = {
         **epoch,
         "criteria": _public_criteria(epoch["criteria"]),
@@ -658,6 +697,8 @@ def plan_workspace_share(
     min_coverage: float = 0.90,
     n_bootstrap: int = 1000,
     seed: int = 42,
+    public: bool = False,
+    replace: bool = False,
     allow_incomplete_judge: bool = False,
     api: HfApi | None = None,
 ) -> SharePlan:
@@ -766,16 +807,46 @@ def plan_workspace_share(
         board,
         files,
         _digests(files),
-        plan_sha256=_compute_plan_sha256(board, files),
+        plan_sha256=_compute_plan_sha256(board, files, public=public, replace=replace),
+        public=bool(public),
+        replace=bool(replace),
     )
     verify_workspace_share_privacy(plan)
     return plan
 
 
+_DARWIN_SYSTEM_SYMLINKS = frozenset({"/tmp", "/var", "/etc"})
+
+
+def _reject_symlink_ancestors(directory: Path) -> None:
+    """Refuse symlinks on the target directory or any non-system ancestor component."""
+    candidate = directory.absolute()
+    for part in (candidate, *candidate.parents):
+        if sys.platform == "darwin" and str(part) in _DARWIN_SYSTEM_SYMLINKS:
+            continue
+        if part.is_symlink():
+            raise PrivacyError("Refusing symbolic links in board output directory path.")
+
+
+def _expected_preview_files(existing_board: dict[str, Any]) -> set[str] | None:
+    lanes = existing_board.get("lanes")
+    if (
+        not isinstance(lanes, list)
+        or not lanes
+        or any(not isinstance(lane, str) or lane not in _PREFIX for lane in lanes)
+    ):
+        return None
+    expected = {"README.md", "board.json"}
+    for lane in lanes:
+        prefix = _PREFIX[lane]
+        expected.add(f"{prefix}_overall.jsonl")
+        expected.add(f"{prefix}_slices.jsonl")
+    return expected
+
+
 def _verify_preview_dir_ownership(directory: Path, plan: SharePlan, *, replace: bool) -> None:
-    """Refuse non-empty preview directories unless verified to belong to this board."""
-    if directory.is_symlink():
-        raise PrivacyError("Refusing symbolic links in board output directory.")
+    """Refuse non-empty preview directories unless verified to belong to this exact board."""
+    _reject_symlink_ancestors(directory)
     if not directory.exists():
         return
     if not directory.is_dir():
@@ -784,6 +855,14 @@ def _verify_preview_dir_ownership(directory: Path, plan: SharePlan, *, replace: 
     for entry in entries:
         if entry.is_symlink():
             raise PrivacyError("Refusing symbolic links in board output directory.")
+        try:
+            st = entry.lstat()
+        except OSError as exc:
+            raise _share_error(f"Cannot inspect {entry}: {exc}") from exc
+        if entry.is_file() and st.st_nlink > 1:
+            raise PrivacyError(
+                f"Refusing hard-linked file {entry.name!r} in board output directory."
+            )
     if not entries:
         return
     foreign = sorted(
@@ -814,6 +893,24 @@ def _verify_preview_dir_ownership(directory: Path, plan: SharePlan, *, replace: 
             f"Refusing to overwrite directory {directory} not created by `ocr-bench share`. "
             "Choose a fresh or empty --output-dir."
         )
+    expected_files = _expected_preview_files(existing_board)
+    present_names = {entry.name for entry in entries}
+    if expected_files is None or not present_names.issubset(expected_files):
+        unexpected = sorted(present_names - (expected_files or set()))
+        raise _share_error(
+            f"Refusing to overwrite preview in {directory}: unexpected file(s) {unexpected} "
+            "not declared by existing board.json lanes. Choose a fresh or empty --output-dir."
+        )
+    for name in sorted(present_names):
+        if name.endswith(".jsonl"):
+            try:
+                for line in (directory / name).read_text(encoding="utf-8").splitlines():
+                    if line.strip() and not isinstance(json.loads(line), dict):
+                        raise ValueError("non-object JSONL row")
+            except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+                raise _share_error(
+                    f"Refusing to overwrite directory {directory}: invalid lane file {name!r}."
+                ) from exc
     existing_repo = existing_board.get("board_repo") or existing_board.get("repo")
     existing_alias = existing_board.get("alias")
     if (
@@ -833,6 +930,20 @@ def _verify_preview_dir_ownership(directory: Path, plan: SharePlan, *, replace: 
         )
 
 
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Replace ``path`` atomically via a fresh temp file rather than truncating in place."""
+    with NamedTemporaryFile(dir=path.parent, prefix=".ocr-bench-tmp-", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+        try:
+            tmp.write(data)
+            tmp.flush()
+            tmp.close()
+            os.replace(tmp_path, path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+
 def write_share_dry_run(plan: SharePlan, output_dir: Path, *, replace: bool = False) -> list[Path]:
     verify_workspace_share_privacy(plan)
     directory = Path(output_dir)
@@ -843,7 +954,7 @@ def write_share_dry_run(plan: SharePlan, output_dir: Path, *, replace: bool = Fa
         if name not in plan.files and path.is_file():
             path.unlink()
     for name, data in plan.files.items():
-        (directory / name).write_bytes(data)
+        _atomic_write_bytes(directory / name, data)
     return [directory / name for name in plan.files]
 
 
@@ -921,26 +1032,36 @@ def _destination_files(
 def push_workspace_share(
     plan: SharePlan,
     *,
+    expected_plan_sha256: str,
     public: bool = False,
     replace: bool = False,
-    expected_plan_sha256: str | None = None,
     api: HfApi | None = None,
 ) -> PushResult:
     """Commit verified bytes against the exact revision that passed the destination guards."""
     verify_workspace_share_privacy(plan)
-    if expected_plan_sha256 is not None:
-        actual = plan.plan_sha256 or _compute_plan_sha256(plan.board, plan.files)
-        if actual != expected_plan_sha256.strip().lower():
-            raise WorkspaceError(
-                "Board plan changed since preview (--confirm-plan mismatch); nothing published.",
-                hint="Run `ocr-bench share ... --dry-run` again, review the updated files, and "
-                "pass the new --confirm-plan digest.",
-                remediation_command="ocr-bench share --help",
-                details={
-                    "expected_plan_sha256": expected_plan_sha256,
-                    "actual_plan_sha256": actual,
-                },
-            )
+    if not isinstance(expected_plan_sha256, str) or not expected_plan_sha256.strip():
+        raise WorkspaceError(
+            "Publishing requires expected_plan_sha256 from a reviewed preview.",
+            hint="Run `ocr-bench share ... --dry-run` first and pass --confirm-plan <plan_sha256>.",
+            remediation_command="ocr-bench share --help",
+        )
+    actual = _compute_plan_sha256(plan.board, plan.files, public=public, replace=replace)
+    if (
+        bool(public) != plan.public
+        or bool(replace) != plan.replace
+        or actual != expected_plan_sha256.strip().lower()
+    ):
+        raise WorkspaceError(
+            "Board plan or visibility/replace flags changed since preview "
+            "(--confirm-plan mismatch); nothing published.",
+            hint="Run `ocr-bench share ... --dry-run` with the exact intended flags "
+            "(--public/--replace), review the preview, and pass the new --confirm-plan digest.",
+            remediation_command="ocr-bench share --help",
+            details={
+                "expected_plan_sha256": expected_plan_sha256,
+                "actual_plan_sha256": actual,
+            },
+        )
     dest, alias, files = plan.board_repo, plan.alias, plan.files.copy()
     api = api or HfApi()
     existing = _destination_files(api, dest, alias, replace)

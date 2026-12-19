@@ -169,11 +169,16 @@ class EpochCompleteness:
     completed_scheduled: int
     remaining_scheduled: int
     auto_ties_remaining: int
-    is_native: bool
+    origin: str | None
 
     @property
     def is_complete(self) -> bool:
         return self.remaining_scheduled == 0 and self.auto_ties_remaining == 0
+
+    @property
+    def requires_complete(self) -> bool:
+        """Fail closed: require complete votes unless explicitly marked origin='imported'."""
+        return self.origin != "imported"
 
 
 def _schedule_votes(
@@ -235,13 +240,12 @@ def validate_epoch_votes(inputs: JudgeInputs, epoch: Row, votes: list[Row]) -> E
     _, ties, total, remaining, _ = _schedule_votes(
         inputs, epoch, _completed_keys(epoch, votes), max_comparisons=0
     )
-    is_native = all(field in epoch for field in ("seed", "split", "normalize"))
     return EpochCompleteness(
         total_scheduled=total,
         completed_scheduled=total - remaining,
         remaining_scheduled=remaining,
         auto_ties_remaining=len(ties),
-        is_native=is_native,
+        origin=epoch.get("origin"),
     )
 
 
@@ -436,10 +440,13 @@ def _prepare(
         min_chars=min_chars,
         normalize=normalize,
         max_tokens=max_tokens,
+        origin="native",
     )
     completed: set[_VoteKey] = set()
     if existing is not None:
         for field, value in epoch.items():
+            if field == "origin" and field not in existing:
+                continue
             if field not in existing or existing[field] != value:
                 raise epoch_mismatch(field)
         completed = _completed_keys(
