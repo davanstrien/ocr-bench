@@ -583,7 +583,8 @@ def _decode_object(data: bytes, source: str) -> Row:
 
 def _read_parquet(data: bytes, source: str) -> pa.Table:
     try:
-        return pq.ParquetFile(pa.BufferReader(data)).read()
+        # Disable Arrow background thread pools to avoid process-exit hangs (apache/arrow#50482).
+        return pq.ParquetFile(pa.BufferReader(data), pre_buffer=False).read(use_threads=False)
     except (pa.ArrowException, OSError, ValueError, OverflowError) as exc:
         raise SchemaValidationError(f"Invalid Parquet file: {source}") from exc
 
@@ -678,13 +679,15 @@ def _read_output_parquet(
     batches = []
     try:
         for shard in paths:
-            with pq.ParquetFile(shard) as file:
+            with pq.ParquetFile(shard, pre_buffer=False) as file:
                 mapping = _output_columns(file.schema_arrow.names, rename, project=directory)
                 if not file.metadata.num_rows:
                     batches.append(
-                        _output_table(file.read(columns=list(mapping)), mapping, messages)
+                        _output_table(
+                            file.read(columns=list(mapping), use_threads=False), mapping, messages
+                        )
                     )
-                for batch in file.iter_batches(columns=list(mapping)):
+                for batch in file.iter_batches(columns=list(mapping), use_threads=False):
                     batches.append(_output_table(batch, mapping, messages))
         return pa.concat_tables(batches, promote_options="default")
     except (OverflowError, pa.ArrowException, ValueError) as exc:

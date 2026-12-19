@@ -84,5 +84,5 @@ Use `ocr-bench --help` or `ocr-bench <command> --help` for examples. Output swit
 
 - [Private evaluation guide](docs/private-eval.md): input contracts, costs, interpretation and publishing.
 - [Agent skill](skills/ocr-bench-private-eval/SKILL.md): approval points for a private evaluation.
-- [AGENTS.md](AGENTS.md): module map, offline tests and [Lean proofs](formal/lean/).
+- [AGENTS.md](AGENTS.md): module map and offline tests.
 - [Changelog](CHANGELOG.md): unreleased changes and historical releases.

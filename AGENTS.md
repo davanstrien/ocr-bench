@@ -59,15 +59,3 @@ HF_HUB_OFFLINE=1 PYTHONPATH=src uv run pytest tests/ -x -q
 ```
 
 Format with `uv run ruff format src/ tests/` and `uvx --no-config rumdl@0.3.2 fmt .`. Only relock for an intentional dependency or release change, using `uv lock --no-config`. CI requires `https://pypi.org/simple` as the sole registry and no `exclude-newer` setting. Keep release notes under `[Unreleased]` until a release is selected.
-
-## Lean 4 and Python parity
-
-[formal/lean](formal/lean/) pins the toolchain and contains `OcrBench/Workspace.lean`, `Scoring.lean` and `Privacy.lean`. Use the pinned toolchain with Lake:
-
-```bash
-cd formal/lean
-lake build
-lake env lean OcrBench/CheckAxioms.lean
-```
-
-Do not commit `.lake/`. Inspect the axiom report for unexpected assumptions. The proofs concern a model, not the Python implementation, network behavior or cryptographic strength. For example, the privacy theorem assumes the chosen secrets were scanned, and the metadata theorem assumes equal commitments. [tests/test_formal_invariants.py](tests/test_formal_invariants.py) exercises the corresponding Python boundaries with Hypothesis. When changing an invariant, check the named theorem, its assumptions and its parity tests together.

@@ -1,8 +1,4 @@
-"""Hypothesis parity checks for named theorems in formal/lean/OcrBench.
-
-Lean proves properties of a model. These tests exercise the production Python
-operations at the corresponding boundaries, not Lean or a second implementation.
-"""
+"""Hypothesis property tests for core workspace, scoring and privacy invariants."""
 
 import json
 from fractions import Fraction
@@ -44,7 +40,7 @@ FAILURE = st.sampled_from(("missing", "timeout", "error", "sentinel"))
 FLIP = {"A": "B", "B": "A", "tie": "tie", "": ""}
 
 
-# OcrBench.Workspace
+# Workspace invariants
 @settings(deadline=None)
 @given(st.lists(st.tuples(st.integers(0, 5), st.sampled_from(("dev", "test"))), min_size=1))
 def test_docDisjoint_implies_no_shared_doc(assignments):
@@ -142,7 +138,7 @@ def test_output_digest_pinning_rejects_mutation(text, refresh_manifest):
             ws.load_epoch_votes("e1", "judge")
 
 
-# OcrBench.Scoring
+# Scoring invariants
 VOTES = st.lists(WINNER, max_size=10)
 
 
@@ -162,7 +158,7 @@ def test_pair_weight_conservation(first_a, first_b):
     if not orders:
         assert _points(first_a, first_b) == (0, 0)
         return
-    # Lean's orderAvg uses integer half-points and averages *orders*, not jury size.
+    # Order-balanced pair weights average *orders* equally, independent of jury size.
     means = [Fraction(2 * vs.count("A") + vs.count("tie"), 2 * len(vs)) for vs in orders]
     expected = sum(means) / len(means)
     points = _points(first_a, first_b)
@@ -278,7 +274,7 @@ def test_separated_filter_preserves_remaining_weights(matches):
     assert rankable_together(kept, selected) == rankable
 
 
-# OcrBench.Privacy
+# Privacy invariants
 @settings(max_examples=10, deadline=None)
 @given(st.text(alphabet='abčé字"\\', min_size=28, max_size=28), st.sampled_from(("ocr", "reason")))
 def test_verified_publish_no_leak(payload, source):
@@ -315,7 +311,7 @@ def test_allowlist_projection_noninterference(first, second, field):
 @settings(max_examples=8, deadline=None)
 @given(st.binary(min_size=32, max_size=32), st.integers(1, 10000))
 def test_salted_board_meta_hides_manifest(digest, doc):
-    # The theorem assumes equal commitments; supply a constant commit function,
+    # With identical commitments, private mutations must produce identical public boards,
     # not an assumption that two actual SHA-256 values should collide.
     with (
         TemporaryDirectory() as root,

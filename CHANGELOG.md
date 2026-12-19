@@ -16,7 +16,7 @@ current behaviour.
 - Added judge preflight, per-invocation call budgets, pinned epochs and append-only vote shards. Resume compatible work without repeating completed votes. Report one-sided failures and separated candidates explicitly.
 - `share` now previews and publishes allowlisted scores-only boards with a salted page-manifest commitment. Destination checks protect visibility, board identity, existing files and concurrent changes.
 - Added `inspect`, `schema`, `doctor`, auto-detected agent mode (`--format human|agent|json|quiet` and `--json`), plain untruncated tables without `rich`, executable spend/publish consent (`--max-comparisons`/`--unlimited`, `--confirm-plan`), `page_id` in `audit --screen` findings, actionable next steps and exit codes 0/1/2/3. See [AGENTS.md](AGENTS.md) and the [private evaluation guide](docs/private-eval.md).
-- Added Lean 4 proofs and Hypothesis parity checks for workspace, scoring and privacy invariants.
+- Added Hypothesis property tests for workspace, scoring and privacy invariants (`tests/test_invariants.py`).
 
 ## [0.0.10] - 2026-12-17
 
