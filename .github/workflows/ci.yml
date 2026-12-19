@@ -46,7 +46,7 @@ jobs:
               sys.exit(1)
           EOF
       - run: uv python install 3.13
-      - run: uv sync --locked --dev --extra viewer
+      - run: uv sync --locked --dev
       - run: uv run ruff check src/ tests/
       - run: uv run ruff format --check src/ tests/
       - run: uvx rumdl@0.3.2 check .  # Markdown: tables aligned, see .rumdl.toml

@@ -7,19 +7,17 @@ import copy
 import hashlib
 import os
 import re
-from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from itertools import zip_longest
 from typing import Any
 from urllib.parse import urlsplit
 
 import stamina
 import structlog
+from httpx import TransportError as _HttpxTransportError
 from huggingface_hub import InferenceClient
 from openai import APIConnectionError, OpenAI
 
-from ocr_bench.elo import VALID_WINNERS
 from ocr_bench.judge import JUDGE_SCHEMA, Comparison, parse_judge_output
 
 logger = structlog.get_logger()
@@ -34,24 +32,12 @@ DEFAULT_TIMEOUT: float = 120.0
 
 # Transport-level failures worth retrying — no HTTP status (connection reset,
 # DNS failure, read timeout, server hang-up mid-response). `APIConnectionError`
-# also covers the openai client's `APITimeoutError` (a subclass). HTTP errors are
-# handled by status code below.
-_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (APIConnectionError,)
-try:  # requests is always present via huggingface_hub; guard defensively
-    from requests.exceptions import ConnectionError as _ReqConnectionError
-    from requests.exceptions import Timeout as _ReqTimeout
-
-    _TRANSPORT_ERRORS += (_ReqConnectionError, _ReqTimeout)
-except Exception:  # pragma: no cover
-    pass
-try:  # httpx backs huggingface_hub's InferenceClient — the default judge path.
-    # Providers (e.g. Novita) disconnect on long runs, raising httpx
-    # TransportError subclasses (RemoteProtocolError, ConnectError, timeouts).
-    from httpx import TransportError as _HttpxTransportError
-
-    _TRANSPORT_ERRORS += (_HttpxTransportError,)
-except Exception:  # pragma: no cover
-    pass
+# covers the openai client's `APITimeoutError` (a subclass), and `httpx.TransportError`
+# covers huggingface_hub's InferenceClient (RemoteProtocolError, ConnectError, timeouts).
+_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (
+    APIConnectionError,
+    _HttpxTransportError,
+)
 
 
 # HTTP status codes that guarantee every comparison on this backend will fail
@@ -180,6 +166,28 @@ def _extract_finish_reason(response: Any) -> str:
     return reason if isinstance(reason, str) else ""
 
 
+class _TransientJudgeError(Exception):
+    def __init__(self, status: int | None):
+        super().__init__(status)
+        self.status_code = status
+
+
+def _request_with_retries(request_fn: Callable[[], Any]) -> Any:
+    # Stamina logs both call arguments and the exception repr. Give its hooks
+    # neither the comparison nor a provider exception (which may echo the request).
+    for attempt in stamina.retry_context(
+        on=_TransientJudgeError, attempts=_RETRY_ATTEMPTS, timeout=None
+    ):
+        with attempt:
+            try:
+                return request_fn()
+            except Exception as exc:
+                if not _is_retryable(exc):
+                    raise
+                status = _http_status(exc)
+            raise _TransientJudgeError(status)
+
+
 def _parse_with_one_retry(
     *,
     backend_name: str,
@@ -200,7 +208,7 @@ def _parse_with_one_retry(
     otherwise.
     """
     for attempt in range(2):
-        response = request_fn()
+        response = _request_with_retries(request_fn)
         finish_reason = _extract_finish_reason(response)
         if finish_reason == "length":
             logger.warning(
@@ -415,7 +423,6 @@ class InferenceProviderJudge(JudgeBackend):
             self.extra_body = None
         self.client = InferenceClient(model=model, provider=provider, timeout=DEFAULT_TIMEOUT)  # ty: ignore[invalid-argument-type]
 
-    @stamina.retry(on=_is_retryable, attempts=_RETRY_ATTEMPTS, timeout=None)
     def _request_completion(self, comp: Comparison) -> Any:
         using_json_schema = self._use_json_schema
         kwargs: dict[str, Any] = {
@@ -478,7 +485,6 @@ class OpenAICompatibleJudge(JudgeBackend):
             timeout=DEFAULT_TIMEOUT,
         )
 
-    @stamina.retry(on=_is_retryable, attempts=_RETRY_ATTEMPTS, timeout=None)
     def _request_completion(self, comp: Comparison) -> Any:
         has_guided_json = bool(self.extra_body and "guided_json" in self.extra_body)
         using_json_schema = not has_guided_json and self._use_json_schema
@@ -517,9 +523,31 @@ class OpenAICompatibleJudge(JudgeBackend):
 DEFAULT_JUDGE = "Qwen/Qwen3.8-27B"
 
 
+def hash_judge_specs(judge_specs: list[str]) -> list[str]:
+    """Pin potentially sensitive judge specs in an epoch without storing endpoint URLs."""
+    return [hashlib.sha256(spec.encode()).hexdigest() for spec in judge_specs]
+
+
 def default_judge_spec() -> str:
     """Return the active default judge spec (``OCR_BENCH_JUDGE`` or ``DEFAULT_JUDGE``)."""
     return os.environ.get("OCR_BENCH_JUDGE", "").strip() or DEFAULT_JUDGE
+
+
+_ENDPOINT_OR_CREDENTIAL = re.compile(
+    r"https?:/|://|hf_[a-z0-9]{6,}|[?&](?:token|access[-_]?token|api[-_]?key|secret|password|auth)="
+    r"|(?:api[-_]?key|access[-_]?token|authorization)=|bearer\s"
+    r"|(?<=[^\s:/@]):[^\s/:@]+@",
+    re.IGNORECASE,
+)
+
+
+def has_endpoint_or_credentials(text: str) -> bool:
+    """Model labels may be published verbatim, unlike the private endpoint URL."""
+    return _ENDPOINT_OR_CREDENTIAL.search(text) is not None
+
+
+def unsafe_model_label(text: str) -> bool:
+    return "?" in text or "#" in text or has_endpoint_or_credentials(text)
 
 
 def parse_judge_spec(
@@ -548,6 +576,9 @@ def parse_judge_spec(
         if "/v1/:" in spec:
             url_part, model_name = spec.split("/v1/:", 1)
             url_part += "/v1"
+
+        if not model_name.strip() or unsafe_model_label(model_name):
+            raise ValueError("Expected a judge model name without endpoint URLs or credentials.")
 
         # Authenticate only actual HTTPS HF serving hosts, never substring matches
         # in a path, query, or lookalike hostname.
@@ -599,6 +630,8 @@ def parse_judge_spec(
             reasoning_effort=reasoning_effort,
         )
 
+    if unsafe_model_label(spec):
+        raise ValueError("Expected a judge model name without endpoint URLs or credentials.")
     if ":" in spec:
         # provider:model format — colon must come before first slash
         colon_idx = spec.index(":")
@@ -619,70 +652,3 @@ def parse_judge_spec(
         concurrency=concurrency,
         reasoning_effort=reasoning_effort,
     )
-
-
-# ---------------------------------------------------------------------------
-# Jury aggregation
-# ---------------------------------------------------------------------------
-
-
-def aggregate_jury_votes(
-    all_results: list[list[dict[str, str]]],
-    judge_names: list[str],
-) -> list[dict[str, Any]]:
-    """Aggregate votes from multiple judges using strict-majority voting.
-
-    Requires a strict majority of *valid* votes (``> len(votes) / 2``); splits
-    (e.g. A/B with one failed judge) and mere pluralities (e.g. 2-1-1) resolve
-    to ``"tie"``. ``agreement`` is always reported as
-    ``"<verdict_votes>/<total_judges>"`` so failed judges stay visible in the
-    denominator (for example ``"0/3"`` on an A/B split with one failed judge,
-    or ``"1/3"`` when only one of three judges returned a valid verdict).
-
-    Args:
-        all_results: List of result lists, one per judge. Each inner list
-            has one dict per comparison.
-        judge_names: Names of the judges (same order as *all_results*).
-
-    Returns:
-        One dict per comparison with ``winner``, ``reason``, and ``agreement``,
-        or ``{}`` if no judge produced a valid verdict.
-    """
-    if not all_results:
-        return []
-
-    n_judges = len(judge_names)
-    aggregated: list[dict[str, Any]] = []
-
-    # Transpose judge-major results to comparison-major; a judge that
-    # returned a short list pads out with failures.
-    for judge_results in zip_longest(*all_results, fillvalue={}):
-        votes: list[str] = []
-        reasons: list[str] = []
-        for name, result in zip(judge_names, judge_results, strict=True):
-            winner = result.get("winner", "")
-            if winner in VALID_WINNERS:
-                votes.append(winner)
-                reasons.append(f"{name}: {result.get('reason', '')}")
-
-        if not votes:
-            aggregated.append({})
-            continue
-
-        counter = Counter(votes)
-        top_winner, top_count = counter.most_common(1)[0]
-        # Require a strict majority of valid votes (> 50%); splits and mere
-        # pluralities (e.g. 2-1-1) resolve to "tie".
-        verdict = top_winner if top_count > len(votes) / 2 else "tie"
-        verdict_votes = counter.get(verdict, 0)
-        agreement = f"{verdict_votes}/{n_judges}"
-
-        aggregated.append(
-            {
-                "winner": verdict,
-                "reason": "; ".join(reasons),
-                "agreement": agreement,
-            }
-        )
-
-    return aggregated

@@ -1152,16 +1152,16 @@ class TestBuildComparisons:
         assert all(c.text_a == "" and c.auto_result is None for c in comps)
 
     def test_nan_column_in_a_dataset_is_read_as_empty(self):
-        """Column access on an HF Dataset applies the same rule (a float NaN column)."""
-        from datasets import Dataset
+        """Column-backed rows (e.g. from Arrow/Parquet) treat float NaN as empty text."""
+        import pyarrow as pa
 
-        ds = Dataset.from_dict(
+        table = pa.table(
             {
-                "image": [Image.new("RGB", (60, 60)), Image.new("RGB", (60, 60))],
                 "ocr_a": [float("nan"), 2.0],
                 "ocr_b": ["a proper full transcription of page one", "short"],
             }
         )
+        ds = [{**row, "image": Image.new("RGB", (60, 60))} for row in table.to_pylist()]
         comps = build_comparisons(ds, {"ocr_a": "A", "ocr_b": "B"})
         # Row 0: "" against real text is judged (both orders). Row 1: both under min_chars.
         assert [(c.sample_idx, c.text_a, c.swapped) for c in comps] == [

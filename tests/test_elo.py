@@ -4,12 +4,15 @@ import math
 import random
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from ocr_bench.elo import (
     INITIAL_ELO,
     MIN_PAGES_FOR_RANK_RANGE,
     MIN_REPLICATES_FOR_RANK_RANGE,
     ComparisonResult,
+    FailurePolicy,
     Leaderboard,
     OrderBiasDiagnostics,
     _bootstrap_ci,
@@ -19,8 +22,10 @@ from ocr_bench.elo import (
     _percentile_bounds,
     _rank_ranges,
     _swap_reason_ab,
+    build_failure_policy_comparisons,
     compute_elo,
     compute_order_bias_diagnostics,
+    partition_separated_models,
     rankable_together,
     rankings_resolved,
 )
@@ -1121,3 +1126,146 @@ class TestOrderBiasDiagnostics:
         assert win_counts[("b", "a")] == pytest.approx(0.0)
         # Effective win matrix is 1:0 for a, so rankable_together must agree with BT.
         assert rankable_together(["a", "b"], rows) is False
+
+
+_FAILED = st.sampled_from(["missing", "timeout", "error", "sentinel"])
+_VALID = st.sampled_from(["ok", "empty", "truncated"])
+
+
+@given(_VALID, _VALID | _FAILED, _FAILED, st.sampled_from(["A", "B", "tie"]), st.booleans())
+def test_failing_never_improves_win_points(valid, opponent, failure, winner, swapped):
+    before = build_failure_policy_comparisons({0: {"a": valid, "b": opponent}})
+    if opponent in {"ok", "empty", "truncated"}:
+        assert not before
+        before = [ComparisonResult(0, "a", "b", winner, swapped=swapped)]
+    else:
+        assert [row.winner for row in before] == ["A"]
+    after = build_failure_policy_comparisons({0: {"a": failure, "b": opponent}})
+    old, _ = _build_win_matrix(before)
+    new, _ = _build_win_matrix(after)
+    assert new["a", "b"] == 0 <= old["a", "b"]
+    assert new["b", "a"] == (1.0 if opponent in {"ok", "empty", "truncated"} else 0.0)
+
+
+@given(_FAILED, _FAILED, st.sampled_from(["loss", "exclude"]))
+def test_double_failure_zero_weight(a, b, policy):
+    rows = build_failure_policy_comparisons(
+        {0: {"a": a, "b": b}}, FailurePolicy(one_sided_failure=policy)
+    )
+    assert rows == []
+    assert sum(_build_win_matrix(rows)[0].values()) == 0.0
+
+
+def test_failure_policy_missing_keys_exclusions_and_double_loop_gate():
+    statuses = {0: {"a": "ok", "b": "ok"}, 1: {"b": "timeout", "a": "ok"}, 2: {"b": "ok"}}
+    assert (
+        build_failure_policy_comparisons(statuses, FailurePolicy(one_sided_failure="exclude")) == []
+    )
+    rows = build_failure_policy_comparisons(statuses, loops={(0, "b"), (1, "b"), (1, "a")})
+    assert [(r.sample_idx, r.winner, r.agreement) for r in rows] == [(2, "B", "auto")]
+    assert not build_failure_policy_comparisons({0: statuses[0]}, loops={(0, "a"), (0, "b")})
+    with pytest.raises(ValueError):
+        FailurePolicy(min_coverage=-1)
+    with pytest.raises(ValueError):
+        FailurePolicy(double_failure="tie")
+
+
+def test_partition_separated_models_preserves_ten_zero_and_rankable_peers():
+    rows = [ComparisonResult(i, "b", "top", "A", swapped=True) for i in range(10)]
+    rows.extend([ComparisonResult(0, "a", "b", "tie"), ComparisonResult(1, "a", "bottom", "A")])
+    part = partition_separated_models(["top", "a", "b", "bottom"], rows)
+    assert part.separated_top == ["top"] and part.separated_bottom == ["bottom"]
+    assert part.observed_records["top"] == {"wins": 10, "losses": 0, "ties": 0}
+    assert part.observed_records["b"] == {"wins": 0, "losses": 10, "ties": 1}
+    assert part.rankable_models == ["a", "b"]
+    assert rankable_together(part.rankable_models, rows)
+    assert partition_separated_models(["unseen"], []).rankable_models == ["unseen"]
+
+
+@given(
+    st.lists(
+        st.tuples(
+            st.integers(0, 5),
+            st.sampled_from(["ab", "ac", "bc", "ca"]),
+            st.sampled_from(["A", "B", "tie"]),
+            st.booleans(),
+            st.sampled_from(["A", "B", ""]),
+        ),
+        max_size=50,
+    )
+)
+def test_separated_filter_preserves_remaining_weights(votes):
+    rows = [
+        ComparisonResult(i, pair[0], pair[1], win, swapped=swap, shown_first=order)
+        for i, pair, win, swap, order in sorted(votes)
+    ]
+    rows.extend([ComparisonResult(10, "top", "a", "A"), ComparisonResult(10, "bottom", "b", "B")])
+    part = partition_separated_models(["top", "a", "b", "c", "bottom"], rows)
+    assert "top" in part.separated_top and "bottom" in part.separated_bottom
+    remaining = set(part.rankable_models)
+    subset = [r for r in rows if {r.model_a, r.model_b} <= remaining]
+    all_wins, _ = _build_win_matrix(rows)
+    assert _build_win_matrix(subset)[0] == {
+        k: v for k, v in all_wins.items() if set(k) <= remaining
+    }
+
+
+def test_document_bootstrap_preserves_each_page_and_draw_multiplicity():
+    rows = [ComparisonResult(i, "a", "b", "A" if i < 3 else "B") for i in range(4)]
+    models = ["a", "b"]
+    mapping = {0: "book", 1: "book", 2: "book", 3: "leaf"}
+    clustered = _bootstrap_replicates(rows, models, n_bootstrap=100, doc_ids=mapping)
+    # Draws are book+book (6 wins), book+leaf (3:1), or leaf+leaf (2 losses).
+    expected = []
+    for outcome in ("AAAAAA", "AAAB", "BB"):
+        draw = [ComparisonResult(i, "a", "b", win) for i, win in enumerate(outcome)]
+        expected.append(compute_elo(draw, models, n_bootstrap=0).elo["a"])
+    assert sorted({draw["a"] for draw in clustered}) == pytest.approx(sorted(expected))
+    board = compute_elo(rows, models, 100, doc_ids=mapping)
+    page_board = compute_elo(rows, models, 100)
+    assert board.elo == page_board.elo and board.pages_by_model == {"a": 4, "b": 4}
+    assert board.elo_ci != page_board.elo_ci
+    assert board.elo_ci["a"] == pytest.approx((min(expected), max(expected)))
+    with pytest.raises(ValueError, match="sample_idx 1"):
+        compute_elo(rows, models, 1, doc_ids={0: "book"})
+
+
+def test_document_bootstrap_resolution_and_ranges_count_documents_not_pages():
+    rows = [ComparisonResult(i, "a", "b", "A") for i in range(20)]
+    one_doc = compute_elo(rows, ["a", "b"], 100, doc_ids=dict.fromkeys(range(20), "book"))
+    assert one_doc.pages_by_model == {"a": 20, "b": 20}
+    assert one_doc.elo_ci["a"][0] > one_doc.elo_ci["b"][1]
+    assert not one_doc.has_enough_pages_to_resolve("a")
+    assert not rankings_resolved(one_doc) and one_doc.rank_range == {}
+    many_docs = compute_elo(rows, ["a", "b"], 100, doc_ids={i: str(i) for i in range(20)})
+    assert rankings_resolved(many_docs) and many_docs.rank_range == {"a": (1, 1), "b": (2, 2)}
+
+
+def test_document_bootstrap_per_model_counts_gate_only_thin_models():
+    rows = [ComparisonResult(i, "a", "b", "A") for i in range(40)]
+    rows.extend(ComparisonResult(i, "b", "rare", "A") for i in range(20))
+    docs = {i: "book" if i < 20 else str(i) for i in range(40)}
+    board = compute_elo(rows, ["a", "b", "rare"], 100, doc_ids=docs)
+    assert board.pages_by_model == {"a": 40, "b": 40, "rare": 20}
+    assert board.has_enough_pages_to_resolve("a") and not board.has_enough_pages_to_resolve("rare")
+    assert board.rank_range["rare"] == (1, 3) and not rankings_resolved(board)
+
+
+def test_partition_separated_models_uses_only_effective_page_pair_votes():
+    rows = [
+        ComparisonResult(0, "a", "b", "tie", agreement="auto"),
+        ComparisonResult(0, "b", "a", "A"),  # legacy vote without order
+        ComparisonResult(0, "a", "b", "A", shown_first="A"),
+        ComparisonResult(0, "b", "a", "A", shown_first="A", swapped=True),
+        ComparisonResult(1, "b", "a", "B"),  # no judged order on this page
+        ComparisonResult(0, "a", "c", "A", agreement="auto"),  # different pair
+    ]
+    wins, _ = _build_win_matrix(rows)
+    assert wins["a", "b"] == 2 and wins["b", "a"] == 0
+    part = partition_separated_models(["a", "b", "c"], iter(rows))
+    assert part.separated_top == ["a"] and part.separated_bottom == ["b", "c"]
+    assert part.observed_records == {
+        "a": {"wins": 4, "losses": 0, "ties": 0},
+        "b": {"wins": 0, "losses": 3, "ties": 0},
+        "c": {"wins": 0, "losses": 1, "ties": 0},
+    }

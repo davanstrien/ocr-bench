@@ -1,8 +1,8 @@
 """Property-based tests (Hypothesis) for the pure judge/scoring functions.
 
 These target the boundary where LLM judge output enters the pipeline —
-arbitrary text and JSON must never crash the parser or the vote
-aggregator — plus algebraic invariants of the swap and ELO logic.
+arbitrary text and JSON must never crash the parser — plus algebraic
+invariants of the swap and ELO logic.
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ import math
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from ocr_bench.backends import aggregate_jury_votes
 from ocr_bench.elo import ComparisonResult, _unswap_winner, compute_elo
 from ocr_bench.judge import parse_judge_output
 
@@ -70,58 +69,6 @@ class TestUnswapProperties:
     @given(st.booleans())
     def test_tie_is_swap_invariant(self, swapped):
         assert _unswap_winner("tie", swapped) == "tie"
-
-
-# ---------------------------------------------------------------------------
-# aggregate_jury_votes
-# ---------------------------------------------------------------------------
-
-vote_result = st.one_of(
-    st.just({}),  # failed judge call
-    st.fixed_dictionaries({"winner": st.sampled_from(WINNERS), "reason": st.text(max_size=20)}),
-)
-
-
-@st.composite
-def jury_results(draw):
-    n_judges = draw(st.integers(min_value=1, max_value=5))
-    n_comps = draw(st.integers(min_value=0, max_value=6))
-    results = [[draw(vote_result) for _ in range(n_comps)] for _ in range(n_judges)]
-    names = [f"judge-{i}" for i in range(n_judges)]
-    return results, names
-
-
-class TestAggregateJuryProperties:
-    @given(jury_results())
-    def test_output_shape_and_verdict_validity(self, args):
-        results, names = args
-        agg = aggregate_jury_votes(results, names)
-        assert len(agg) == len(results[0])
-        for out in agg:
-            if not out:
-                continue
-            assert out["winner"] in WINNERS
-            num, den = (int(p) for p in out["agreement"].split("/"))
-            assert 0 <= num <= den == len(names)
-
-    @given(jury_results())
-    def test_judge_order_does_not_matter(self, args):
-        """The verdict must be independent of jury listing order."""
-        results, names = args
-        forward = aggregate_jury_votes(results, names)
-        backward = aggregate_jury_votes(list(reversed(results)), list(reversed(names)))
-        assert [o.get("winner") for o in forward] == [o.get("winner") for o in backward]
-        assert [o.get("agreement") for o in forward] == [o.get("agreement") for o in backward]
-
-    @given(jury_results())
-    def test_unanimous_votes_win(self, args):
-        """If every valid vote agrees, that vote is the verdict."""
-        results, names = args
-        agg = aggregate_jury_votes(results, names)
-        for i, out in enumerate(agg):
-            votes = {r[i]["winner"] for r in results if i < len(r) and r[i]}
-            if len(votes) == 1:
-                assert out["winner"] == votes.pop()
 
 
 # ---------------------------------------------------------------------------
