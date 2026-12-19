@@ -133,10 +133,12 @@ def fake_bucket():
     api = create_autospec(HfApi, instance=True)
     api.bucket_info.return_value = SimpleNamespace(private=True)
 
-    def add(bucket_id, *, add):
+    def add(bucket_id, *, add=None, delete=None):
         assert bucket_id == "ns/demo"
-        for data, key in add:
+        for data, key in add or ():
             files[key] = data
+        for key in delete or ():
+            files.pop(key, None)
 
     def download(bucket_id, items, *, raise_on_missing_files):
         assert bucket_id == "ns/demo" and raise_on_missing_files
@@ -866,13 +868,34 @@ def test_help_workflow_exit_legend_and_examples(capsys):
 def test_orphaned_output_is_not_silently_overwritten(workspace, tmp_path, capsys):
     workspace.add_output("a", table(OUTPUT), model_name="a")
     (tmp_path / "outputs/a/manifest.json").unlink()
-    assert "manifest.json" in run_cli(capsys, "doctor", tmp_path, code=2)["message"]
-    with pytest.raises(WorkspaceError, match="Incomplete"):
-        workspace.add_output("a", table(OUTPUT), model_name="a")
-    (tmp_path / "outputs/a/outputs.parquet").unlink()
+    err = run_cli(capsys, "doctor", tmp_path, code=2)
+    assert "manifest.json" in err["message"]
+    assert "Re-run add-output" in err["hint"]
+    # Mismatched content on an orphan must still refuse (never silently overwrite).
+    with pytest.raises(WorkspaceError, match="different outputs.parquet"):
+        workspace.add_output("a", table(dict(OUTPUT, raw_text="Changed text")), model_name="a")
+    # Exact matching content safely recovers the missing manifest.json and unbricks the workspace.
+    warnings: list[str] = []
+    recovered = workspace.add_output("a", table(OUTPUT), model_name="a", messages=warnings)
+    assert recovered["output_run_id"] == "a"
+    assert any("Recovered interrupted output run" in msg for msg in warnings)
+    assert run_cli(capsys, "doctor", tmp_path)["workspace"]["outputs"][0]["output_run_id"] == "a"
+    # Missing outputs.parquet remains an unrecoverable conflict.
     workspace.add_output("b", table(OUTPUT), model_name="b")
     (tmp_path / "outputs/b/outputs.parquet").unlink()
     assert "outputs.parquet" in run_cli(capsys, "doctor", tmp_path, code=2)["message"]
+    with pytest.raises(WorkspaceError, match="Incomplete"):
+        workspace.add_output("b", table(OUTPUT), model_name="b")
+
+
+def test_probe_writable_local_and_bucket(tmp_path):
+    local = open_store(tmp_path / "ws")
+    local.probe_writable("judgments/e1/j/runs")
+    assert list((tmp_path / "ws/judgments/e1/j/runs").iterdir()) == []
+    api, files = fake_bucket()
+    bucket = open_store("hf://buckets/ns/demo/work", api=api)
+    bucket.probe_writable("judgments/e1/j/runs")
+    assert not files
 
 
 def test_jsonl_duplicate_keys_missing_remap_and_parquet(workspace, tmp_path, capsys):

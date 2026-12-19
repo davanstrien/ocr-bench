@@ -43,7 +43,7 @@ Do not push a tag by hand. The workflow creates it. A push to `main` that change
    uv run ruff format --check src/ tests/
    uvx rumdl@0.3.2 check .
    uv run ty check src/
-   uv run --extra viewer pytest tests/ -x -q
+   uv run pytest tests/ -x -q
    ```
 
 5. **Commit, push and open a PR** against `main`:
@@ -102,7 +102,6 @@ Go to **Settings > Branches > Add rule** for `main`:
 
 - **Lockfile out of sync**: CI uses `--locked` and checks that `uv.lock` resolves from `https://pypi.org/simple` only with no `exclude-newer` setting, so always run `uv lock --no-config` after changing `pyproject.toml`
 - **Missing dev tool in CI**: Dev dependencies (ruff, pytest) must be in `[dependency-groups] dev`
-- **test_web.py fails in CI**: Needs `--extra viewer` since FastAPI is optional
 
 ## Versioning
 

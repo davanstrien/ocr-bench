@@ -163,6 +163,19 @@ def _completed_keys(epoch: Row, votes: list[Row]) -> set[_VoteKey]:
     return completed
 
 
+@dataclass(frozen=True)
+class EpochCompleteness:
+    total_scheduled: int
+    completed_scheduled: int
+    remaining_scheduled: int
+    auto_ties_remaining: int
+    is_native: bool
+
+    @property
+    def is_complete(self) -> bool:
+        return self.remaining_scheduled == 0 and self.auto_ties_remaining == 0
+
+
 def _schedule_votes(
     inputs: JudgeInputs,
     epoch: Row,
@@ -197,7 +210,7 @@ def _schedule_votes(
                 continue
             if texts[a] == texts[b]:
                 key = _VoteKey(pid, a, b, "", "")
-                if key not in completed and max_comparisons != 0:
+                if key not in completed:
                     ties.append(key)
                 completed.discard(key)
                 continue
@@ -217,10 +230,19 @@ def _schedule_votes(
     return calls, ties, total, remaining, excluded
 
 
-def validate_epoch_votes(inputs: JudgeInputs, epoch: Row, votes: list[Row]) -> None:
-    """Replay the pinned schedule without retaining any outstanding work."""
-    if votes:
-        _schedule_votes(inputs, epoch, _completed_keys(epoch, votes), max_comparisons=0)
+def validate_epoch_votes(inputs: JudgeInputs, epoch: Row, votes: list[Row]) -> EpochCompleteness:
+    """Replay the pinned schedule and return exact epoch completeness metrics."""
+    _, ties, total, remaining, _ = _schedule_votes(
+        inputs, epoch, _completed_keys(epoch, votes), max_comparisons=0
+    )
+    is_native = all(field in epoch for field in ("seed", "split", "normalize"))
+    return EpochCompleteness(
+        total_scheduled=total,
+        completed_scheduled=total - remaining,
+        remaining_scheduled=remaining,
+        auto_ties_remaining=len(ties),
+        is_native=is_native,
+    )
 
 
 def _with_models(argv: list[str], specs: Sequence[str]) -> str:
@@ -284,8 +306,10 @@ def _run_command(
     for key_name, val in limits.items():
         if val is not None:
             argv.extend(["--" + key_name.replace("_", "-"), str(val)])
-    return _with_models(
-        [*argv, "--min-coverage", str(failure_policy.min_coverage), "--json"], specs
+    if limits.get("max_comparisons") is None:
+        argv.append("--unlimited")
+    return (
+        _with_models([*argv, "--min-coverage", str(failure_policy.min_coverage)], specs) + " --json"
     )
 
 
@@ -320,14 +344,14 @@ def _prepare(
         pages = select_pages(workspace, split, "judge")
     except WorkspaceError as exc:
         if splits := exc.details.get("splits"):
-            argv = ["ocr-bench", "judge", workspace.store.location, "--split", splits[0], "--json"]
+            argv = ["ocr-bench", "judge", workspace.store.location, "--split", splits[0]]
             if dry_run:
                 argv.append("--dry-run")
             if max_comparisons is not None:
                 argv.extend(["--max-comparisons", str(max_comparisons)])
             if runs:
                 argv.extend(["--runs", *runs])
-            exc.remediation_command = _with_models(argv, specs)
+            exc.remediation_command = _with_models(argv, specs) + " --json"
         raise
     split = next(iter(pages.values()))["split"]
     exists = workspace.has_epoch(epoch_id, judge_slug)
@@ -360,6 +384,16 @@ def _prepare(
             raise epoch_mismatch("output_digests") from exc
         raise
     selected = sorted(inputs.models)
+    overall_health = {
+        r: output_health(pages, list(pages), sample, failure_policy.min_coverage)
+        for r, sample in inputs.outputs.items()
+    }
+    eligible_runs = sorted(r for r, row in overall_health.items() if row["status"] == "ranked")
+    ineligible_runs = {
+        r: {"status": row["status"], "coverage": row["coverage"]}
+        for r, row in overall_health.items()
+        if row["status"] != "ranked"
+    }
     if not specs or any(not spec.strip() for spec in specs):
         raise WorkspaceError("Supply at least one nonempty --model.")
     backends = {}
@@ -431,6 +465,9 @@ def _prepare(
         judge_slug=judge_slug,
         judge_models=list(backends),
         runs=selected,
+        eligible_runs=eligible_runs,
+        ineligible_runs=ineligible_runs,
+        eligible_for_ranking=len(eligible_runs) >= 2,
         **sample_size(pages, pages),
         total_possible_calls=total,
         already_completed_votes=already,
@@ -447,6 +484,16 @@ def _prepare(
         run_command=command,
         resume_command=command if remaining > len(calls) else None,
     )
+    if not dry_run and len(eligible_runs) < 2:
+        raise WorkspaceError(
+            f"judge requires at least 2 runs meeting minimum coverage "
+            f"({failure_policy.min_coverage:.0%}); found {len(eligible_runs)}.",
+            hint="Check coverage before judging, add runs, or adjust --min-coverage.",
+            remediation_command=shlex.join(
+                ["ocr-bench", "audit", workspace.store.location, "--split", split, "--json"]
+            ),
+            details=plan,
+        )
     return _Schedule(
         plan,
         inputs,
@@ -631,6 +678,8 @@ def run_workspace_judge(workspace: Workspace, **options: Any) -> Row:
     job = _prepare(workspace, dry_run=False, **options)
     plan = job.plan
     epoch_id, slug = plan["epoch_id"], plan["judge_slug"]
+    if job.calls or job.ties:
+        workspace.probe_epoch_writable(epoch_id, slug)
     if not job.exists:
         workspace.write_epoch(epoch_id, slug, job.epoch, runs=plan["runs"])
     failures = _execute(workspace, job)

@@ -15,7 +15,7 @@ current behaviour.
 - Added document-disjoint snapshots, immutable output manifests, split and slice selection, and independent `gt`, `rules` and `judge` lanes with coverage reporting and document-level bootstrap intervals.
 - Added judge preflight, per-invocation call budgets, pinned epochs and append-only vote shards. Resume compatible work without repeating completed votes. Report one-sided failures and separated candidates explicitly.
 - `share` now previews and publishes allowlisted scores-only boards with a salted page-manifest commitment. Destination checks protect visibility, board identity, existing files and concurrent changes.
-- Added `inspect`, `schema`, `doctor`, global `--json`, actionable next steps and exit codes 0/1/2/3. See [AGENTS.md](AGENTS.md) and the [private evaluation guide](docs/private-eval.md).
+- Added `inspect`, `schema`, `doctor`, auto-detected agent mode (`--format human|agent|json|quiet` and `--json`), plain untruncated tables without `rich`, executable spend/publish consent (`--max-comparisons`/`--unlimited`, `--confirm-plan`), `page_id` in `audit --screen` findings, actionable next steps and exit codes 0/1/2/3. See [AGENTS.md](AGENTS.md) and the [private evaluation guide](docs/private-eval.md).
 - Added Lean 4 proofs and Hypothesis parity checks for workspace, scoring and privacy invariants.
 
 ## [0.0.10] - 2026-12-17

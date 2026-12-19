@@ -62,6 +62,7 @@ class WorkspaceStore(Protocol):
     def write_bytes(self, path: str, data: bytes) -> None: ...
     def write_bytes_exclusive(self, path: str, data: bytes) -> None: ...
     def list_files(self, prefix: str) -> list[str]: ...
+    def probe_writable(self, prefix: str) -> None: ...
 
 
 def _safe_relpath(path: str) -> str:
@@ -169,6 +170,13 @@ class LocalWorkspaceStore:
                         files.append(path.relative_to(self.root).as_posix())
         return sorted(files)
 
+    def probe_writable(self, prefix: str) -> None:
+        target = self._path(prefix)
+        target.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=target, prefix=".ocr-bench-write-probe-", delete=True) as tmp:
+            tmp.write(b"probe")
+            tmp.flush()
+
 
 class BucketWorkspaceStore:
     def __init__(
@@ -262,6 +270,15 @@ class BucketWorkspaceStore:
         if self.exists(path):
             raise WorkspaceError(f"Immutable workspace file already exists: {path}")
         self.write_bytes(path, data)
+
+    def probe_writable(self, prefix: str) -> None:
+        probe = f"{prefix.rstrip('/')}/.ocr-bench-write-probe-{secrets.token_hex(8)}"
+        key = self._key(probe)
+        self.api.batch_bucket_files(self.bucket_id, add=[(b"probe", key)])
+        try:
+            self.api.batch_bucket_files(self.bucket_id, delete=[key])
+        except Exception:
+            pass
 
 
 def open_store(uri_or_path: str | Path, *, api: HfApi | None = None) -> WorkspaceStore:
@@ -1119,7 +1136,8 @@ class Workspace:
             )
         ):
             outputs = _output_table(outputs, mapping, messages)
-        outputs = _validate_table("outputs", outputs, page_ids=self._page_ids())
+        page_ids = self._page_ids()
+        outputs = _validate_table("outputs", outputs, page_ids=page_ids)
         manifest = {
             "snapshot_id": self.snapshot_id,
             "output_run_id": run_id,
@@ -1147,6 +1165,40 @@ class Workspace:
                 "--model-name <model-name> --input <path>",
                 details={"output_run_id": run_id},
             )
+            if self.store.exists(parquet_path) and not self.store.exists(path):
+                # Safely complete an interrupted import only when the stored Parquet matches
+                # the exact validated content hash of the retried input.
+                try:
+                    existing_table = _validate_table(
+                        "outputs", self._read_table(parquet_path), page_ids=page_ids
+                    )
+                except (HfHubHTTPError, PrivacyError):
+                    raise
+                except (WorkspaceError, OSError) as exc:
+                    raise WorkspaceError(
+                        f"Incomplete output run {run_id!r} has unreadable or invalid "
+                        "outputs.parquet.",
+                        hint=f"Remove incomplete outputs/{run_id}/ before retrying, or choose "
+                        "a new --run-id.",
+                        remediation_command=conflict.remediation_command,
+                        details={"output_run_id": run_id},
+                    ) from exc
+                if _output_summary(existing_table)["content_sha256"] != manifest["content_sha256"]:
+                    raise WorkspaceError(
+                        f"Incomplete output run {run_id!r} has different outputs.parquet content. "
+                        "Refusing to overwrite mismatched data.",
+                        hint="Retry with the exact original input to finish the interrupted "
+                        f"import, or remove outputs/{run_id}/ and choose a new --run-id.",
+                        remediation_command=conflict.remediation_command,
+                        details={"output_run_id": run_id},
+                    )
+                self.store.write_bytes_exclusive(path, data)
+                _warn(
+                    f"Recovered interrupted output run '{self.redact(run_id)}' with identical "
+                    "content_sha256; wrote missing manifest.json.",
+                    messages,
+                )
+                return manifest
             try:
                 existing = self.read_output_manifest(run_id)
             except (HfHubHTTPError, PrivacyError):
@@ -1189,6 +1241,11 @@ class Workspace:
     @_redact_errors
     def has_epoch(self, epoch_id: str, judge_slug: str) -> bool:
         return self.store.exists(f"{_epoch_dir(epoch_id, judge_slug)}/epoch.json")
+
+    @_redact_errors
+    def probe_epoch_writable(self, epoch_id: str, judge_slug: str) -> None:
+        """Verify checkpoint shard storage is writable before spending paid judge calls."""
+        self.store.probe_writable(f"{_epoch_dir(epoch_id, judge_slug)}/runs")
 
     @_redact_errors
     def write_epoch(
@@ -1303,8 +1360,16 @@ class Workspace:
             run = parts[1]
             for name in ("manifest.json", "outputs.parquet"):
                 if f"outputs/{run}/{name}" not in files:
+                    hint = (
+                        f"Re-run add-output --run-id {run} with the original input to complete "
+                        f"the interrupted import, or remove incomplete outputs/{run}/."
+                        if name == "manifest.json"
+                        else f"Remove incomplete outputs/{run}/ and re-import under a new --run-id."
+                    )
                     raise WorkspaceNotFoundError(
-                        f"Incomplete output_run_id {run!r}: missing {name}."
+                        f"Incomplete output_run_id {run!r}: missing {name}.",
+                        hint=hint,
+                        details={"output_run_id": run, "missing": name},
                     )
             if parts[2] == "manifest.json":
                 yield self.read_output_manifest(run)
@@ -1319,6 +1384,24 @@ class Workspace:
                     raise _invalid("votes", f"Invalid epoch path {path!r}")
                 epochs.append(self.read_epoch(parts[1], parts[2]))
         return epochs
+
+    @_redact_errors
+    def has_gt_for_split(self, split: str) -> bool:
+        """Return True if at least one page in ``split`` has ground truth."""
+        if not self.store.exists("gt/gt.parquet"):
+            return False
+        pages = self.read_pages()
+        gt = self._read_layer("gt", _GT, pages)
+        if gt is None or len(gt) == 0:
+            return False
+        split_ids = {
+            pid
+            for pid, sp in zip(
+                _to_pylist(pages["page_id"]), _to_pylist(pages["split"]), strict=True
+            )
+            if sp == split
+        }
+        return any(pid in split_ids for pid in _to_pylist(gt["page_id"]))
 
     @_redact_errors
     def inspect(self) -> Row:
@@ -1337,13 +1420,24 @@ class Workspace:
             "active_epoch_id",
             "created_at",
         )
+        split_counts = dict(Counter(_to_pylist(pages["split"])))
+        gt_counts_by_split: dict[str, int] = {split: 0 for split in sorted(split_counts)}
+        if gt is not None:
+            page_splits = dict(
+                zip(_to_pylist(pages["page_id"]), _to_pylist(pages["split"]), strict=True)
+            )
+            for pid in _to_pylist(gt["page_id"]):
+                split = page_splits.get(pid)
+                if split is not None:
+                    gt_counts_by_split[split] = gt_counts_by_split.get(split, 0) + 1
         report = {
             **{name: self._config[name] for name in public},
             "has_commitment_salt": True,
             "n_pages": len(pages),
             "n_documents": len(set(_to_pylist(pages["document_id"]))),
-            "split_counts": dict(Counter(_to_pylist(pages["split"]))),
+            "split_counts": split_counts,
             "gt_rows": len(gt) if gt is not None else None,
+            "gt_counts_by_split": gt_counts_by_split,
             "rules_rows": len(rules) if rules is not None else None,
             "outputs": outputs,
             "epochs": epochs,

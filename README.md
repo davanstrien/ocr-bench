@@ -68,17 +68,19 @@ For remote storage, set `HF_TOKEN` securely and use `W=hf://buckets/your-namespa
 
 A real `judge` invocation sends **page images and OCR text** to the selected backend. The default is `Qwen/Qwen3.8-27B` routed through HF Inference Providers. Use `--model` or `OCR_BENCH_JUDGE` to choose a suitable provider or OpenAI-compatible endpoint. Repeat `--model` for a jury. Review the `--dry-run --json` disclosure and budget before approving calls.
 
-By default, non-identical eligible pairs are shown in both orders. `--max-comparisons` limits scheduled calls **per invocation**; retries may add requests. Votes are checkpointed in immutable shards. Resume only with the original inputs and settings, or choose a fresh `--epoch-id`. Exit 3 indicates incomplete work, not permission to spend more.
+By default, non-identical eligible pairs are shown in both orders. Live `judge` runs require an explicit budget (`--max-comparisons N` per invocation, or `--unlimited`; retries may add requests). Votes are checkpointed in immutable shards after probing shard writability. Resume only with the original inputs and settings, or choose a fresh `--epoch-id`. Exit 3 indicates incomplete work, not permission to spend more.
 
 ### Share scores, not pages
 
-`share` builds separate overall and slice tables for the requested `--lanes gt rules judge`. A judge board reads stored votes; select the intended epoch with `--epoch-id` and `--judge-slug`. The board carries a salted commitment to the page manifest, not its unsalted snapshot ID or salt. Review the generated files: model names and IDs, split, slice labels, rule categories and some settings are public fields. Automated checks cannot decide whether those labels are sensitive.
+`share` builds separate overall and slice tables for the requested `--lanes gt rules judge`. A judge board reads stored votes from a complete epoch by default (pass `--allow-incomplete-judge` only for intentionally partial epochs); select the intended epoch with `--epoch-id` and `--judge-slug`. The board carries a salted commitment to the page manifest, not its unsalted snapshot ID or salt. Review the generated files: model names and IDs, split, slice labels, rule categories and some settings are public fields. Automated checks cannot decide whether those labels are sensitive.
 
-Omitting `--dry-run` writes to a separate Hub dataset repository. New boards are private unless `--public` is explicit. Existing visibility is preserved, and updating an existing public board also requires `--public`.
+Preview first with `--dry-run`, which writes only into a fresh directory or an existing preview for the same board and prints `plan_sha256`. Publishing requires `--confirm-plan <plan_sha256>` matching the reviewed preview; any workspace drift fails closed until you preview again. New boards are private unless `--public` is explicit. Existing visibility is preserved, and updating an existing public board also requires `--public`.
 
 ## Automate and contribute
 
-Use `ocr-bench --help` or `ocr-bench <command> --help` for examples. Put `--json` before or after the command for one stdout object with actionable next steps or a structured error. Exit codes: **0** success, **1** validation or gate refusal, **2** usage or runtime error, **3** partial judge result.
+`ocr-bench` v0.1 is **CLI-first**: the stable contract is the CLI, exit codes, JSON envelope and schemas (internal Python modules are not a frozen library API).
+
+Use `ocr-bench --help` or `ocr-bench <command> --help` for examples. Output switches automatically between plain full-width tables for humans and the single JSON envelope when an agent environment (`AI_AGENT`, `CLAUDECODE`, `CODEX_SANDBOX`, `PI_SESSION_ID`, etc.) is detected; override anytime with `--format human|agent|json|quiet` or `--json`. Data goes to stdout, warnings and hints go to stderr. Exit codes: **0** success, **1** validation or gate refusal, **2** usage or runtime error, **3** partial judge result.
 
 - [Private evaluation guide](docs/private-eval.md): input contracts, costs, interpretation and publishing.
 - [Agent skill](skills/ocr-bench-private-eval/SKILL.md): approval points for a private evaluation.

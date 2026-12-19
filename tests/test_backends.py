@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
-import requests
 import stamina
+from openai import APIConnectionError, APITimeoutError
 from structlog.testing import capture_logs
 
 from ocr_bench.backends import (
@@ -122,8 +123,9 @@ class TestIsRetryable:
         assert _is_retryable(_ResponseError(403)) is False
 
     def test_connection_error_is_retried(self):
-        assert _is_retryable(requests.exceptions.ConnectionError("boom")) is True
-        assert _is_retryable(requests.exceptions.Timeout("slow")) is True
+        request = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+        assert _is_retryable(APIConnectionError(request=request)) is True
+        assert _is_retryable(APITimeoutError(request=request)) is True
 
     def test_httpx_transport_error_is_retried(self):
         # InferenceClient raises httpx errors; a provider disconnect mid-run

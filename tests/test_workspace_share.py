@@ -638,3 +638,132 @@ def test_private_rolling_window_after_casefold_expansion(tmp_path):
     ws = _hybrid(tmp_path, reason=reason)
     with pytest.raises(PrivacyError, match="judge reason"):
         _plan(ws, alias=reason.casefold()[:32])
+
+
+def test_write_share_dry_run_refuses_foreign_files_and_preserves_readme(tmp_path):
+    ws = _hybrid(tmp_path / "work")
+    plan = _plan(ws, lanes=["gt"])
+    # Existing directory with a foreign README.md must be refused without overwriting.
+    foreign_dir = tmp_path / "repo"
+    foreign_dir.mkdir()
+    (foreign_dir / "README.md").write_text("# My project\n")
+    with pytest.raises(WorkspaceError, match="not a complete|not created"):
+        write_share_dry_run(plan, foreign_dir)
+    assert (foreign_dir / "README.md").read_text() == "# My project\n"
+
+    # Existing directory with an unrelated file alongside a preview must be refused.
+    preview_dir = tmp_path / "preview"
+    write_share_dry_run(_plan(ws, lanes=["gt", "rules"]), preview_dir)
+    assert (preview_dir / "rules_overall.jsonl").is_file()
+    (preview_dir / "notes.txt").write_text("keep me")
+    with pytest.raises(WorkspaceError, match="unrelated files"):
+        write_share_dry_run(plan, preview_dir)
+    assert (preview_dir / "notes.txt").read_text() == "keep me"
+    (preview_dir / "notes.txt").unlink()
+
+    # Refreshing an owned preview for the same board removes stale lane files cleanly.
+    write_share_dry_run(plan, preview_dir)
+    assert (preview_dir / "gt_overall.jsonl").is_file()
+    assert not (preview_dir / "rules_overall.jsonl").exists()
+
+    # Another board or alias is refused unless --replace is set for the same board.
+    other_alias = _plan(ws, lanes=["gt"], alias="other-alias")
+    with pytest.raises(WorkspaceError, match="alias"):
+        write_share_dry_run(other_alias, preview_dir)
+    write_share_dry_run(other_alias, preview_dir, replace=True)
+    other_repo = _plan(ws, lanes=["gt"], board_repo="me/other-board", alias="other-alias")
+    with pytest.raises(WorkspaceError, match="belonging to board"):
+        write_share_dry_run(other_repo, preview_dir, replace=True)
+
+
+def test_share_confirm_plan_binds_push_to_reviewed_preview(tmp_path):
+    ws = _hybrid(tmp_path / "work")
+    # Publishing without --confirm-plan fails fast before any Hub call.
+    no_confirm = invoke(
+        "share",
+        tmp_path / "work",
+        REPO,
+        "--alias",
+        ALIAS,
+        "--lanes",
+        "gt",
+        code=2,
+    )
+    assert "--confirm-plan" in no_confirm["error"]["message"]
+    assert "--dry-run" in no_confirm["error"]["remediation_command"]
+
+    # Dry run produces a deterministic plan_sha256 embedded in next_steps.
+    preview_dir = tmp_path / "preview"
+    dry = invoke(
+        "share",
+        tmp_path / "work",
+        REPO,
+        "--alias",
+        ALIAS,
+        "--lanes",
+        "gt",
+        "--dry-run",
+        "--output-dir",
+        preview_dir,
+    )
+    digest = dry["data"]["plan_sha256"]
+    assert len(digest) == 64
+    assert f"--confirm-plan {digest}" in dry["next_steps"][0]["command"]
+
+    # Matching digest validates cleanly in push_workspace_share; drift fails closed.
+    plan1 = _plan(ws, lanes=["gt"])
+    plan2 = _plan(ws, lanes=["gt"])
+    assert plan1.plan_sha256 == plan2.plan_sha256
+    api = RecordingApi()
+    with pytest.raises(WorkspaceError, match="changed since preview"):
+        push_workspace_share(plan2, expected_plan_sha256="0" * 64, api=api)
+    assert api.calls == []
+    # Adding a new output run changes the plan digest and fails push against the old digest.
+    ws.add_output(
+        "c", table(dict(OUTPUT, page_id=PAGE_ID, raw_text="Third model text")), model_name="Third"
+    )
+    drifted = _plan(ws, lanes=["gt"])
+    assert drifted.plan_sha256 != plan1.plan_sha256
+    with pytest.raises(WorkspaceError, match="changed since preview"):
+        push_workspace_share(drifted, expected_plan_sha256=plan1.plan_sha256, api=api)
+    assert api.calls == []
+    # Matching digest succeeds.
+    assert push_workspace_share(drifted, expected_plan_sha256=drifted.plan_sha256, api=api).created
+
+
+def test_share_blocks_incomplete_native_epoch_and_empty_votes(tmp_path, monkeypatch):
+    from ocr_bench.backends import JudgeBackend
+    from ocr_bench.workspace_judge import run_workspace_judge
+    from tests.test_workspace_judge import _images
+
+    ws = _images(tmp_path)
+
+    monkeypatch.setattr(
+        JudgeBackend,
+        "judge",
+        lambda self, comps: [dict(winner="A", reason="clear", finish_reason="stop") for _ in comps],
+    )
+    partial = run_workspace_judge(
+        ws, epoch_id="e1", judge_slug="j", max_comparisons=1, n_bootstrap=0
+    )
+    assert partial["status"] == "partial"
+    # Incomplete native epoch refused by default.
+    with pytest.raises(WorkspaceError, match="incomplete"):
+        _plan(ws, lanes=["judge"], epoch_id="e1", judge_slug="j")
+    # Explicit opt-in allows sharing a partial epoch.
+    allowed = _plan(ws, lanes=["judge"], epoch_id="e1", judge_slug="j", allow_incomplete_judge=True)
+    assert "elo_overall.jsonl" in allowed.files
+
+    # Empty epoch (zero votes, zero failure-policy pairs) is always refused.
+    ws.write_epoch("empty", "j", EPOCH | {"epoch_id": "empty", "judge_slug": "j"})
+    with pytest.raises(WorkspaceError, match="no votes"):
+        _plan(ws, lanes=["judge"], epoch_id="empty", judge_slug="j", allow_incomplete_judge=True)
+
+
+def test_share_missing_split_remediation_includes_dest_and_alias(tmp_path):
+    ws = make_workspace(tmp_path / "work", ["a", "b"], splits=["dev", "test"])
+    add(ws, "a", "b", run="a")
+    with pytest.raises(WorkspaceError) as exc:
+        plan_workspace_share(ws, board_repo=REPO, alias=ALIAS, lanes=["gt"])
+    remedy = exc.value.remediation_command
+    assert REPO in remedy and f"--alias {ALIAS}" in remedy and "--split dev" in remedy

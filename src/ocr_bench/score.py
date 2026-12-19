@@ -50,10 +50,17 @@ def select_pages(workspace: Workspace, split: str | None, command: str) -> dict[
         split = splits[0]
     if split not in splits:
         problem = "Specify --split" if split is None else f"Unknown split {split!r}"
+        if command == "share":
+            remedy = (
+                f"ocr-bench share {path} <dest> --alias <alias> "
+                f"--split {shlex.quote(splits[0])} --dry-run"
+            )
+        else:
+            remedy = f"ocr-bench {command} {path} --split {shlex.quote(splits[0])}"
         raise WorkspaceError(
             f"{problem}; available splits: {splits}",
             hint="Choose exactly one of the listed splits.",
-            remediation_command=f"ocr-bench {command} {path} --split {shlex.quote(splits[0])}",
+            remediation_command=remedy,
             details={"splits": splits},
         )
     return {p["page_id"]: p for p in pages if p["split"] == split}
@@ -342,7 +349,14 @@ def audit_workspace(
                 f"Peer screening needs at least {MIN_MODELS} runs; loop rates still reported."
             )
         else:
+            page_ids = list(pages)
             report = screen_outputs(texts, names, max_ocr_text_len, normalize).to_dict()
+            for model_entry in report["models"]:
+                for check_name in ("loop", "long", "text_on_blank", "empty_on_text"):
+                    section = model_entry[check_name]
+                    section["page_ids"] = [page_ids[idx] for idx in section["rows"]]
+                for item in model_entry["flagged"]:
+                    item["page_id"] = page_ids[item["row"]]
     return {
         "split": next(iter(pages.values()))["split"],
         "settings": {**sample_size(pages, pages), "min_coverage": min_coverage},

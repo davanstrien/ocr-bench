@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+import shlex
 import unicodedata
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -55,6 +56,17 @@ class SharePlan:
     files: dict[str, bytes]
     # Retain only a seal of the verified bytes, never the private texts or salt.
     _verified_digests: frozenset[tuple[str, bytes]] = field(repr=False)
+    plan_sha256: str = ""
+
+
+def _compute_plan_sha256(board: Row, files: dict[str, bytes]) -> str:
+    """Deterministic digest of a board plan excluding only volatile created_at."""
+    stable_board = {k: v for k, v in board.items() if k != "created_at"}
+    entries = {}
+    for name in sorted(files):
+        payload = _json(stable_board) if name == "board.json" else files[name]
+        entries[name] = hashlib.sha256(payload).hexdigest()
+    return hashlib.sha256(_json(entries)).hexdigest()
 
 
 def _share_error(message: str) -> WorkspaceError:
@@ -129,6 +141,8 @@ def _judge_lane(
     judge_slug: str | None,
     n_bootstrap: int,
     seed: int,
+    *,
+    allow_incomplete_judge: bool = False,
 ) -> Row:
     selected = [
         e
@@ -169,7 +183,65 @@ def _judge_lane(
     except (ValueError, TypeError) as exc:
         raise epoch_mismatch("failure_policy") from exc
     votes = workspace.load_epoch_votes(epoch["epoch_id"], epoch["judge_slug"]).to_pylist()
-    validate_epoch_votes(inputs, epoch, votes)
+    completeness = validate_epoch_votes(inputs, epoch, votes)
+    if not votes and not inputs.failure_rows(policy):
+        raise WorkspaceError(
+            f"Judge epoch {epoch['epoch_id']!r}/{epoch['judge_slug']!r} has no votes to share.",
+            hint="Run `ocr-bench judge` to record votes before sharing the judge lane.",
+            remediation_command=shlex.join(
+                [
+                    "ocr-bench",
+                    "judge",
+                    workspace.store.location,
+                    "--split",
+                    split,
+                    "--epoch-id",
+                    epoch["epoch_id"],
+                    "--judge-slug",
+                    epoch["judge_slug"],
+                    "--dry-run",
+                ]
+            ),
+            details={
+                "epoch_id": epoch["epoch_id"],
+                "judge_slug": epoch["judge_slug"],
+                "completed_scheduled": completeness.completed_scheduled,
+                "total_scheduled": completeness.total_scheduled,
+                "remaining_scheduled": completeness.remaining_scheduled,
+                "auto_ties_remaining": completeness.auto_ties_remaining,
+            },
+        )
+    if completeness.is_native and not completeness.is_complete and not allow_incomplete_judge:
+        raise WorkspaceError(
+            f"Judge epoch {epoch['epoch_id']!r}/{epoch['judge_slug']!r} is incomplete "
+            f"({completeness.completed_scheduled}/{completeness.total_scheduled} scheduled calls "
+            f"completed, {completeness.remaining_scheduled} remaining, "
+            f"{completeness.auto_ties_remaining} auto-ties remaining).",
+            hint="Finish judging this epoch before sharing, or pass --allow-incomplete-judge "
+            "explicitly to share a partial epoch.",
+            remediation_command=shlex.join(
+                [
+                    "ocr-bench",
+                    "judge",
+                    workspace.store.location,
+                    "--split",
+                    split,
+                    "--epoch-id",
+                    epoch["epoch_id"],
+                    "--judge-slug",
+                    epoch["judge_slug"],
+                    "--dry-run",
+                ]
+            ),
+            details={
+                "epoch_id": epoch["epoch_id"],
+                "judge_slug": epoch["judge_slug"],
+                "completed_scheduled": completeness.completed_scheduled,
+                "total_scheduled": completeness.total_scheduled,
+                "remaining_scheduled": completeness.remaining_scheduled,
+                "auto_ties_remaining": completeness.auto_ties_remaining,
+            },
+        )
     result = summarize_epoch(
         inputs,
         votes,
@@ -271,7 +343,7 @@ def _render_card(board: Row, tables: dict[str, list[Row]]) -> bytes:
                     [
                         row["model_name"],
                         row["n_pages"],
-                        f"{row['coverage']:.1%}",
+                        "—" if row["coverage"] is None else f"{row['coverage']:.1%}",
                         row["status"],
                         "—" if row[metric] is None else f"{row[metric]:.5g}",
                     ]
@@ -586,13 +658,31 @@ def plan_workspace_share(
     min_coverage: float = 0.90,
     n_bootstrap: int = 1000,
     seed: int = 42,
+    allow_incomplete_judge: bool = False,
     api: HfApi | None = None,
 ) -> SharePlan:
     """Plan entirely offline from workspace metadata, outputs and completed votes."""
-    pages = select_pages(workspace, split, "share")
-    split = next(iter(pages.values()))["split"]
     _validate_board_repo(board_repo)
     alias = _check_alias(alias)
+    try:
+        pages = select_pages(workspace, split, "share")
+    except WorkspaceError as exc:
+        if splits := exc.details.get("splits"):
+            exc.remediation_command = shlex.join(
+                [
+                    "ocr-bench",
+                    "share",
+                    workspace.store.location,
+                    board_repo,
+                    "--alias",
+                    alias,
+                    "--split",
+                    splits[0],
+                    "--dry-run",
+                ]
+            )
+        raise
+    split = next(iter(pages.values()))["split"]
     epochs = workspace.epochs()
     epoch_id = epoch_id or workspace.active_epoch_id
     if lanes is None:
@@ -648,7 +738,16 @@ def plan_workspace_share(
                 seed=seed,
             )
         else:
-            result = _judge_lane(workspace, pages, epochs, epoch_id, judge_slug, n_bootstrap, seed)
+            result = _judge_lane(
+                workspace,
+                pages,
+                epochs,
+                epoch_id,
+                judge_slug,
+                n_bootstrap,
+                seed,
+                allow_incomplete_judge=allow_incomplete_judge,
+            )
         key = lane + "_settings"
         board[key] = _project(result["settings"], _BOARD["board.json"]["fields"][key]["fields"])
         for scope in ("overall", "slices"):
@@ -661,16 +760,83 @@ def plan_workspace_share(
     except (ValueError, TypeError, OverflowError) as exc:
         raise PrivacyError("Board contains non-finite or invalid public values.") from exc
     _scan_private_values(workspace, files, epochs, board, tables)
-    plan = SharePlan(board_repo, alias, board, files, _digests(files))
+    plan = SharePlan(
+        board_repo,
+        alias,
+        board,
+        files,
+        _digests(files),
+        plan_sha256=_compute_plan_sha256(board, files),
+    )
     verify_workspace_share_privacy(plan)
     return plan
 
 
-def write_share_dry_run(plan: SharePlan, output_dir: Path) -> list[Path]:
+def _verify_preview_dir_ownership(directory: Path, plan: SharePlan, *, replace: bool) -> None:
+    """Refuse non-empty preview directories unless verified to belong to this board."""
+    if directory.is_symlink():
+        raise PrivacyError("Refusing symbolic links in board output directory.")
+    if not directory.exists():
+        return
+    if not directory.is_dir():
+        raise _share_error(f"Output path {directory} exists and is not a directory.")
+    entries = list(directory.iterdir())
+    for entry in entries:
+        if entry.is_symlink():
+            raise PrivacyError("Refusing symbolic links in board output directory.")
+    if not entries:
+        return
+    foreign = sorted(
+        entry.name for entry in entries if not entry.is_file() or entry.name not in _ALLOWED
+    )
+    if foreign:
+        raise _share_error(
+            f"Refusing to overwrite non-empty directory {directory} containing unrelated files "
+            f"({foreign[:5]}). Choose a fresh or empty --output-dir."
+        )
+    readme_path = directory / "README.md"
+    board_path = directory / "board.json"
+    if not readme_path.is_file() or not board_path.is_file():
+        raise _share_error(
+            f"Refusing to overwrite non-empty directory {directory} that is not a complete "
+            "`ocr-bench share` preview. Choose a fresh or empty --output-dir."
+        )
+    try:
+        readme = readme_path.read_text(encoding="utf-8")
+        existing_board = json.loads(board_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise _share_error(
+            f"Refusing to overwrite directory {directory} with unreadable preview files. "
+            "Choose a fresh or empty --output-dir."
+        ) from exc
+    if not _is_share_card(readme) or not isinstance(existing_board, dict):
+        raise _share_error(
+            f"Refusing to overwrite directory {directory} not created by `ocr-bench share`. "
+            "Choose a fresh or empty --output-dir."
+        )
+    existing_repo = existing_board.get("board_repo") or existing_board.get("repo")
+    existing_alias = existing_board.get("alias")
+    if (
+        not isinstance(existing_repo, str)
+        or existing_repo.casefold() != plan.board_repo.casefold()
+        or not isinstance(existing_alias, str)
+        or not existing_alias.strip()
+    ):
+        raise _share_error(
+            f"Refusing to overwrite preview in {directory} belonging to board "
+            f"{existing_repo!r}. Choose a fresh or empty --output-dir."
+        )
+    if existing_alias != plan.alias and not replace:
+        raise _share_error(
+            f"Preview directory {directory} holds alias {existing_alias!r}; pass --replace to "
+            f"overwrite with {plan.alias!r}, or choose a fresh --output-dir."
+        )
+
+
+def write_share_dry_run(plan: SharePlan, output_dir: Path, *, replace: bool = False) -> list[Path]:
     verify_workspace_share_privacy(plan)
     directory = Path(output_dir)
-    if directory.is_symlink() or any((directory / name).is_symlink() for name in _ALLOWED):
-        raise PrivacyError("Refusing symbolic links in board output directory.")
+    _verify_preview_dir_ownership(directory, plan, replace=replace)
     directory.mkdir(parents=True, exist_ok=True)
     for name in _ALLOWED:
         path = directory / name
@@ -753,10 +919,28 @@ def _destination_files(
 
 
 def push_workspace_share(
-    plan: SharePlan, *, public: bool = False, replace: bool = False, api: HfApi | None = None
+    plan: SharePlan,
+    *,
+    public: bool = False,
+    replace: bool = False,
+    expected_plan_sha256: str | None = None,
+    api: HfApi | None = None,
 ) -> PushResult:
     """Commit verified bytes against the exact revision that passed the destination guards."""
     verify_workspace_share_privacy(plan)
+    if expected_plan_sha256 is not None:
+        actual = plan.plan_sha256 or _compute_plan_sha256(plan.board, plan.files)
+        if actual != expected_plan_sha256.strip().lower():
+            raise WorkspaceError(
+                "Board plan changed since preview (--confirm-plan mismatch); nothing published.",
+                hint="Run `ocr-bench share ... --dry-run` again, review the updated files, and "
+                "pass the new --confirm-plan digest.",
+                remediation_command="ocr-bench share --help",
+                details={
+                    "expected_plan_sha256": expected_plan_sha256,
+                    "actual_plan_sha256": actual,
+                },
+            )
     dest, alias, files = plan.board_repo, plan.alias, plan.files.copy()
     api = api or HfApi()
     existing = _destination_files(api, dest, alias, replace)

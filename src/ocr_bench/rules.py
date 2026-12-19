@@ -260,6 +260,7 @@ def evaluate_rules(
         )
     warnings: list[str] = []
     overall, slices = [], []
+    applicable_overall_ids: list[str] = []
     for model, outputs in iter_runs(workspace, pages, runs):
         checks = {
             pid: check_page(
@@ -272,16 +273,45 @@ def evaluate_rules(
             )
             for pid, page in pages.items()
         }
+        applicable_overall_ids = [pid for pid in pages if checks[pid]]
+        if not applicable_overall_ids:
+            raise WorkspaceError(
+                f"No rules apply to split {split!r} with hygiene disabled.",
+                hint="Enable built-in hygiene checks or supply --rules-file.",
+                remediation_command=f"ocr-bench rules {shlex.quote(workspace.store.location)} "
+                f"--split {shlex.quote(split)}",
+            )
         for group, ids in page_groups(pages, workspace.slice_columns):
-            row = {
-                **model,
-                **group,
-                **output_health(pages, ids, outputs, min_coverage),
-                **_rule_summary(pages, ids, checks, n_bootstrap, seed),
-            }
+            applicable = [pid for pid in ids if checks[pid]]
+            if not applicable:
+                row = {
+                    **model,
+                    **group,
+                    "n_pages": 0,
+                    "n_documents": 0,
+                    "coverage": None,
+                    "loop_rate": None,
+                    "truncation_rate": None,
+                    "error_rate": None,
+                    "status": "not_applicable",
+                    "n_checks": 0,
+                    "n_passed": 0,
+                    "pass_rate": None,
+                    "pass_rate_ci_low": None,
+                    "pass_rate_ci_high": None,
+                    "pass_rate_by_category": {},
+                    "pass_rate_by_rule_type": {},
+                }
+            else:
+                row = {
+                    **model,
+                    **group,
+                    **output_health(pages, applicable, outputs, min_coverage),
+                    **_rule_summary(pages, applicable, checks, n_bootstrap, seed),
+                }
             (slices if group else overall).append(row)
     settings = {
-        **sample_size(pages, pages),
+        **sample_size(pages, applicable_overall_ids),
         "normalize_version": RULES_NORMALIZE_VERSION,
         "rule_count": sum(map(len, authored.values())),
         "categories": sorted(overall[0]["pass_rate_by_category"]),

@@ -303,12 +303,59 @@ def test_cli_multi_split_gate_and_usage(tmp_path):
     assert (
         invoke("judge", tmp_path, "--spread-image-dim", 0, code=2)["error"]["type"] == "UsageError"
     )
-    ok = invoke("judge", tmp_path, "--split", "train", "--n-bootstrap", 0)
+    # Omitting both --max-comparisons and --unlimited on live judge fails fast with exit 2.
+    missing_budget = invoke("judge", tmp_path, "--split", "train", "--n-bootstrap", 0, code=2)
+    assert "explicit budget" in missing_budget["error"]["message"]
+    assert "--dry-run" in missing_budget["error"]["remediation_command"]
+    ok = invoke("judge", tmp_path, "--split", "train", "--unlimited", "--n-bootstrap", 0)
     assert "failed" in ok["warnings"][0]
     gate = invoke(
-        "judge", tmp_path, "--split", "train", "--runs", "a", "c", "--epoch-id", "e2", code=1
+        "judge",
+        tmp_path,
+        "--split",
+        "train",
+        "--runs",
+        "a",
+        "c",
+        "--epoch-id",
+        "e2",
+        "--unlimited",
+        code=1,
     )
     assert "minimum coverage" in gate["error"]["message"]
+
+
+def test_pre_spend_coverage_gate_blocks_before_epoch_or_backend(tmp_path, monkeypatch):
+    # 2 differing pages where run "c" fails 1/2 (50% < 90%) but differs on the other.
+    ws2 = make_workspace(tmp_path / "gate", [None, None], splits=["dev", "dev"])
+    add(ws2, A, A, run="a")
+    add(ws2, B, ("error", ""), run="c")
+
+    def fail_if_called(self, comps):
+        pytest.fail("backend must not be called when coverage gate fails")
+
+    monkeypatch.setattr(JudgeBackend, "judge", fail_if_called)
+    plan = plan_workspace_judge(ws2)
+    assert plan["eligible_runs"] == ["a"]
+    assert "c" in plan["ineligible_runs"] and not plan["eligible_for_ranking"]
+    with pytest.raises(WorkspaceError, match="minimum coverage"):
+        run_workspace_judge(ws2, n_bootstrap=0)
+    assert not (tmp_path / "gate/judgments").exists()
+
+
+def test_resume_probes_shard_writability_before_backend_calls(tmp_path, mock_judges, monkeypatch):
+    ws = _images(tmp_path)
+    opts = dict(seed=4, max_comparisons=1, both_orders=False, n_bootstrap=0)
+    assert run_workspace_judge(ws, **opts)["status"] == "partial"
+    mock_judges.clear()
+    monkeypatch.setattr(
+        ws.store,
+        "probe_writable",
+        lambda prefix: (_ for _ in ()).throw(PermissionError("read-only runs dir")),
+    )
+    with pytest.raises(PermissionError, match="read-only"):
+        run_workspace_judge(ws, **opts)
+    assert mock_judges == []
 
 
 def test_budget_resume_uses_seeded_order_with_canonical_indices(tmp_path, mock_judges):

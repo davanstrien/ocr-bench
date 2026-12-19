@@ -219,8 +219,11 @@ def test_external_rules_override_validate_and_warn(tmp_path, monkeypatch, capsys
     report = json.loads(capsys.readouterr().out)
     row = report["data"]["overall"][0]
     assert row["n_checks"] == row["n_passed"] == 1 and row["pass_rate_ci_low"] is None
+    assert report["data"]["slices"][0]["status"] == "not_applicable"
     assert report["data"]["slices"][0]["pass_rate"] is None
+    assert report["data"]["slices"][0]["coverage"] is None
     assert "multiple order matches" in report["warnings"][0]
+
     assert "private-order" not in str(report) and "second" not in str(report)
     parquet = tmp_path / "rules.parquet"
     pq.write_table(pa.Table.from_pylist([external]).drop_columns(["severity"]), parquet)
@@ -349,3 +352,33 @@ def test_rules_seeded_document_interval_ignores_parquet_page_order(tmp_path):
     before = evaluate_rules(ws, include_hygiene=False, n_bootstrap=5)["overall"]
     pq.write_table(ws.read_pages().take([2, 1, 0]), tmp_path / "pages/metadata.parquet")
     assert evaluate_rules(ws, include_hygiene=False, n_bootstrap=5)["overall"] == before
+
+
+def test_rules_only_coverage_uses_applicable_pages_and_marks_empty_slices(tmp_path):
+    ws = make_workspace(tmp_path, [rule("present", pid="1", pattern="needle")], n=10)
+    outputs = [("error", "")] * 10
+    outputs[1] = ("ok", "contains needle")
+    add(ws, *outputs)
+    data = evaluate_rules(ws, include_hygiene=False, n_bootstrap=0)
+    overall = data["overall"][0]
+    assert overall["n_pages"] == 1 and overall["n_documents"] == 1
+    assert overall["coverage"] == 1.0 and overall["status"] == "ranked"
+    assert overall["pass_rate"] == 1.0
+    assert data["settings"]["n_pages"] == 1 and data["settings"]["n_documents"] == 1
+    by_slice = {row["slice_value"]: row for row in data["slices"]}
+    assert by_slice["body"]["status"] == "ranked" and by_slice["body"]["coverage"] == 1.0
+    assert by_slice["title"]["status"] == "not_applicable"
+    assert by_slice["title"]["n_pages"] == 0 and by_slice["title"]["coverage"] is None
+    assert by_slice["title"]["pass_rate"] is None
+    # Sharing a rules board with a not_applicable slice passes schema + privacy verification.
+    from ocr_bench.workspace_share import plan_workspace_share
+
+    plan = plan_workspace_share(
+        ws,
+        board_repo="me/board",
+        alias="rules-only",
+        lanes=["rules"],
+        include_hygiene=False,
+        n_bootstrap=0,
+    )
+    assert "rules_slices.jsonl" in plan.files

@@ -153,12 +153,122 @@ def test_inspect_next_steps_follow_output_availability(tmp_path, capsys):
     ws = make_workspace(path, ["a", "b"], splits=["dev set", "test"])
     before = run_cli(capsys, "inspect", path, envelope=True)["next_steps"]
     assert [shlex.split(step["command"])[1] for step in before] == ["add-output"]
-    add(ws, "a", "b")
-    after = run_cli(capsys, "inspect", path, envelope=True)["next_steps"]
-    assert [shlex.split(step["command"]) for step in after] == [
+    # 1 output: suggest add-output, score (GT exists on dev set) and rules — never audit.
+    add(ws, "a", "b", run="a")
+    one = run_cli(capsys, "inspect", path, envelope=True)["next_steps"]
+    assert [shlex.split(step["command"])[1] for step in one] == ["add-output", "score", "rules"]
+    # 2 outputs: suggest audit (without --screen), score and rules.
+    add(ws, "a", "b", run="b")
+    two = run_cli(capsys, "inspect", path, envelope=True)["next_steps"]
+    assert [shlex.split(step["command"]) for step in two] == [
         ["ocr-bench", command, str(path), "--split", "dev set", "--json"]
         for command in ("audit", "score", "rules")
     ]
+    # 3 outputs: audit includes --screen.
+    add(ws, "a", "b", run="c")
+    three = run_cli(capsys, "inspect", path, envelope=True)["next_steps"]
+    assert "--screen" in three[0]["command"]
+
+    # Workspace without GT never suggests score.
+    no_gt_path = tmp_path / "no-gt"
+    ws_no_gt = make_workspace(no_gt_path, [None, None], splits=["dev", "test"])
+    add(ws_no_gt, "hello", "world", run="a")
+    add(ws_no_gt, "hello", "world", run="b")
+    inspected = run_cli(capsys, "inspect", no_gt_path, envelope=True)
+    assert inspected["data"]["gt_counts_by_split"] == {"dev": 0, "test": 0}
+    assert [shlex.split(step["command"])[1] for step in inspected["next_steps"]] == [
+        "audit",
+        "rules",
+    ]
+    # audit -> rules -> judge --dry-run (never loops back to audit --screen with 2 models).
+    audited = run_cli(capsys, "audit", no_gt_path, "--split", "dev", envelope=True)
+    assert [shlex.split(step["command"])[1] for step in audited["next_steps"]] == ["rules", "judge"]
+    ruled = run_cli(capsys, "rules", no_gt_path, "--split", "dev", envelope=True)
+    assert [shlex.split(step["command"])[1] for step in ruled["next_steps"]] == ["judge"]
+
+
+def test_audit_screen_attaches_page_ids(tmp_path, capsys):
+    ws = make_workspace(tmp_path / "ws", [None, None])
+    add(ws, "Normal page one text.", "Normal page two text.", run="a")
+    add(ws, "Normal page one text.", "Normal page two text.", run="b")
+    add(ws, "Normal page one text.", "repeat line\n" * 60, run="c")
+    data = run_cli(capsys, "audit", tmp_path / "ws", "--screen")
+    model_c = next(m for m in data["screen"]["models"] if m["name"] == "c")
+    assert model_c["loop"]["page_ids"] == ["1"]
+    assert model_c["flagged"][0]["page_id"] == "1"
+
+
+def test_agent_env_autodetect_format_modes_and_untruncated_tables(tmp_path, monkeypatch, capsys):
+    ws = make_workspace(tmp_path / "ws", ["the quick brown fox"])
+    add(ws, "the quick brown fox", run="lightonocr-3-0.8b-2026")
+    add(ws, "the quick brown fox", run="lightonocr-3-4b-2026")
+
+    # Auto-detect agent mode from env vars without --json.
+    for env_var in ("AI_AGENT", "CLAUDECODE", "CODEX_SANDBOX", "PI_SESSION_ID"):
+        monkeypatch.setenv(env_var, "1")
+        monkeypatch.setattr(sys, "argv", ["ocr-bench", "audit", str(tmp_path / "ws")])
+        cli.main()
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["ok"] and payload["command"] == "audit"
+        # Usage errors also emit structured JSON automatically in agent mode.
+        monkeypatch.setattr(sys, "argv", ["ocr-bench", "audit", str(tmp_path / "ws"), "--bogus"])
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 2
+        assert json.loads(capsys.readouterr().out)["error"]["type"] == "UsageError"
+        monkeypatch.delenv(env_var)
+
+    # AI_AGENT=0 opts out even with a harness var; human mode prints untruncated plain tables.
+    monkeypatch.setenv("PI_SESSION_ID", "sess-1")
+    monkeypatch.setenv("AI_AGENT", "0")
+    monkeypatch.setattr(sys, "argv", ["ocr-bench", "audit", str(tmp_path / "ws")])
+    cli.main()
+    out, err = capsys.readouterr()
+    assert "lightonocr-3-0.8b-2026" in out and "lightonocr-3-4b-2026" in out
+    assert "…" not in out and "┏" not in out and "│" not in out
+    assert "Hint:" in err and "--json" not in err
+
+    # --format quiet prints bare run IDs and zero stderr hints.
+    monkeypatch.setattr(
+        sys, "argv", ["ocr-bench", "audit", str(tmp_path / "ws"), "--format", "quiet"]
+    )
+    cli.main()
+    out, err = capsys.readouterr()
+    assert out.splitlines() == ["lightonocr-3-0.8b-2026", "lightonocr-3-4b-2026"]
+    assert err == ""
+
+    # Conflicting --json and --format human fails fast.
+    monkeypatch.setattr(
+        sys, "argv", ["ocr-bench", "audit", str(tmp_path / "ws"), "--json", "--format", "human"]
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+
+
+def test_merged_stdout_flushes_before_stderr_hints(tmp_path):
+    ws = make_workspace(tmp_path / "ws", ["text"])
+    add(ws, "text", run="alpha-model")
+    add(ws, "text", run="beta-model")
+    env = {
+        k: v
+        for k, v in dict(
+            __import__("os").environ,
+            PYTHONPATH=str(tmp_path.parent.parent),
+            HF_HUB_OFFLINE="1",
+            AI_AGENT="0",
+        ).items()
+    }
+    env["PYTHONPATH"] = str(__import__("pathlib").Path(__file__).resolve().parents[1] / "src")
+    proc = subprocess.run(
+        [sys.executable, "-m", "ocr_bench.cli", "audit", str(tmp_path / "ws")],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert proc.stdout.index("alpha-model") < proc.stdout.index("Hint:")
 
 
 def test_schema_pages_slice_columns_describes_names_and_values(capsys):
