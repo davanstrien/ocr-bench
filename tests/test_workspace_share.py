@@ -665,7 +665,7 @@ def test_write_share_dry_run_refuses_foreign_files_and_preserves_readme(tmp_path
     foreign_dir = tmp_path / "repo"
     foreign_dir.mkdir()
     (foreign_dir / "README.md").write_text("# My project\n")
-    with pytest.raises(WorkspaceError, match="not a complete|not created"):
+    with pytest.raises(WorkspaceError, match="not an intact"):
         write_share_dry_run(plan, foreign_dir)
     assert (foreign_dir / "README.md").read_text() == "# My project\n"
 
@@ -706,9 +706,27 @@ def test_write_share_dry_run_refuses_foreign_files_and_preserves_readme(tmp_path
     write_share_dry_run(plan, gt_only_dir)
     stray = gt_only_dir / "rules_overall.jsonl"
     stray.write_text('{"unrelated": true}\n')
-    with pytest.raises(WorkspaceError, match="unexpected file"):
+    with pytest.raises(WorkspaceError, match="not an intact"):
         write_share_dry_run(plan, gt_only_dir)
     assert stray.read_text() == '{"unrelated": true}\n'
+
+    # GT+rules preview with rules_overall.jsonl replaced by unrelated JSON is refused.
+    tampered_dir = tmp_path / "tampered_preview"
+    write_share_dry_run(_plan(ws, lanes=["gt", "rules"]), tampered_dir)
+    tampered_rules = tampered_dir / "rules_overall.jsonl"
+    tampered_rules.write_text('{"unrelated": true}\n')
+    with pytest.raises(WorkspaceError, match="not an intact"):
+        write_share_dry_run(plan, tampered_dir)
+    assert tampered_rules.read_text() == '{"unrelated": true}\n'
+
+    # Preview whose README.md was manually edited is refused without overwriting edits.
+    edited_dir = tmp_path / "edited_readme"
+    write_share_dry_run(plan, edited_dir)
+    edited_readme = edited_dir / "README.md"
+    edited_readme.write_text(edited_readme.read_text() + "\nManual note\n")
+    with pytest.raises(WorkspaceError, match="not an intact"):
+        write_share_dry_run(plan, edited_dir)
+    assert "Manual note" in edited_readme.read_text()
 
     # Hardlinked README inside a preview dir is refused without modifying the linked target.
     hard_dir = tmp_path / "hardlink_preview"

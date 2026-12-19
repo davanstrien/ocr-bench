@@ -131,27 +131,34 @@ _SENSITIVE_OPT = re.compile(
 
 
 def _sensitive_argv_values(argv: list[str]) -> list[str]:
-    """Collect values passed immediately after sensitive-looking CLI flags for error redaction."""
+    """Collect values passed via sensitive-looking CLI flags for error redaction."""
     values: list[str] = []
     i = 0
     while i < len(argv):
         arg = argv[i]
         if arg == "--":
             break
+        if "=" in arg:
+            opt, _, val = arg.partition("=")
+            if _SENSITIVE_OPT.match(opt) and val:
+                values.append(val)
+            i += 1
+            continue
         if _SENSITIVE_OPT.match(arg) and i + 1 < len(argv) and not argv[i + 1].startswith("-"):
             values.append(argv[i + 1])
             i += 2
             continue
         i += 1
-    return values
+    return sorted(set(values), key=len, reverse=True)
 
 
 def _redact_cli_text(text: str, sensitive_values: list[str]) -> str:
-    redacted = _PRIVATE_ARGUMENT.sub("<redacted>", text)
+    """Redact collected sensitive option values before generic regex patterns."""
+    redacted = text
     for value in sensitive_values:
         if value:
             redacted = redacted.replace(value, "<redacted>")
-    return redacted
+    return _PRIVATE_ARGUMENT.sub("<redacted>", redacted)
 
 
 class _ArgumentParser(argparse.ArgumentParser):

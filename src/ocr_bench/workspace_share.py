@@ -645,38 +645,47 @@ def _digests(files: dict[str, bytes]) -> frozenset[tuple[str, bytes]]:
     return frozenset((name, hashlib.sha256(data).digest()) for name, data in files.items())
 
 
+def _verify_serialized_board_files(files: dict[str, bytes]) -> tuple[Row, dict[str, list[Row]]]:
+    """Verify exact board.json, lane JSONL schemas/encoding, file membership and rendered README."""
+    board = json.loads(files["board.json"])
+    if (
+        not _check_row(board, _BOARD["board.json"]["fields"])
+        or not board["lanes"]
+        or _json(board) != files["board.json"]
+    ):
+        raise PrivacyError("Invalid board.json schema or encoding.")
+    for lane in _PREFIX:
+        if (lane in board["lanes"]) != (board[lane + "_settings"] is not None):
+            raise PrivacyError("Inconsistent board lane settings.")
+    tables: dict[str, list[Row]] = {}
+    for lane in board["lanes"]:
+        for scope in ("overall", "slices"):
+            name = f"{_PREFIX[lane]}_{scope}.jsonl"
+            data = files[name]
+            rows = [json.loads(line) for line in data.split(b"\n") if line]
+            if (
+                not all(_check_row(row, _BOARD[name]["fields"]) for row in rows)
+                or b"".join(map(_json, rows)) != data
+            ):
+                raise PrivacyError(f"Invalid {name} schema or encoding.")
+            tables[name] = rows
+    if set(files) != {"README.md", "board.json", *tables}:
+        raise PrivacyError("Unexpected or missing board files.")
+    if _render_card(board, tables) != files["README.md"]:
+        raise PrivacyError("README.md does not match the board.")
+    return board, tables
+
+
 def verify_workspace_share_privacy(plan: SharePlan) -> None:
     """Check exact schemas, card rendering, destination and the private-scan seal."""
     try:
-        board = json.loads(plan.files["board.json"])
+        board, _ = _verify_serialized_board_files(plan.files)
         if (
-            not _check_row(board, _BOARD["board.json"]["fields"])
-            or not board["lanes"]
-            or board["board_repo"] != plan.board_repo
+            board["board_repo"] != plan.board_repo
             or board["alias"] != plan.alias
             or board != plan.board
-            or _json(board) != plan.files["board.json"]
         ):
             raise PrivacyError("Invalid board.json schema or board_repo identity.")
-        for lane in _PREFIX:
-            if (lane in board["lanes"]) != (board[lane + "_settings"] is not None):
-                raise PrivacyError("Inconsistent board lane settings.")
-        tables = {}
-        for lane in board["lanes"]:
-            for scope in ("overall", "slices"):
-                name = f"{_PREFIX[lane]}_{scope}.jsonl"
-                data = plan.files[name]
-                rows = [json.loads(line) for line in data.split(b"\n") if line]
-                if (
-                    not all(_check_row(row, _BOARD[name]["fields"]) for row in rows)
-                    or b"".join(map(_json, rows)) != data
-                ):
-                    raise PrivacyError(f"Invalid {name} schema or encoding.")
-                tables[name] = rows
-        if set(plan.files) != {"README.md", "board.json", *tables}:
-            raise PrivacyError("Unexpected board files.")
-        if _render_card(board, tables) != plan.files["README.md"]:
-            raise PrivacyError("README.md does not match the board.")
         if _digests(plan.files) != plan._verified_digests:
             raise PrivacyError("Board bytes changed after the private text scan.")
     except (TypeError, ValueError, KeyError, OverflowError, RecursionError, AttributeError) as exc:
@@ -828,24 +837,8 @@ def _reject_symlink_ancestors(directory: Path) -> None:
             raise PrivacyError("Refusing symbolic links in board output directory path.")
 
 
-def _expected_preview_files(existing_board: dict[str, Any]) -> set[str] | None:
-    lanes = existing_board.get("lanes")
-    if (
-        not isinstance(lanes, list)
-        or not lanes
-        or any(not isinstance(lane, str) or lane not in _PREFIX for lane in lanes)
-    ):
-        return None
-    expected = {"README.md", "board.json"}
-    for lane in lanes:
-        prefix = _PREFIX[lane]
-        expected.add(f"{prefix}_overall.jsonl")
-        expected.add(f"{prefix}_slices.jsonl")
-    return expected
-
-
 def _verify_preview_dir_ownership(directory: Path, plan: SharePlan, *, replace: bool) -> None:
-    """Refuse non-empty preview directories unless verified to belong to this exact board."""
+    """Refuse non-empty preview dirs unless verified to be an intact preview of this board."""
     _reject_symlink_ancestors(directory)
     if not directory.exists():
         return
@@ -873,45 +866,24 @@ def _verify_preview_dir_ownership(directory: Path, plan: SharePlan, *, replace: 
             f"Refusing to overwrite non-empty directory {directory} containing unrelated files "
             f"({foreign[:5]}). Choose a fresh or empty --output-dir."
         )
-    readme_path = directory / "README.md"
-    board_path = directory / "board.json"
-    if not readme_path.is_file() or not board_path.is_file():
-        raise _share_error(
-            f"Refusing to overwrite non-empty directory {directory} that is not a complete "
-            "`ocr-bench share` preview. Choose a fresh or empty --output-dir."
-        )
     try:
-        readme = readme_path.read_text(encoding="utf-8")
-        existing_board = json.loads(board_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        existing_files = {entry.name: entry.read_bytes() for entry in entries}
+        existing_board, _ = _verify_serialized_board_files(existing_files)
+    except (
+        OSError,
+        PrivacyError,
+        TypeError,
+        ValueError,
+        KeyError,
+        OverflowError,
+        RecursionError,
+        AttributeError,
+    ) as exc:
         raise _share_error(
-            f"Refusing to overwrite directory {directory} with unreadable preview files. "
-            "Choose a fresh or empty --output-dir."
+            f"Refusing to overwrite non-empty directory {directory}: contents are not an intact "
+            "`ocr-bench share` preview. Choose a fresh or empty --output-dir."
         ) from exc
-    if not _is_share_card(readme) or not isinstance(existing_board, dict):
-        raise _share_error(
-            f"Refusing to overwrite directory {directory} not created by `ocr-bench share`. "
-            "Choose a fresh or empty --output-dir."
-        )
-    expected_files = _expected_preview_files(existing_board)
-    present_names = {entry.name for entry in entries}
-    if expected_files is None or not present_names.issubset(expected_files):
-        unexpected = sorted(present_names - (expected_files or set()))
-        raise _share_error(
-            f"Refusing to overwrite preview in {directory}: unexpected file(s) {unexpected} "
-            "not declared by existing board.json lanes. Choose a fresh or empty --output-dir."
-        )
-    for name in sorted(present_names):
-        if name.endswith(".jsonl"):
-            try:
-                for line in (directory / name).read_text(encoding="utf-8").splitlines():
-                    if line.strip() and not isinstance(json.loads(line), dict):
-                        raise ValueError("non-object JSONL row")
-            except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
-                raise _share_error(
-                    f"Refusing to overwrite directory {directory}: invalid lane file {name!r}."
-                ) from exc
-    existing_repo = existing_board.get("board_repo") or existing_board.get("repo")
+    existing_repo = existing_board.get("board_repo")
     existing_alias = existing_board.get("alias")
     if (
         not isinstance(existing_repo, str)

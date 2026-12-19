@@ -130,6 +130,8 @@ def test_argparse_usage_error_redacts_credentials(monkeypatch, capsys, as_json, 
         ["ocr-bench", "judge", "./ws", "--api-key", "SECRET"],
         ["ocr-bench", "judge", "--api-key", "SECRET", "./ws"],
         ["ocr-bench", "--api-key", "SECRET", "judge", "./ws"],
+        ["ocr-bench", "judge", "./ws", "--auth", "Bearer SECRET"],
+        ["ocr-bench", "judge", "./ws", "--auth=Bearer SECRET"],
     ],
 )
 def test_argparse_usage_error_redacts_option_value_pairs(monkeypatch, capsys, as_json, argv):
